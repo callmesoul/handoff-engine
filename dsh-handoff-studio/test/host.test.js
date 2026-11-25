@@ -192,6 +192,7 @@ async function withPlugin(t, options = {}) {
     logger: { info: () => {}, warn: () => {}, debug: () => {} },
     // 可选服务入口：没装就返回 undefined，和真实 cordis 的 ctx.get 语义一致
     get: (key) => ctx[key],
+    ...(options.workspaceRegistry ? { workspaceRegistry: options.workspaceRegistry } : {}),
     on: (event, listener) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(listener);
@@ -755,4 +756,75 @@ test("an unknown sandbox mode is ignored instead of forwarded", async (t) => {
   const agent = ctx.agentLoop.created.at(-1);
   // 没有合法档位就不写 sandbox/mode，跟随部署默认
   assert.equal(agent.session.appended.length, 0);
+});
+
+/**
+ * 回归：`attachToWorkspace` 曾直接调用 `pushLine`，而后者定义在 `apply(ctx)` 内部。
+ * 模块顶层的函数看不到它，于是每次跑任务都抛 `pushLine is not defined`，整轮执行失败。
+ *
+ * 这里装一个 workspaceRegistry，让归属逻辑真正跑起来（走的是「写一行日志」那条路），
+ * 断言执行正常结束、会话被登记进工作区、日志里出现工作区提示。
+ */
+function fakeWorkspaceRegistry() {
+  const created = [];
+  return {
+    created,
+    list: () => created,
+    async create(path) {
+      const workspace = {
+        id: `ws-${created.length + 1}`,
+        path,
+        title: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
+        sessionIds: [],
+        async attachSession(sessionId) {
+          this.sessionIds.push(sessionId);
+        },
+      };
+      created.push(workspace);
+      return workspace;
+    },
+  };
+}
+
+test("a run attaches its session to the workspace without a scope error", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
+
+  const cwd = process.cwd();
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd,
+      prompt: "implement the thing",
+      requestId: "handoff-ho-1-ws",
+    }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+
+  let state = null;
+  for (let i = 0; i < 200; i += 1) {
+    state = await (await call(`/agent/run/${handle.runId}`, { headers: auth })).json();
+    if (state.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  // 关键断言：以前这里会以 "pushLine is not defined" 失败
+  assert.equal(state.phase, "finished");
+  assert.equal(state.error, null);
+  assert.equal(registry.created.length, 1);
+  assert.equal(registry.created[0].path, cwd);
+  assert.deepEqual(registry.created[0].sessionIds, [handle.sessionId]);
+  const logs = state.logs ?? [];
+  // 成功那行必须出现（以前会抛错，被 catch 吞成「未能登记」的警告行）
+  assert.ok(
+    logs.some((line) => line.includes("▶ 工作区")),
+    `日志应包含成功归属提示，实际：${JSON.stringify(logs)}`,
+  );
+  // 失败警告行不能出现：出现就说明归属逻辑抛了异常（比如作用域错误）
+  assert.ok(
+    !logs.some((line) => line.includes("会话未能登记到工作区")),
+    `不应出现归属失败警告，实际：${JSON.stringify(logs)}`,
+  );
 });

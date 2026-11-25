@@ -62,6 +62,45 @@ const ROUTE = "/handoff-studio";
 /** One Agent at a time: a handoff worker is single-concurrency by design too. */
 const MAX_CONCURRENT_RUNS = 1;
 
+/**
+ * 把本轮会话登记到 `cwd` 对应的左侧工作区。
+ *
+ * 宿主自己建会话走 `sessionController.create()`，它会 `workspace.attachSession()`；
+ * 本插件直接调 `agentLoop.createAgent()`，少了这一步，会话就只存在于「未归属」。
+ * 这里按路径找已有 workspace：找不到就 `create()` 一个（与宿主「打开一个目录就是
+ * 一个工作区」的语义一致），找到就 attach。
+ *
+ * 归属失败绝不能阻断任务执行——这是界面归类问题，不是交付问题，所以只记一行日志。
+ *
+ * `log` 必须由调用方传进来：`pushLine` 定义在 `apply(ctx)` 内部，模块顶层看不到它，
+ * 直接引用会抛 `pushLine is not defined`，把整轮执行带崩。
+ */
+async function attachToWorkspace(ctx, run, agent, log) {
+  const registry = ctx.get?.("workspaceRegistry");
+  if (registry === undefined || registry === null) return;
+  const sessionId = agent?.id ?? run.sessionId;
+  if (!sessionId || !run.cwd) return;
+
+  const samePath = (value) => {
+    if (typeof value !== "string" || !value) return false;
+    const norm = (p) => p.replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+    return norm(value) === norm(run.cwd);
+  };
+
+  try {
+    let workspace = (registry.list?.() ?? []).find((item) => samePath(item?.path));
+    if (workspace === undefined) {
+      workspace = await registry.create(run.cwd);
+    }
+    if (workspace === undefined) return;
+    if ((workspace.sessionIds ?? []).includes(sessionId)) return;
+    await workspace.attachSession(sessionId);
+    log?.(`▶ 工作区：${workspace.title ?? workspace.path ?? run.cwd}`);
+  } catch (error) {
+    log?.(`⚠ 会话未能登记到工作区（不影响执行）：${oneLine(error?.message ?? String(error), 200)}`);
+  }
+}
+
 /** How many log lines one poll may return. */
 const LOG_PAGE = 400;
 
@@ -681,6 +720,13 @@ function apply(ctx, config) {
         });
       }
       run.handle = handle;
+
+      // 会话归属到左侧工作区：宿主的 `sessionController.create()` 会在建会话后
+      // 调 `workspace.attachSession()`，而这里走的是 `agentLoop.createAgent()`，
+      // 绕过了那一步——会话头里 cwd 是对的、文件也落在对的目录下，但没有登记进
+      // 任何 workspace，界面上就归到「未归属」。补上这一步，任务会话才会出现在
+      // 对应项目的工作区分组里。
+      await attachToWorkspace(ctx, run, handle.agent, (text) => pushLine(run, text));
 
       // 访问权限隔离要在 Agent 干活之前就位：它作用于此后的每一次受限调用
       // （bash / fs / terminal），晚一步就等于第一轮无隔离地跑过。
