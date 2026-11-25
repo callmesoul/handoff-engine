@@ -116,6 +116,14 @@ window.__ModuleLoader__.load({
       ".hs-chip.ex-codex{color:var(--dsw-alias-label-secondary);border-style:dashed;}",
       ".hs-chip.ex-zcode{color:var(--dsw-alias-state-success-primary);border-style:dashed;}",
       ".hs-empty{padding:40px 16px;text-align:center;color:var(--dsw-alias-label-secondary);}",
+      // 分组标题行：按目标仓库折叠，不参与选中/悬停，点它不该打开任务
+      ".hs-table tbody tr.hs-grouprow{cursor:default;background:var(--dsw-alias-bg-layer-1);}",
+      ".hs-table tbody tr.hs-grouprow:hover{background:var(--dsw-alias-bg-layer-1);}",
+      ".hs-table tbody tr.hs-grouprow td{padding:6px 12px;font-size:12px;",
+      "color:var(--dsw-alias-label-secondary);border-bottom:1px solid var(--dsw-alias-border-l1);}",
+      ".hs-groupname{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;",
+      "color:var(--dsw-alias-label-primary);margin-right:8px;}",
+      ".hs-groupcount{opacity:.75;}",
       ".hs-fail{color:var(--dsw-alias-state-error-primary);font-size:11.5px;}",
       ".hs-pager{display:flex;align-items:center;gap:8px;padding:8px 14px;",
       "border-top:1px solid var(--dsw-alias-border-l1);font-size:12px;",
@@ -268,6 +276,29 @@ window.__ModuleLoader__.load({
     function executorChip(name) {
       if (!name) return null;
       return h("span", { className: "hs-chip ex-" + name }, name);
+    }
+
+    /**
+     * 按目标仓库把任务分组，组内保持传入顺序（列表已按更新时间倒序）。
+     *
+     * 后端 `/api/tasks` 的 brief 里本来就有 repo（task.target.repo），所以分组在
+     * 前端做即可，不额外增加一次请求；分页作用于整批任务，因此分组也只是对
+     * 「本页」的展示做折叠，不会改变翻页行为。
+     */
+    function groupTasks(tasks) {
+      var order = [];
+      var buckets = {};
+      (tasks || []).forEach(function (task) {
+        var repo = task.repo || "";
+        if (!Object.prototype.hasOwnProperty.call(buckets, repo)) {
+          buckets[repo] = [];
+          order.push(repo);
+        }
+        buckets[repo].push(task);
+      });
+      return order.map(function (repo) {
+        return { repo: repo, tasks: buckets[repo] };
+      });
     }
 
     /** 一个按钮，带「为什么不能点」的提示。 */
@@ -2782,41 +2813,61 @@ window.__ModuleLoader__.load({
                   h(
                     "tbody",
                     null,
-                    tasks.map(function (task) {
-                      return h(
+                    groupTasks(tasks).map(function (group) {
+                    return [
+                      // 分组标题行：按目标仓库折叠，一眼看出这批活落在哪个项目
+                      h(
                         "tr",
-                        {
-                          key: task.id,
-                          className: selectedId === task.id ? "sel" : "",
-                          onClick: function () {
-                            openDetail(task.id);
+                        { key: "g-" + group.repo, className: "hs-grouprow" },
+                        h(
+                          "td",
+                          { colSpan: 6 },
+                          h(
+                            "span",
+                            { className: "hs-groupname" },
+                            group.repo || "（未登记仓库）",
+                          ),
+                          h("span", { className: "hs-groupcount" }, group.tasks.length + " 单"),
+                        ),
+                      ),
+                    ].concat(
+                      group.tasks.map(function (task) {
+                        return h(
+                          "tr",
+                          {
+                            key: task.id,
+                            className: selectedId === task.id ? "sel" : "",
+                            onClick: function () {
+                              openDetail(task.id);
+                            },
                           },
-                        },
-                        h("td", null, statusChip(task.status)),
-                        h(
-                          "td",
-                          null,
-                          h("div", null, task.title || "（无标题）"),
-                          h("div", { className: "hs-id hs-muted" }, task.id),
-                          task.failure
-                            ? h("div", { className: "hs-fail" }, task.failure.message || task.failure.stage || "")
-                            : null,
-                        ),
-                        h(
-                          "td",
-                          null,
-                          executorChip(task.executor),
-                          task.frontend_executor ? executorChip("fe-" + task.frontend_executor) : null,
-                        ),
-                        h(
-                          "td",
-                          null,
-                          task.attempt === null || task.attempt === undefined ? "—" : task.attempt,
-                        ),
-                        h("td", { className: "hs-muted" }, task.deployment || "—"),
-                        h("td", { className: "hs-muted" }, fmtTime(task.updated_at)),
-                      );
-                    }),
+                          h("td", null, statusChip(task.status)),
+                          h(
+                            "td",
+                            null,
+                            h("div", null, task.title || "（无标题）"),
+                            h("div", { className: "hs-id hs-muted" }, task.id),
+                            task.failure
+                              ? h("div", { className: "hs-fail" }, task.failure.message || task.failure.stage || "")
+                              : null,
+                          ),
+                          h(
+                            "td",
+                            null,
+                            executorChip(task.executor),
+                            task.frontend_executor ? executorChip("fe-" + task.frontend_executor) : null,
+                          ),
+                          h(
+                            "td",
+                            null,
+                            task.attempt === null || task.attempt === undefined ? "—" : task.attempt,
+                          ),
+                          h("td", { className: "hs-muted" }, task.deployment || "—"),
+                          h("td", { className: "hs-muted" }, fmtTime(task.updated_at)),
+                        );
+                      }),
+                    );
+                  }),
                   ),
                 )
               : h("div", { className: "hs-empty" }, "没有任务"),

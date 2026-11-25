@@ -143,6 +143,8 @@ class ActiveRun:
     sandbox: str | None = None
     # 干预续跑要沿用同一个工作目录，否则会默默跑回隔离 worktree
     work_dir: str | None = None
+    # 后台跟进（等部署 + 验收）是否已收尾；执行线程不等它，队列也不等
+    followup_done: bool = False
 
     def snapshot(self, log_lines: int = 80) -> dict:
         return {
@@ -703,6 +705,9 @@ class PanelService:
                     "（--sandbox；执行中可在顶部横幅随时改）"
                 )
             auto_commit = self.config.panel.auto_commit if auto_commit is None else auto_commit
+            wait_deployment_arg = (
+                self.config.panel.wait_deployment if wait_deployment is None else wait_deployment
+            )
             if work_dir:
                 # 目录模式没有 PR，自动合并无从谈起；但「等部署 + 自动验收」仍然适用：
                 # 11-16 起目录模式会提交并推送当前分支，CI 部署后 /version 对齐 head_sha，
@@ -735,7 +740,10 @@ class PanelService:
                 lease_seconds=3600,
                 codex_timeout_seconds=getattr(runner, "timeout_seconds", 3600),
                 auto_merge=self.config.panel.auto_merge if auto_merge is None else auto_merge,
-                wait_deployment=self.config.panel.wait_deployment if wait_deployment is None else wait_deployment,
+                # 目录模式不等部署：轮询最长 900 秒，占着执行线程会把队列一起堵住。
+                # 「等部署 + 验收」改由后台跟进线程做（cmd_deliver 自己会对齐部署），
+                # 执行线程交付完就能放行下一单。PR 模式仍在 worker 里等合并。
+                wait_deployment=False if work_dir else wait_deployment_arg,
                 auto_commit=auto_commit,
                 target_role="backend",
                 keep_worktree=True,
@@ -748,7 +756,9 @@ class PanelService:
                 retry_base_seconds=self.config.panel.retry_base_seconds,
             )
             run.auto_merge = options.auto_merge
-            run.wait_deployment = options.wait_deployment
+            # run 上保留调用方的「要不要跟进」意图：执行线程不等部署，
+            # 后台跟进线程据此决定是否接上验收。
+            run.wait_deployment = wait_deployment_arg
             run.auto_commit = options.auto_commit
             worker = Worker(
                 self.root,
@@ -796,10 +806,6 @@ class PanelService:
     def _execute(self, worker: Worker, run: ActiveRun) -> None:
         try:
             worker.claim_and_process(run.task_id)
-            # 交付成功后自动接上验收：worker 只做到提交/推送/等部署（deployed 为止），
-            # 真正跑 acceptance checks 的 cmd_deliver 原本只能靠人点按钮，
-            # 任务因此永远卡在 delivered。开启等待部署时就自动推进到 verified。
-            self._auto_deliver(run)
         except HandoffError as exc:
             run.error = f"{exc.code}: {exc.message}"
             run.logs.append(f"[{_stamp()}] 执行出错：{run.error}")
@@ -812,6 +818,35 @@ class PanelService:
             run.session_id = self._run_session_id(run)
             if run.cancel_event.is_set() and run.error is None:
                 run.logs.append(f"[{_stamp()}] 已中断")
+            # 收尾（下一步验收）不占执行线程：队列可以先跑下一单
+            self._schedule_followup(run)
+
+    def _schedule_followup(self, run: ActiveRun) -> None:
+        """把「等部署 + 验收」挪到独立线程，执行线程交付完就放行队列。
+
+        以前这两段是在 `_execute` 里同步跑的：部署轮询最长 900 秒、验收再花几十秒
+        到几分钟，期间 auto 循环看到 active 还在 running 就一直 join，下一单只能
+        干等——面板上表现为「必须人点一下才继续」。改成后台跟进后，队列在本单
+        交付（delivered/deployed）后即可认领下一单；跟进线程只在验收阶段用
+        `_verify_mutex` 与手动验收互斥。
+        """
+        if run.error is not None or run.cancel_event.is_set() or not run.wait_deployment:
+            return
+        threading.Thread(
+            target=self._followup_run,
+            args=(run,),
+            name=f"panel-followup-{run.task_id}",
+            daemon=True,
+        ).start()
+
+    def _followup_run(self, run: ActiveRun) -> None:
+        try:
+            self._auto_deliver(run)
+        except Exception as exc:  # noqa: BLE001 - 跟进线程不能把进程带崩
+            run.logs.append(f"[{_stamp()}] 后台跟进异常：{type(exc).__name__}: {exc}")
+        finally:
+            # 队列据此判断「这单彻底结束」；phase 已是 finished，只标记跟进收尾
+            run.followup_done = True
 
     def _auto_deliver(self, run: ActiveRun) -> None:
         """交付成功后自动验收，把任务从 delivered/deployed 推进到 verified。

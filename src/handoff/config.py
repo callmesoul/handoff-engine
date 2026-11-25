@@ -133,6 +133,32 @@ class RepoScopeConfig:
 
 
 @dataclass(frozen=True)
+class WorktreeConfig:
+    source_dir: str
+    files: tuple[str, ...]
+
+
+def _worktree_config(raw, repo_id: str) -> WorktreeConfig:
+    where = f"config/local.yaml: worktree_configs.{repo_id}"
+    if not isinstance(raw, dict) or set(raw) != {"source_dir", "files"}:
+        raise ConfigError(f"{where} 必须设置 source_dir 和 files")
+    source, files = raw["source_dir"], raw["files"]
+    if not isinstance(source, str) or not Path(source).expanduser().is_absolute():
+        raise ConfigError(f"{where}.source_dir 必须是本机绝对路径")
+    if not isinstance(files, list) or not 1 <= len(files) <= 50:
+        raise ConfigError(f"{where}.files 必须包含 1 至 50 个文件相对路径")
+    seen = set()
+    for name in files:
+        if (not isinstance(name, str) or not re.fullmatch(r"[\w./-]+", name)
+                or any(not part or part.rstrip(".") != part or part.casefold() == ".git"
+                       or Path(part).is_reserved() for part in name.split("/"))
+                or name.casefold() in seen):
+            raise ConfigError(f"{where}.files 必须使用不重复的文件相对路径（不支持通配符或 ..）")
+        seen.add(name.casefold())
+    return WorktreeConfig(source, tuple(files))
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     id: str
     role: str
@@ -143,6 +169,7 @@ class RepoConfig:
     cache_dir: str | None = None
     remote: str | None = None
     scope: RepoScopeConfig | None = None
+    worktree_config: WorktreeConfig | None = None
 
     @property
     def remote_url(self) -> str:
@@ -496,7 +523,7 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
     """把 config/local.yaml 合并进来。只认下面几个键，拼错就报错。"""
     known = {
         "repo_paths", "repositories", "environments", "codex", "zcode", "panel", "admin",
-        "gate", "notifications", "secrets",
+        "gate", "notifications", "secrets", "worktree_configs",
     }
     unknown = set(local) - known
     if unknown:
@@ -516,7 +543,17 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
     for repo_id, patch in (local.get("repositories") or {}).items():
         if repo_id not in repos:
             raise ConfigError(f"config/local.yaml: 仓库 {repo_id!r} 未注册")
+        if "worktree_config" in patch:
+            raise ConfigError("请在 config/local.yaml 的 worktree_configs 中配置 worktree 文件")
         repos[repo_id] = replace(repos[repo_id], **patch)
+
+    worktree_configs = local.get("worktree_configs", {})
+    if not isinstance(worktree_configs, dict):
+        raise ConfigError("config/local.yaml: worktree_configs 必须是按仓库分组的映射")
+    for repo_id, spec in worktree_configs.items():
+        if repo_id not in repos or repos[repo_id].role != "backend":
+            raise ConfigError(f"config/local.yaml: worktree_configs 的 {repo_id!r} 不是已注册后端")
+        repos[repo_id] = replace(repos[repo_id], worktree_config=_worktree_config(spec, repo_id))
 
     envs = dict(environments)
     for name, patch in (local.get("environments") or {}).items():

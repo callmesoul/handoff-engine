@@ -87,6 +87,52 @@ def make_worker(work, config, store, backend, *, codex=None, host=None, auto_mer
     )
 
 
+@pytest.mark.parametrize("scenario", ["normal", "missing", "unignored", "force-added"])
+def test_worker_initializes_saved_local_worktree_config(tmp_path, scenario):
+    from pathlib import Path
+
+    work, _bare = make_store_repo(tmp_path)
+    tracked = {"src/orders/Order.java": "class Order {}\n"}
+    if scenario != "unignored":
+        tracked[".gitignore"] = "/.env\n"
+    backend = make_bare_remote(tmp_path, "api", tracked)
+    write_config(work, repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)])
+    source = tmp_path / "dev-config"
+    source.mkdir()
+    if scenario != "missing":
+        (source / ".env").write_text("EXAMPLE=test-only\n", encoding="utf-8")
+    (source / "not-allowlisted.txt").touch()
+    (work / "config" / "local.yaml").write_text(
+        f"worktree_configs:\n  org/api:\n    source_dir: '{source.as_posix()}'\n    files: [.env]\n",
+        encoding="utf-8",
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "w1"))
+    task = store.create(make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev")))
+
+    class CheckingCodex(FakeCodex):
+        def run(self, worktree, *args, **kwargs):
+            path = Path(worktree)
+            assert (path / ".env").read_text(encoding="utf-8") == "EXAMPLE=test-only\n"
+            assert not (path / "not-allowlisted.txt").exists()
+            if scenario == "force-added":
+                git(path, "add", "-f", "--", ".env")
+            return super().run(worktree, *args, **kwargs)
+
+    codex = CheckingCodex({"src/orders/Status.java": "enum Status { OPEN }\n"})
+    worker = make_worker(work, config, store, backend, codex=codex)
+    worker.run_once()
+    current = store.get(task["id"])
+    if scenario == "normal":
+        assert current["status"] == "awaiting_merge"
+        assert current["result"]["changed_paths"] == ["src/orders/Status.java"]
+    else:
+        assert current["status"] == "failed"
+        assert ".env" in current["failure"]["message"]
+        assert "EXAMPLE=test-only" not in current["failure"]["message"]
+        assert bool(codex.calls) == (scenario == "force-added")
+
+
 def test_worker_delivers_branch_and_pr(tmp_path):
     work, config, backend, store, task = build(tmp_path)
     codex = FakeCodex({"src/orders/Status.java": "enum Status { OPEN }\n"})

@@ -156,6 +156,20 @@ def _wait_run_done(service, timeout=60):
     )
 
 
+def _wait_followup_done(service, timeout=120):
+    """等后台跟进（等部署 + 验收）真正收尾。
+
+    执行线程现在交付完就放行队列，验收在独立线程里跑；断言验收结果前必须等它结束。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        run = getattr(service, "_active", None)
+        if run is None or getattr(run, "followup_done", False):
+            return
+        time.sleep(0.1)
+    raise AssertionError("后台跟进超时未结束")
+
+
 # -- 查询 -------------------------------------------------------------------
 
 
@@ -1490,6 +1504,7 @@ def test_direct_wait_deployment_auto_verifies_after_delivery(env, tmp_path, monk
         )
         assert status == 200
         _wait_run_done(env.service)
+        _wait_followup_done(env.service)
 
         current = env.store.peek(env.task["id"])
         assert current["status"] == "verified", (
@@ -1507,8 +1522,44 @@ def test_direct_wait_deployment_auto_verifies_after_delivery(env, tmp_path, monk
         httpd.shutdown()
 
 
+def test_followup_does_not_block_the_next_task(env, tmp_path, monkeypatch):
+    """交付完就放行队列：后台跟进跑验收时，执行线程不应再占着 active。
+
+    回归：以前「等部署 + 验收」在 `_execute` 里同步跑，auto 循环看到 active 还是
+    running 就一直 join，下一单只能干等十几分钟；表现为「必须人点一下才继续」。
+    """
+    direct, _remote = _direct_repo_with_origin(tmp_path)
+    env.service._runner_overrides["zcode"] = FakeZcodeCommit(
+        files={"src/orders/Status.java": "enum Status { OPEN }\n"},
+        commit_message="feat: followup",
+    )
+    # 让跟进的验收卡住，模拟慢部署/慢检查
+    gate = threading.Event()
+
+    def slow_deliver(args, config):
+        gate.wait(20)
+        return {"id": args.task_id, "result": "verified", "message": "ok"}
+
+    monkeypatch.setattr("handoff.cli.cmd_deliver", slow_deliver)
+
+    status, _body = _post(
+        f"{env.base_url}/api/tasks/{env.task['id']}/run",
+        {"executor": "zcode", "work_dir": str(direct), "auto_commit": True, "wait_deployment": True},
+    )
+    assert status == 200
+    try:
+        _wait_run_done(env.service)
+        run = env.service._active
+        # 执行线程已结束、验收还在后台跑：队列拿到的不是 "running"
+        assert run.phase == "finished"
+        assert run.followup_done is False
+        assert run.wait_deployment is True
+    finally:
+        gate.set()
+        _wait_followup_done(env.service)
+
+
 def test_direct_wait_deployment_false_stays_delivered(env, tmp_path, monkeypatch):
-    """关掉 wait_deployment 时不触发自动验收，交付后仍停在 delivered。"""
     direct, remote = _direct_repo_with_origin(tmp_path)
     env.service._runner_overrides["zcode"] = FakeZcodeCommit(
         files={"src/orders/Status.java": "enum Status { OPEN }\n"},
@@ -1551,6 +1602,7 @@ def test_direct_without_auto_commit_skips_auto_verify_instead_of_failing(
     )
     assert status == 200
     _wait_run_done(env.service)
+    _wait_followup_done(env.service)
 
     current = env.store.peek(env.task["id"])
     # 交付本身成功，只是没提交

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,11 +90,72 @@ class Workspace:
         if not git(self.cache, "cat-file", "-e", f"{sha}^{{commit}}").ok:
             raise ExecutionError(f"基线提交 {sha} 在仓库 {self.repo.id} 中不可达")
 
+    @staticmethod
+    def _local_config_path(root: Path, name: str) -> Path:
+        path = root
+        for part in name.split("/"):
+            path /= part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ExecutionError(f"worktree 配置不允许经过链接：{name}")
+        return path
+
+    def _seed_local_config(self) -> None:
+        spec = self.repo.worktree_config
+        if spec is None:
+            return
+        source = Path(spec.source_dir).expanduser().resolve()
+        pending = []
+        for name in spec.files:
+            try:
+                target = self._local_config_path(self.path.resolve(), name)
+                tracked = git(self.path, "ls-files", "--", name)
+                ignored = git(self.path, "check-ignore", "--", name)
+                if not tracked.ok or tracked.stdout or not ignored.ok:
+                    raise ExecutionError(f"worktree 配置必须未被跟踪且被 Git 忽略：{name}")
+                if target.is_file():
+                    continue
+                original = self._local_config_path(source, name)
+                if target.exists() or not original.is_file():
+                    raise ExecutionError(f"worktree 配置缺少源文件或目标不是普通文件：{name}")
+                pending.append((name, original, target))
+            except OSError:
+                raise ExecutionError(f"无法检查 worktree 配置：{name}") from None
+        for name, original, target in pending:
+            created = False
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with original.open("rb") as src:
+                    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
+                        created = True
+                        shutil.copyfileobj(src, dst)
+            except OSError:
+                if created:
+                    target.unlink(missing_ok=True)
+                raise ExecutionError(f"无法初始化 worktree 配置：{name}") from None
+
+    def _check_local_config_delivery(self) -> None:
+        spec = self.repo.worktree_config
+        if self.direct is not None or spec is None:
+            return
+        for name in spec.files:
+            tracked = git(self.path, "ls-files", "--", name)
+            history = git(self.path, "log", "-1", "--format=%H", f"{self._base_sha}..HEAD", "--", name)
+            ignored = git(self.path, "check-ignore", "--", name)
+            if not tracked.ok or not history.ok or tracked.stdout or history.stdout or not ignored.ok:
+                raise ExecutionError(f"禁止交付本地 worktree 配置（必须未被跟踪且被 Git 忽略）：{name}")
+
     def prepare(self, base_sha: str) -> Path:
+        self._base_sha = base_sha
         if self.direct is not None:
             return self._prepare_direct()
         if self.reuse is not None:
-            return self._prepare_reuse()
+            path = self._prepare_reuse()
+            self._seed_local_config()
+            return path
         self._ensure_cache()
         self._ensure_commit(base_sha)
         if git(self.cache, "rev-parse", "--verify", f"refs/heads/{self.branch}").ok:
@@ -117,6 +180,7 @@ class Workspace:
         )
         if not add.ok:
             raise GitError("创建 worktree 失败", stderr=clean(add.stderr), returncode=add.returncode)
+        self._seed_local_config()
         return self.path
 
     def _prepare_direct(self) -> Path:
@@ -235,6 +299,7 @@ class Workspace:
         return [line.split("\t", 1)[1] for line in out.splitlines() if line.startswith("160000")]
 
     def stage_and_commit(self, message: str) -> str:
+        self._check_local_config_delivery()
         add = git(self.path, "add", "-A")
         if not add.ok:
             raise GitError("git add 失败", stderr=clean(add.stderr))
