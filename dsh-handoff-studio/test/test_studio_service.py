@@ -623,3 +623,53 @@ def test_service_seeds_environment_before_parent_starts(store_root: Path, monkey
     # app 自己的 load_secret 现在能过（原始报错发生的地方）
     config = Config.load(store_root)
     assert load_secret(config.notifications) == LONG_SECRET.encode("utf-8")
+
+
+def test_auto_work_dir_ignores_repo_paths_fallback(service):
+    """自动配置选了「隔离 worktree」（work_dir 空）就不能再跑进指定目录。
+
+    父类在配置为空时按 verifier.repo_paths 回退；studio 必须短路这个回退，
+    否则人在自动配置里选的隔离模式会被 repo_paths 静默覆盖成目录模式。
+    """
+    service.config.checks.verifier.repo_paths["example/api"] = "D:/project/api"
+    assert service._auto_work_dir("ho-1", {"work_dir": None}) is None
+    assert service._auto_work_dir("ho-1", {}) is None
+    # 显式选了目录仍然生效
+    assert service._auto_work_dir("ho-1", {"work_dir": "D:/project/api"}) == "D:/project/api"
+
+
+def test_background_state_write_does_not_resurrect_stale_auto(service):
+    """后台模型目录同步重写状态文件时，不能把内存里的旧 auto 配置带回去。
+
+    曾经的故障形态：两个引擎并存时，旧实例每 20 秒同步一次目录，把刚保存的
+    worktree 隔离覆盖回「指定目录」。落盘前刷新 mode/auto 就是防这一手。
+    """
+    service._panel_state["auto"]["work_dir"] = "D:/stale/dir"
+    # 磁盘上存的是用户刚保存的隔离配置（先落一次盘，保证状态文件存在）
+    service._remember_studio({"catalog_updated_at": "seed"})
+    disk_state = json.loads(service.state_path.read_text(encoding="utf-8"))
+    disk_state["auto"]["work_dir"] = None
+    service.state_path.write_text(json.dumps(disk_state), encoding="utf-8")
+
+    service._remember_studio({"catalog_updated_at": "now"})
+
+    saved = json.loads(service.state_path.read_text(encoding="utf-8"))
+    assert saved["auto"]["work_dir"] is None
+    assert saved["studio"]["catalog_updated_at"] == "now"
+    assert service._panel_state["auto"]["work_dir"] is None
+
+
+def test_second_engine_cannot_bind_the_same_port(store_root: Path, monkeypatch):
+    """Windows 上必须禁止双引擎同端口：旧实例会分走请求、覆盖新配置。"""
+    from handoff_studio.server import StudioServer
+
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    config = Config.load(store_root)
+    first = StudioServer(studio.StudioService(store_root, config), port=0)
+    host, port = first.start()
+    try:
+        second = StudioServer(studio.StudioService(store_root, config), port=port)
+        with pytest.raises(OSError):
+            second.start()
+    finally:
+        first.stop()

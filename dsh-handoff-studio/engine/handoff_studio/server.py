@@ -13,6 +13,7 @@ HTML。但 **API 形状必须与原来完全一致**，这样新界面就是原�
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import threading
 from http import HTTPStatus
@@ -36,6 +37,18 @@ class _QuietServer(ThreadingHTTPServer):
     # 同时"活着"、请求随机落到旧实例上，状态怎么看都不对（原面板踩过同一个坑）。
     # 关掉它：端口被占就直接报错，而不是静默叠一层。
     allow_reuse_address = False
+
+    # 光 allow_reuse_address=False 在 Windows 上还不够：默认绑定语义下，另一个
+    # 进程仍可能把同一个 127.0.0.1:port 再绑一次（本次就真出了双引擎：两个
+    # `python -m handoff_studio --port 8791` 同时活着，旧实例内存里的 auto 配置
+    # 会把新实例刚保存的 worktree 隔离覆盖回指定目录）。SO_EXCLUSIVEADDRUSE
+    # 让「同一个端口只许一个进程」，第二个实例起服务时直接 WSAEADDRINUSE 退出，
+    # 而不是悄悄分走一半请求。
+    def server_bind(self):  # noqa: ANN001, ANN202 - 与 socketserver 签名一致
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        return super().server_bind()
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001
         exc = sys.exc_info()[1]

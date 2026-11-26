@@ -38,7 +38,7 @@ from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
 from handoff.errors import ConfigError, HandoffError, SchemaError
 from handoff.panel import service as panel_service
-from handoff.panel.service import PanelService
+from handoff.panel.service import PanelService, _clean_path
 from handoff.zcode_runner import PERMISSION_MODES as ZCODE_PERMISSION_MODES
 
 from .notifier import NotificationPump
@@ -759,10 +759,35 @@ class StudioService(PanelService):
 
     def _remember_studio(self, patch: dict) -> None:
         with self._lock:
+            # 落盘前先把 mode/auto 从磁盘刷新一遍。studio 的模型目录每 20 秒自动
+            # 同步一次，每次都会走到这里的 _save_state()，把**整个**状态文件重写；
+            # 如果内存里的 auto 是旧的（比如曾有两个引擎并存，或手改过状态文件），
+            # 这次后台写入就会把刚保存的隔离设置悄悄改回旧值——表现成「选了
+            # worktree 隔离，任务还是跑在指定目录」。只写 studio 自己的键，
+            # auto 以磁盘为准，后台同步就不可能复活旧配置。
+            try:
+                disk = json.loads(self.state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                disk = {}
+            if isinstance(disk, dict):
+                for key in ("mode", "auto"):
+                    if key in disk and isinstance(disk[key], type(self._panel_state.get(key))):
+                        self._panel_state[key] = disk[key]
             studio = self._studio_state()
             studio.update({k: v for k, v in patch.items() if v is not None})
             self._panel_state["studio"] = studio
             self._save_state()
+
+    def _auto_work_dir(self, task_id: str, auto_cfg: dict) -> str | None:
+        """自动模式的工作目录：只认自动配置里显式选的目录。
+
+        父类在配置为空时会回退到 verifier.repo_paths（按任务仓库猜一个目录），
+        那是原面板的语义。studio 里「work_dir 为空」有明确含义——隔离 worktree
+        （见 _default_state 的注释）；在这里偷偷塞回 repo_paths，人在自动配置里
+        选的「worktree 隔离」就会被无视，任务照旧跑进原来那个指定目录。所以
+        studio 必须短路：没选目录就返回 None，让 worker 正常建隔离 worktree。
+        """
+        return _clean_path(auto_cfg.get("work_dir")) or None
 
     def _executor_health(self, name: str) -> dict:
         """dsh 的健康检查要在这里短路：没配地址时别去连一个不存在的端口。"""
