@@ -205,6 +205,21 @@ def head_sha(repo_path: str | Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _copy_repo_file(src: Path, dest: Path) -> None:
+    """复制文件进交接仓。文本文件统一转 LF 再落盘。
+
+    交接仓 .gitattributes 对 *.md/*.json/*.yaml 强制 eol=lf；若按原始字节复制，
+    CRLF 文件记录的 sha256 在 git 提交规范化后会与仓库实际文件不一致。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = src.read_bytes()
+    if b"\x00" not in data:
+        try:
+            data = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    dest.write_bytes(data)
+
+
 def cmd_create(args, config: Config) -> dict:
     root = config.root
     store = TaskStore(root, config, push=not args.no_push)
@@ -323,7 +338,7 @@ def cmd_create(args, config: Config) -> dict:
         dest_dir = store.contract_dir(task_id)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / src.name
-        shutil.copyfile(src, dest)
+        _copy_repo_file(src, dest)
         draft["contract"] = {
             "kind": args.contract_kind,
             "path": str(dest.relative_to(root)).replace(os.sep, "/"),
@@ -340,7 +355,7 @@ def cmd_create(args, config: Config) -> dict:
             dest_dir = store.artifact_dir(task_id)
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / src.name
-            shutil.copyfile(src, dest)
+            _copy_repo_file(src, dest)
             repro.setdefault("attachments", []).append(
                 {
                     "kind": "store_path",
@@ -623,6 +638,17 @@ def cmd_amend(args, config: Config) -> dict:
         task["acceptance"] = amendment["acceptance"]
         # 修订文件同样可能是草稿占位（contracts/<id>/...），落库前换真实路径。
         resolve_id_placeholders(task["id"], task)
+        # 清理早期 worker 写入、但当前 schema 已由标准字段替代的别名。
+        task["result"].pop("executor", None)
+        task["result"].pop("executor_session_id", None)
+        if contract_src is not None:
+            dest = store.contract_dir(task["id"]) / contract_src.name
+            _copy_repo_file(contract_src, dest)
+            task["contract"] = {
+                "kind": (task.get("contract") or {}).get("kind", "text"),
+                "path": str(dest.relative_to(config.root)).replace(os.sep, "/"),
+                "sha256": schema.sha256_file(dest),
+            }
         placeholder_names, _registered = _secret_files.requirement_usage(task, config)
         if "required_secrets" in amendment:
             explicit_requirements = amendment.get("required_secrets") or []
