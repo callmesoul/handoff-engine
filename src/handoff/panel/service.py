@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import io
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -51,6 +52,10 @@ _FRONTEND_CACHE_TTL_SECONDS = 3.0
 # 心跳超过 2 小时没动过的视为僵尸租约，不再阻塞自动队列。
 _AUTO_BUSY_STATUSES = ("claimed", "in_progress", "verifying")
 _AUTO_BUSY_MAX_AGE_SECONDS = 7200.0
+# 面板更新的业务密钥既会进入 JSON 请求，也会经认证加密发给后端；限制单值和整批
+# 大小，避免异常输入撑爆本机面板或通知 listener 的 16 KiB 请求上限。
+_PANEL_SECRET_MAX_BYTES = 2048
+_PANEL_SECRET_BATCH_MAX_BYTES = 8 * 1024
 # 「恢复推进」只接手交付链路中途断掉的任务；其余状态各有自己的入口
 _ADVANCE_STATES = frozenset(
     {"delivered", "awaiting_merge", "merged", "deployed", "verifying"}
@@ -110,6 +115,53 @@ def _path_list(value) -> list[str]:
         if cleaned:
             out.append(cleaned)
     return out
+
+
+def _atomic_write_secret(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """在目标目录内原子替换密钥文件，避免读到半截值。"""
+    parent_existed = path.parent.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    temporary = path.with_name(f".{path.name}.tmp-{ids.ulid()}")
+    descriptor = None
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = None
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _restore_secret_files(snapshots: dict[Path, tuple[bool, bytes, int]]) -> None:
+    """尽力把前端本机密钥恢复到更新前的完整字节和权限。"""
+    errors: list[str] = []
+    for path, (existed, data, mode) in snapshots.items():
+        try:
+            if existed:
+                _atomic_write_secret(path, data, mode=mode)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(type(exc).__name__)
+    if errors:
+        raise ExecutionError("前端密钥回滚失败: " + ", ".join(errors))
 
 
 @dataclass
@@ -231,6 +283,11 @@ class PanelService:
         """
         if self.role != "backend":
             raise HandoffError(f"前端面板不支持后端操作: {operation}")
+
+    def _require_frontend(self, operation: str) -> None:
+        """密钥值只能从前端本机面板发起，后端控制台不得代填。"""
+        if self.role != "frontend":
+            raise HandoffError(f"后端面板不支持前端操作: {operation}")
 
     # -- 状态持久化 ----------------------------------------------------------
     def _default_state(self) -> dict:
@@ -532,6 +589,171 @@ class PanelService:
             "task": task,
             "events": events,
             "frontend": self.frontend_sessions().get(task_id),
+        }
+
+    def update_task_secrets(self, task_id: str, payload: dict) -> dict:
+        """更新任务声明的前端本机密钥，并同步写入后端后做同值确认。
+
+        明文只存在于 loopback 请求和内存中；任务、事件、Git、日志及响应均不保存或
+        回显。只有本机写入、后端签名 provision 响应和最终 preflight 全部成功才返回
+        ``updated``。
+        """
+        self._require_frontend("更新任务密钥")
+        if not self.config.secrets.provision_push:
+            raise ConfigError(
+                "前端密钥推送未启用；请先在 config/local.yaml 设置 secrets.provision_push: true"
+            )
+        if not isinstance(payload, dict) or set(payload) != {"secrets"}:
+            raise SchemaError("密钥更新正文只允许 secrets 字段")
+        rows = payload.get("secrets")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 50:
+            raise SchemaError("secrets 必须包含 1..50 项")
+        # 通知 listener 把单个请求体限制为 16 KiB；密文含 nonce/tag/base64 开销，
+        # 这里预留一半给协议信封，明确拒绝过大的批量而不是让后端 413。
+        if sum(
+            len(str(item.get("value") or "").encode("utf-8"))
+            for item in rows
+            if isinstance(item, dict)
+        ) > _PANEL_SECRET_BATCH_MAX_BYTES:
+            raise SchemaError(f"一次更新的密钥总字节数不能超过 {_PANEL_SECRET_BATCH_MAX_BYTES}")
+
+        task = self._store().peek(task_id)
+        declared_raw = task.get("required_secrets") or []
+        if not declared_raw:
+            raise SchemaError("该任务没有声明需要更新的密钥")
+        declared: dict[tuple[str, str], dict] = {}
+        for index, raw in enumerate(declared_raw):
+            item = secret_files.normalize_requirement_for_config(
+                raw, self.config, where=f"任务 required_secrets[{index}]"
+            )
+            declared[(item["ref"], item["env"])] = item
+
+        updates: list[dict] = []
+        values: dict[tuple[str, str], str] = {}
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or set(row) != {"ref", "env", "value"}:
+                raise SchemaError(f"secrets[{index}] 必须且只能包含 ref/env/value")
+            requirement = secret_files.normalize_requirement_for_config(
+                {"ref": row.get("ref"), "env": row.get("env"), "same_value": True},
+                self.config,
+                where=f"secrets[{index}]",
+            )
+            key = (requirement["ref"], requirement["env"])
+            if key not in declared:
+                raise SchemaError(
+                    f"secrets[{index}] 的 {requirement['ref']} → {requirement['env']} "
+                    "不是该任务声明的密钥"
+                )
+            if key in values:
+                raise SchemaError(f"secrets[{index}] 重复")
+            value = row.get("value")
+            if not isinstance(value, str) or not value:
+                raise SchemaError(f"secrets[{index}].value 必须是非空字符串")
+            if value.endswith(("\r", "\n")):
+                raise SchemaError(f"secrets[{index}].value 末尾不能包含换行")
+            if len(value.encode("utf-8")) > _PANEL_SECRET_MAX_BYTES:
+                raise SchemaError(
+                    f"secrets[{index}].value 不能超过 {_PANEL_SECRET_MAX_BYTES} 字节"
+                )
+            updates.append(requirement)
+            values[key] = value
+
+        targets: dict[Path, str] = {}
+        for requirement in updates:
+            path = self.config.secrets.path(
+                self.root, requirement["env"], ref=requirement["ref"]
+            )
+            if path is None:
+                raise ConfigError(
+                    f"密钥 {requirement['ref']} 未配置本机文件路径；"
+                    "请先在 config/local.yaml 的 secrets.refs 中配置"
+                )
+            if path.is_symlink():
+                raise ConfigError(f"密钥 {requirement['ref']} 的本机文件不能是符号链接")
+            path = path.resolve(strict=False)
+            if path.exists() and not path.is_file():
+                raise ConfigError(f"密钥 {requirement['ref']} 的本机路径不是文件")
+            value = values[(requirement["ref"], requirement["env"])]
+            previous = targets.get(path)
+            if previous is not None and previous != value:
+                raise SchemaError("多个任务密钥指向同一个本机文件但提交了不同值")
+            targets[path] = value
+
+        with self._lock:
+            snapshots: dict[Path, tuple[bool, bytes, int]] = {}
+            for path in targets:
+                existed = path.exists()
+                try:
+                    data = path.read_bytes() if existed else b""
+                    mode = (path.stat().st_mode & 0o777) if existed else 0o600
+                except OSError as exc:
+                    raise ExecutionError("无法读取前端本机密钥文件") from exc
+                snapshots[path] = (existed, data, mode)
+
+            try:
+                for path, value in targets.items():
+                    _atomic_write_secret(path, value.encode("utf-8"))
+                effective = secret_files.secret_env(self.config, updates)
+                if any(
+                    effective.get(item["env"])
+                    != values[(item["ref"], item["env"])]
+                    for item in updates
+                ):
+                    raise ExecutionError(
+                        "前端本机密钥文件已写入，但进程环境变量覆盖了新值"
+                    )
+            except Exception as exc:
+                try:
+                    _restore_secret_files(snapshots)
+                except HandoffError as rollback_exc:
+                    raise ExecutionError(
+                        f"前端密钥更新失败且回滚失败: {type(rollback_exc).__name__}"
+                    ) from exc
+                if isinstance(exc, HandoffError):
+                    raise
+                raise ExecutionError(
+                    f"前端密钥更新失败: {type(exc).__name__}"
+                ) from exc
+
+            try:
+                provisioned = notification.provision_secrets(
+                    self.root, self.config.notifications, updates
+                )
+            except Exception as exc:
+                try:
+                    _restore_secret_files(snapshots)
+                except HandoffError as rollback_exc:
+                    raise ExecutionError(
+                        f"后端密钥同步失败且前端回滚失败: {type(rollback_exc).__name__}"
+                    ) from exc
+                if isinstance(exc, HandoffError):
+                    raise
+                # 非 HandoffError 可能来自底层 HTTP/加密库，消息里可能夹带配置或
+                # 响应片段；只暴露异常类型，避免把敏感信息带回面板。
+                raise ExecutionError(
+                    f"后端密钥同步失败: {type(exc).__name__}"
+                ) from exc
+
+            # provision 的签名响应确认后端写入；再强制 same_value 预检，避免仅凭 ACK
+            # 就向 UI 报成功。预检失败时保留新值，便于用户重试确认且避免把已确认写入
+            # 的后端与前端主动改成不同版本。
+            confirmed = notification.preflight_secrets(
+                self.root, self.config.notifications, updates
+            )
+
+        return {
+            "status": "updated",
+            "task_id": task_id,
+            "updated": [
+                {"ref": item["ref"], "env": item["env"]}
+                for item in updates
+            ],
+            "frontend": {"status": "written"},
+            "backend": {
+                "status": "confirmed",
+                "provision_request_id": provisioned.get("request_id"),
+                "preflight_request_id": confirmed.get("request_id"),
+            },
         }
 
     def _read_events(self, task_id: str) -> list[dict]:
