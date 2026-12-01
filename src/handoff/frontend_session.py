@@ -36,7 +36,7 @@ FRONTEND_EXECUTORS = (EXECUTOR_CODEX, EXECUTOR_DSH)
 
 #: 老库没有这些列，打开时补上。
 _SESSIONS_COLUMNS = {"executor": "TEXT NOT NULL DEFAULT 'codex'"}
-_COMPLETIONS_COLUMNS = {"last_stderr": "TEXT"}
+_COMPLETIONS_COLUMNS = {"last_stderr": "TEXT", "skipped_at": "TEXT"}
 
 # `codex queue` 连接 Desktop app-server 所需的非敏感环境。systemd user service
 # 不会继承 Desktop 启动后的动态 named pipe，因此派发时从同用户活动进程刷新。
@@ -292,7 +292,7 @@ class FrontendSessions:
                 conn.execute(
                     """
                     SELECT * FROM completions
-                    WHERE dispatched_at IS NULL AND next_attempt_at <= ?
+                    WHERE dispatched_at IS NULL AND skipped_at IS NULL AND next_attempt_at <= ?
                     ORDER BY created_at, event_id LIMIT ?
                     """,
                     (time.time(), limit),
@@ -322,9 +322,21 @@ class FrontendSessions:
                 ),
             )
 
+    def skipped(self, event_id: str, *, reason: str) -> None:
+        """没有原前端会话可派发:标记一次即终态,不再进退避重试。"""
+        with _connect(self.path) as conn:
+            conn.execute(
+                "UPDATE completions SET skipped_at=?, last_error=? WHERE event_id=?",
+                (iso(), clean(reason, 1000), event_id),
+            )
+
     def pending_count(self) -> int:
         with _connect(self.path) as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM completions WHERE dispatched_at IS NULL").fetchone()[0])
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM completions WHERE dispatched_at IS NULL AND skipped_at IS NULL"
+                ).fetchone()[0]
+            )
 
     def completion_history(
         self,
@@ -334,7 +346,7 @@ class FrontendSessions:
         limit: int = 50,
     ) -> dict:
         """查询 task.completed 的本地持久化及派发历史。"""
-        states = {"all", "pending", "failed", "dispatched"}
+        states = {"all", "pending", "failed", "dispatched", "skipped"}
         if dispatch_state not in states:
             raise SchemaError(f"未知 completion 派发状态: {dispatch_state}")
         if limit < 1:
@@ -348,9 +360,10 @@ class FrontendSessions:
 
         state_where = {
             "all": None,
-            "pending": "dispatched_at IS NULL AND last_error IS NULL",
-            "failed": "dispatched_at IS NULL AND last_error IS NOT NULL",
+            "pending": "dispatched_at IS NULL AND skipped_at IS NULL AND last_error IS NULL",
+            "failed": "dispatched_at IS NULL AND skipped_at IS NULL AND last_error IS NOT NULL",
             "dispatched": "dispatched_at IS NOT NULL",
+            "skipped": "skipped_at IS NOT NULL",
         }[dispatch_state]
         record_where = [*base_where]
         if state_where:
@@ -364,9 +377,10 @@ class FrontendSessions:
                 """
                 SELECT
                     COUNT(*) AS total,
-                    SUM(CASE WHEN dispatched_at IS NULL AND last_error IS NULL THEN 1 ELSE 0 END) AS pending,
-                    SUM(CASE WHEN dispatched_at IS NULL AND last_error IS NOT NULL THEN 1 ELSE 0 END) AS failed,
-                    SUM(CASE WHEN dispatched_at IS NOT NULL THEN 1 ELSE 0 END) AS dispatched
+                    SUM(CASE WHEN dispatched_at IS NULL AND skipped_at IS NULL AND last_error IS NULL THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN dispatched_at IS NULL AND skipped_at IS NULL AND last_error IS NOT NULL THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN dispatched_at IS NOT NULL THEN 1 ELSE 0 END) AS dispatched,
+                    SUM(CASE WHEN skipped_at IS NOT NULL THEN 1 ELSE 0 END) AS skipped
                 FROM completions
                 """
                 + where_sql(base_where),
@@ -387,7 +401,9 @@ class FrontendSessions:
         for row in rows:
             payload = json.loads(row["payload"])
             state = (
-                "dispatched"
+                "skipped"
+                if row["skipped_at"] is not None
+                else "dispatched"
                 if row["dispatched_at"] is not None
                 else "failed"
                 if row["last_error"] is not None
@@ -406,6 +422,7 @@ class FrontendSessions:
                     "dispatch_state": state,
                     "queued_at": row["created_at"],
                     "dispatched_at": row["dispatched_at"],
+                    "skipped_at": row["skipped_at"],
                     "attempts": row["attempts"],
                     "next_attempt_at": row["next_attempt_at"],
                     "last_error": row["last_error"],
@@ -421,6 +438,7 @@ class FrontendSessions:
                 "pending": int(summary["pending"] or 0),
                 "failed": int(summary["failed"] or 0),
                 "dispatched": int(summary["dispatched"] or 0),
+                "skipped": int(summary["skipped"] or 0),
             },
             "matched": int(matched),
             "returned": len(records),
@@ -528,8 +546,19 @@ class FrontendDispatcher:
     def send_due(self, *, limit: int = 20) -> dict:
         sent = 0
         failed = 0
+        skipped = 0
         errors: list[dict] = []
         for row in self.sessions.due(limit):
+            payload = json.loads(row["payload"])
+            if self.sessions.session(payload["task_id"]) is None:
+                # 老任务、手工补发的历史任务没有登记过原前端会话,重试永远不会成功;
+                # 直接标记不可派发,免得队列无限退避、日志每 5 分钟刷一次。
+                self.sessions.skipped(
+                    row["event_id"],
+                    reason=f"任务 {payload['task_id']} 未登记原前端会话,已标记不可派发",
+                )
+                skipped += 1
+                continue
             try:
                 self._send(row)
                 self.sessions.dispatched(row["event_id"])
@@ -553,6 +582,7 @@ class FrontendDispatcher:
         return {
             "sent": sent,
             "failed": failed,
+            "skipped": skipped,
             "pending": self.sessions.pending_count(),
             "errors": errors,
         }

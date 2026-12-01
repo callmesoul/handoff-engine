@@ -81,10 +81,16 @@ def test_completion_round_trip_queues_original_thread_once(tmp_path, monkeypatch
         payload = completed()
         event_id = sender.enqueue(payload)
         assert sender.send_due(event_id=event_id)["sent"] == 1
-        assert dispatcher.send_due() == {"sent": 1, "failed": 0, "pending": 0, "errors": []}
+        assert dispatcher.send_due() == {"sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
 
         history = dispatcher.sessions.completion_history(task_id=TASK_ID, dispatch_state="dispatched")
-        assert history["summary"] == {"total": 1, "pending": 0, "failed": 0, "dispatched": 1}
+        assert history["summary"] == {
+            "total": 1,
+            "pending": 0,
+            "failed": 0,
+            "dispatched": 1,
+            "skipped": 0,
+        }
         assert history["matched"] == 1
         assert history["records"][0]["event_id"] == event_id
         assert history["records"][0]["dispatch_state"] == "dispatched"
@@ -133,7 +139,8 @@ def test_codex_restore_model_is_passed_to_queue(tmp_path, monkeypatch):
     assert calls[0][-2:] == ["--model", "gpt-5.3-codex"]
 
 
-def test_completion_without_session_stays_pending(tmp_path, monkeypatch):
+def test_completion_without_session_is_marked_skipped_once(tmp_path, monkeypatch):
+    """没有原前端会话的任务派发不出去:标记一次即终态,不再退避重试。"""
     monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
     cfg = config(tmp_path)
     dispatcher = FrontendDispatcher(tmp_path, cfg)
@@ -142,13 +149,24 @@ def test_completion_without_session_stays_pending(tmp_path, monkeypatch):
     result = dispatcher.send_due()
 
     assert result["sent"] == 0
-    assert result["failed"] == 1
-    assert result["pending"] == 1
-    assert "未登记原前端会话" in result["errors"][0]["error"]
+    assert result["failed"] == 0
+    assert result["skipped"] == 1
+    assert result["pending"] == 0
+    assert result["errors"] == []
 
-    history = dispatcher.sessions.completion_history(dispatch_state="failed")
-    assert history["summary"] == {"total": 1, "pending": 0, "failed": 1, "dispatched": 0}
-    assert history["records"][0]["attempts"] == 1
+    # 标记后不会再被 due() 捞起来重试
+    assert dispatcher.send_due() == {"sent": 0, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
+
+    history = dispatcher.sessions.completion_history(dispatch_state="skipped")
+    assert history["summary"] == {
+        "total": 1,
+        "pending": 0,
+        "failed": 0,
+        "dispatched": 0,
+        "skipped": 1,
+    }
+    assert history["records"][0]["dispatch_state"] == "skipped"
+    assert history["records"][0]["skipped_at"] is not None
     assert "未登记原前端会话" in history["records"][0]["last_error"]
     assert history["records"][0]["last_stderr"] is None
 
@@ -281,7 +299,13 @@ def test_frontend_completions_cli_queries_dispatched_history(tmp_path, capsys):
     assert code == 0
     output = json.loads(capsys.readouterr().out)
     assert output["ok"] is True
-    assert output["summary"] == {"total": 1, "pending": 0, "failed": 0, "dispatched": 1}
+    assert output["summary"] == {
+        "total": 1,
+        "pending": 0,
+        "failed": 0,
+        "dispatched": 1,
+        "skipped": 0,
+    }
     assert output["matched"] == 1
     assert output["returned"] == 1
     assert output["records"][0]["event_id"] == payload["event_id"]

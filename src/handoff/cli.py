@@ -1684,7 +1684,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--state",
         default="all",
-        choices=["all", "pending", "failed", "dispatched"],
+        choices=["all", "pending", "failed", "dispatched", "skipped"],
         help="按派发状态过滤（默认 all）",
     )
     p.add_argument("--limit", type=int, default=50, help="最多返回多少条记录（默认 50）")
