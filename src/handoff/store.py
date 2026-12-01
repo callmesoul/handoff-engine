@@ -52,6 +52,42 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
     return git(root, "merge-base", "--is-ancestor", ancestor, descendant).ok
 
 
+# 判断两份快照是否表达同一个事实时要忽略的字段:它们只记录"什么时候落的盘",
+# 不承载任何业务判断。两端各跑一遍同一次验收,任务单与事件的差异**只**在这些
+# 字段上(实测:started_at / duration_ms / updated_at / occurred_at / event_id)。
+_VOLATILE_KEYS = frozenset(
+    {
+        "created_at",
+        "updated_at",
+        "occurred_at",
+        "started_at",
+        "finished_at",
+        "duration_ms",
+        "duration_seconds",
+        "event_id",
+    }
+)
+
+
+def _scrub_volatile(value):
+    """递归剔掉时间/运行时字段,剩下的才是可比对的业务事实。"""
+    if isinstance(value, dict):
+        return {k: _scrub_volatile(v) for k, v in value.items() if k not in _VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_scrub_volatile(v) for v in value]
+    return value
+
+
+def _load_json_text(text: str | None) -> dict | None:
+    if text is None:
+        return None
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 class _FatalConflict(ConflictError):
     """不可重试的 revision 冲突。
 
@@ -184,11 +220,139 @@ class TaskStore:
         rebase = git(self.root, "rebase", target)
         if not rebase.ok:
             git(self.root, "rebase", "--abort")
+            # 冲突里有一类是"语义重复":两端各写了一遍同一个事实(典型是两边同时跑了
+            # 同一次验收,各自落地一份等价快照 + 自己的 event_id),本地这些提交不含
+            # 任何远端没有的信息。硬失败会把整个 clone 卡死——listener 每轮
+            # rebase→abort,CLI/面板读任务永远报同一句错,直到人工介入(实际发生过)。
+            # 只有**每个**本地独有文件都能证明是重复时才自动化解,否则照旧人工处理。
+            redundant, reasons = self._diverges_only_by_duplicates(target)
+            if redundant:
+                head_now = git_out(self.root, "rev-parse", "HEAD")
+                backup = self._keep_backup_ref(head_now)
+                reset = git(self.root, "reset", "--hard", target)
+                if not reset.ok:
+                    raise GitError("reset --hard 失败", stderr=clean(reset.stderr))
+                logger.warning(
+                    "交接仓分叉仅由语义重复构成,已丢弃本地重复提交并对齐远端: %s;"
+                    "原提交留存为 %s,需要时可查回",
+                    "; ".join(reasons),
+                    backup or f"<备份引用创建失败> {head_now}",
+                )
+                return
+            logger.warning("交接仓分叉无法自动化解: %s", "; ".join(reasons))
             raise GitError(
                 "本地未推送提交与远端分叉，rebase 失败，请人工处理该 clone",
                 stderr=clean(rebase.stderr),
                 returncode=rebase.returncode,
             )
+
+    # -- 分叉判定 ----------------------------------------------------------
+    def _blob_text(self, rev: str, rel: str) -> str | None:
+        """读某个 commit 里指定路径的内容;不存在返回 None。"""
+        res = git(self.root, "show", f"{rev}:{rel}")
+        return res.stdout if res.ok else None
+
+    def _blob_sha(self, rev: str, rel: str) -> str | None:
+        res = git(self.root, "rev-parse", f"{rev}:{rel}")
+        return res.stdout.strip() if res.ok else None
+
+    def _remote_paths(self, rev: str, prefix: str) -> list[str]:
+        res = git(self.root, "ls-tree", "-r", "--name-only", rev, "--", prefix)
+        if not res.ok:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+    def _event_twin(self, target: str, rel: str, local_event: dict) -> str | None:
+        """同一任务的事件目录里,远端有没有表达同一事实的另一个 event_id。"""
+        key = (
+            local_event.get("type"),
+            local_event.get("task_revision"),
+            local_event.get("from_status"),
+            local_event.get("to_status"),
+        )
+        for name in self._remote_paths(target, str(Path(rel).parent)):
+            if name == rel:
+                continue
+            other = _load_json_text(self._blob_text(target, name))
+            if other is None:
+                continue
+            if (
+                other.get("type"),
+                other.get("task_revision"),
+                other.get("from_status"),
+                other.get("to_status"),
+            ) == key:
+                return Path(name).name
+        return None
+
+    def _duplicate_reason(self, target: str, rel: str) -> str | None:
+        """`rel` 的本地独有改动是不是"远端已有的事实"?是就返回原因,否则 None。
+
+        一律从 git 对象读内容(不读工作区),判定与工作区是否干净无关。
+        """
+        tasks_prefix = f"{self.config.store.tasks_dir.strip('/')}/"
+        events_prefix = f"{self.config.store.events_dir.strip('/')}/"
+        if rel.startswith(events_prefix):
+            # 事件文件名带 ULID,同一个事实在两端天然是两个不同的文件名,所以不能拿
+            # "远端有没有这个路径"当判据,只能按 (task_revision, type, 前后状态) 找兄弟。
+            local_event = _load_json_text(self._blob_text("HEAD", rel))
+            if local_event is None:
+                return None
+            remote_text = self._blob_text(target, rel)
+            remote_event = _load_json_text(remote_text) if remote_text is not None else None
+            if remote_event is not None and _scrub_volatile(local_event) == _scrub_volatile(remote_event):
+                return f"{rel}: 远端已有等价事件"
+            twin = self._event_twin(target, rel, local_event)
+            if twin:
+                return f"{rel}: 远端 {twin} 是同一 task_revision + 同类型的事件"
+            return None
+        remote_text = self._blob_text(target, rel)
+        if remote_text is None:
+            # 远端根本没有这个文件:这是本地新增(新任务单/新材料),reset 会丢掉真实信息。
+            return None
+        if rel.startswith(tasks_prefix):
+            local_doc = _load_json_text(self._blob_text("HEAD", rel))
+            remote_doc = _load_json_text(remote_text)
+            if local_doc is None or remote_doc is None:
+                return None
+            if _scrub_volatile(local_doc) == _scrub_volatile(remote_doc):
+                return f"{rel}: 任务单剥掉时间字段后与远端逐字段相同"
+            local_rev = local_doc.get("revision")
+            remote_rev = remote_doc.get("revision")
+            if isinstance(local_rev, int) and isinstance(remote_rev, int) and remote_rev > local_rev:
+                return f"{rel}: 远端已是更新的 r{remote_rev}(本地 r{local_rev}),旧快照已过期"
+            return None
+        local_blob = self._blob_sha("HEAD", rel)
+        if local_blob and local_blob == self._blob_sha(target, rel):
+            return f"{rel}: 内容与远端完全一致"
+        return None
+
+    def _diverges_only_by_duplicates(self, target: str) -> tuple[bool, list[str]]:
+        """本地独有提交是不是整批"语义重复"——不含任何远端没有的信息。"""
+        merge_base = git(self.root, "merge-base", "HEAD", target)
+        if not merge_base.ok:
+            return False, ["无法确定与远端的共同祖先"]
+        diff = git(self.root, "diff", "--name-only", merge_base.stdout.strip(), "HEAD")
+        if not diff.ok:
+            return False, ["无法列出本地独有改动"]
+        changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+        if not changed:
+            return True, ["本地独有提交不含任何文件变化(空提交)"]
+        reasons: list[str] = []
+        for rel in changed:
+            reason = self._duplicate_reason(target, rel)
+            if reason is None:
+                return False, [f"{rel}: 含远端没有的信息,必须人工处理"]
+            reasons.append(reason)
+        return True, reasons
+
+    def _keep_backup_ref(self, head: str) -> str:
+        """自动丢弃重复提交前先留引用,保住事后可查、可恢复。"""
+        if not head:
+            return ""
+        stamp = now().strftime("%Y%m%dT%H%M%S")
+        ref = f"refs/handoff-backup/{stamp}-{head[:12]}"
+        return ref if git(self.root, "update-ref", ref, head).ok else ""
 
     def task_commit(self, task_id: str) -> str:
         """该任务单最后一次落盘的 commit（补发完成通知用）。

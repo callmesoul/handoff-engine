@@ -11,6 +11,7 @@ from handoff.cli import main as cli_main
 from handoff.config import Config
 from handoff.deploy import CommitAncestry
 from handoff.store import Actor, TaskStore
+from handoff.verifier import Verifier
 from handoff.worker import Worker, WorkerOptions
 from helpers import (
     FakeCodex,
@@ -179,6 +180,94 @@ def test_record_result_unblocks_a_manually_committed_direct_delivery(tmp_path):
 
     events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
     assert any(e["type"] == "audit.correction_recorded" for e in events)
+
+
+def test_deliver_reuses_the_peer_conclusion_instead_of_writing_again(tmp_path, monkeypatch):
+    """两端同时验收同一任务时,后写的一方必须复用对端结论,不能再落一份等价快照。
+
+    回归 2026-11-30 事故:两端各写了一份 r12 验收快照(只差 event_id 与时间),
+    rebase 必然冲突,sync 永久失败,交接仓上所有 CLI/面板读任务全被卡死。
+    """
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    env_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    try:
+        work, _bare = make_store_repo(tmp_path)
+        backend = make_bare_remote(tmp_path, "api-race", {"src/orders/Order.java": "class Order {}\n"})
+        write_config(
+            work,
+            repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)],
+            environments=[
+                {
+                    "name": "dev",
+                    "url": env_url,
+                    "version_path": "/version",
+                    "shared": False,
+                    "concurrency_group": "deploy-dev",
+                }
+            ],
+        )
+        config = Config.load(work)
+        store = TaskStore(work, config, actor=Actor("worker", "w1"))
+        checks = [
+            {
+                "id": "orders",
+                "type": "http",
+                "method": "GET",
+                "url": "{base_url}/api/orders?page=1",
+                "expect_status": 200,
+            }
+        ]
+        task = make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev"), checks=checks)
+        store.create(task)
+
+        worker = Worker(
+            work,
+            config,
+            WorkerOptions(worker_id="w1", lease_seconds=900, auto_merge=True, heartbeat_interval_seconds=9999),
+            store=store,
+            codex=FakeCodex({"src/orders/Status.java": "enum Status { OPEN }\n"}),
+            host=FakeHost(merged=True, remotes={"org/api": backend}),
+            logger=lambda _m: None,
+        )
+        worker.run_once()
+        assert store.get(task["id"])["status"] == "merged"
+
+        monkeypatch.setattr(
+            CommitAncestry,
+            "contains",
+            lambda _self, target, observed: (target == MERGE_SHA and observed == DEPLOYED_SHA, None),
+        )
+
+        real_run = Verifier.run
+
+        def run_with_peer(self, task, *, base_url=None, observed_sha=None):
+            """跑完真实验收后,模拟对端在同一个 revision 窗口里写下了同一个结论。"""
+            results = real_run(self, task, base_url=base_url, observed_sha=observed_sha)
+            peer = TaskStore(work, config, actor=Actor("worker", "peer"))
+            peer.update(
+                task["id"],
+                expected_revision=peer.get(task["id"])["revision"],
+                mutate=lambda t: t.__setitem__("status", "verified"),
+                event_type="verification.completed",
+                summary="对端同时验收通过",
+            )
+            return results
+
+        monkeypatch.setattr(Verifier, "run", run_with_peer)
+
+        code = cli_main(["--root", str(work), "deliver", task["id"]])
+        assert code == 0
+
+        final = store.get(task["id"])
+        assert final["status"] == "verified"
+        events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+        verification = [e for e in events if e["type"] == "verification.completed"]
+        assert len(verification) == 1, "deliver 不该再写第二份等价验收结论"
+        assert verification[0]["summary"] == "对端同时验收通过"
+    finally:
+        httpd.shutdown()
 
 
 def test_record_result_rejects_a_malformed_sha(tmp_path):
