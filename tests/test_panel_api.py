@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import urllib.request
+from urllib.parse import urlencode
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -320,6 +321,11 @@ def test_frontend_panel_serves_dedicated_page_and_minimal_state(frontend_env):
     assert "前端任务面板" in html
     assert "更新任务密钥" in html
     assert "双端更新并确认" in html
+    assert "取消任务" in html
+    assert 'id="cancel-task-overlay"' in html
+    assert 'id="search-input"' in html
+    assert "全文搜索" in html
+    assert "window.confirm" not in html
     for backend_control in ("全自动", "开始执行", "释放租约", "恢复推进", "执行日志"):
         assert backend_control not in html
 
@@ -364,6 +370,7 @@ def test_frontend_panel_allows_frontend_mutations(frontend_env, env, monkeypatch
     monkeypatch.setattr(service, "create_task", lambda payload: {"id": "ho-frontend"})
     monkeypatch.setattr(service, "deliver", lambda task_id: {"task_id": task_id, "started": True})
     monkeypatch.setattr(service, "accept", lambda task_id, reason: {"id": task_id, "reason": reason})
+    monkeypatch.setattr(service, "cancel_task", lambda task_id, reason: {"id": task_id, "reason": reason})
     monkeypatch.setattr(
         service,
         "update_task_secrets",
@@ -374,6 +381,7 @@ def test_frontend_panel_allows_frontend_mutations(frontend_env, env, monkeypatch
     assert _post(f"{frontend_env.base_url}/api/tasks", {"title": "x"})[0] == 200
     assert _post(f"{frontend_env.base_url}/api/deliver", {"task_id": env.task["id"]})[0] == 200
     assert _post(f"{frontend_env.base_url}/api/tasks/{env.task['id']}/accept", {"reason": "ok"})[0] == 200
+    assert _post(f"{frontend_env.base_url}/api/tasks/{env.task['id']}/cancel", {"reason": "ok"})[0] == 200
     assert _post(
         f"{frontend_env.base_url}/api/tasks/{env.task['id']}/secrets",
         {"secrets": [{"ref": "ref", "env": "TASK_TOKEN", "value": "new"}]},
@@ -1598,6 +1606,9 @@ class _FakeAdvanceStore:
     def transition(self, task_id, to, **kw):
         self.transitions.append((to, kw))
         self.task["status"] = to
+        mutate = kw.get("mutate")
+        if mutate:
+            mutate(self.task)
         self.task["revision"] = int(self.task.get("revision", 1)) + 1
         return self.peek(task_id)
 
@@ -1712,6 +1723,38 @@ def test_accept_api_marks_frontend_accepted(env, monkeypatch):
     assert to == "frontend_accepted"
     assert kw["event_type"] == "frontend.accepted"
     assert kw["summary"] == "前端验收通过"
+
+
+def test_frontend_cancel_api_rejects_non_failed_task(frontend_env, env, monkeypatch):
+    fake = _FakeAdvanceStore(env.task)
+    monkeypatch.setattr(frontend_env.service, "_store", lambda *, push=True: fake)
+
+    status, body = _post(f"{frontend_env.base_url}/api/tasks/{env.task['id']}/cancel")
+
+    assert status == 409
+    assert "只有 failed 状态才能取消任务" in body["message"]
+    assert fake.transitions == []
+
+
+def test_frontend_cancel_api_marks_failed_task_cancelled(frontend_env, env, monkeypatch):
+    task = json.loads(json.dumps(env.task))
+    task["status"] = "failed"
+    task["claim"] = {"worker_id": "stale-worker"}
+    fake = _FakeAdvanceStore(task)
+    monkeypatch.setattr(frontend_env.service, "_store", lambda *, push=True: fake)
+
+    status, body = _post(
+        f"{frontend_env.base_url}/api/tasks/{env.task['id']}/cancel",
+        {"reason": "前端确认不再处理"},
+    )
+
+    assert status == 200 and body["ok"] is True
+    assert body["status"] == "cancelled"
+    assert body["claim"] is None
+    to, kw = fake.transitions[0]
+    assert to == "cancelled"
+    assert kw["event_type"] == "task.cancelled"
+    assert kw["summary"] == "前端确认不再处理"
 
 
 def test_advance_runs_deliver_for_merged_state(env, monkeypatch):
@@ -2093,6 +2136,93 @@ def test_tasks_endpoint_paginates(env):
     # page_size 上限 100
     big = _get(f"{env.base_url}/api/tasks?page_size=9999")
     assert big["page_size"] == 100
+
+
+def test_tasks_search_filters_full_text_fields(env):
+    """q 在服务端做全文过滤:标题 / 任务 ID / 需求 / 仓库 / PR 与备注都命中,
+    词间 AND、大小写不敏感,且 total/pages 按过滤后计算。"""
+    base_sha = env.task["target"]["base_sha"]
+
+    title_hit = ids.task_id()
+    title_task = make_task(title_hit, base_sha=base_sha)
+    title_task["title"] = "结算超时自动重试与告警"
+    env.store.create(title_task)
+
+    requirement_hit = ids.task_id()
+    requirement_task = make_task(requirement_hit, base_sha=base_sha)
+    requirement_task["title"] = "仪表盘导出能力"
+    requirement_task["requirement"] = "为仪表盘补充导出 CSV 能力"
+    env.store.create(requirement_task)
+
+    repo_hit = ids.task_id()
+    repo_task = make_task(repo_hit, base_sha=base_sha)
+    repo_task["title"] = "管理员看板筛选"
+    env.store.create(repo_task)
+
+    result_hit = ids.task_id()
+    result_task = make_task(result_hit, base_sha=base_sha)
+    result_task["title"] = "回滚脚本归档"
+    result_task["result"]["pr_url"] = "https://github.com/org/api/pull/2048"
+    result_task["result"]["notes"] = "回滚脚本已补充到 ops/rollback.sh"
+    env.store.create(result_task)
+
+    def search(**params):
+        url = f"{env.base_url}/api/tasks?{urlencode(params)}"
+        return _get(url)
+
+    def hits(**params):
+        data = search(page_size=100, **params)
+        return {task["id"] for task in data["tasks"]}, data["total"]
+
+    # 标题 / 需求正文 / 仓库 / 任务 ID / PR 链接 / 结果备注都能搜到
+    found, total = hits(q="结算超时")
+    assert found == {title_hit} and total == 1
+    found, _ = hits(q="导出 CSV")
+    assert found == {requirement_hit}
+    found, _ = hits(q="GITHUB.COM/ORG/API/PULL/2048")  # 大小写不敏感
+    assert found == {result_hit}
+    found, _ = hits(q=title_hit)
+    assert found == {title_hit}
+    found, _ = hits(q="pull/2048")
+    assert found == {result_hit}
+    found, _ = hits(q="回滚脚本")
+    assert found == {result_hit}
+    # 来源/后端仓库字段可搜:5 张单的 source.repo 都是 org/web,
+    # 而 org/web 这个串只出现在 source.repo 里
+    found, total = hits(q="org/web")
+    assert total == 5 and len(found) == 5
+
+    # 词间 AND:两个词分属两张单时互不命中
+    found, total = hits(q="结算超时 仪表盘")
+    assert found == set() and total == 0
+    found, _ = hits(q="结算超时 告警")
+    assert found == {title_hit}
+
+    # 与 status 筛选叠加:scope.allowed_paths 里的 src/orders/** 属于嵌套字段,
+    # 5 张单都有 → 过滤后 total 也应是 5
+    found, total = hits(q="orders", status="open")
+    assert total == 5 and env.task["id"] in found
+    found, total = hits(q="orders", status="verified")
+    assert found == set() and total == 0
+
+    # 空白 q 等于不搜索,回显 query 为 None
+    blank = search(q="   ", page_size=100)
+    assert blank["query"] is None
+    assert blank["total"] == 5 and len(blank["tasks"]) == 5
+
+    # 无命中:空列表 + total 0
+    none = search(q="绝不存在的词")
+    assert none["total"] == 0 and none["tasks"] == [] and none["pages"] == 1
+
+    # 分页元数据按过滤后的结果算
+    everything = search(q="orders", page_size=100)
+    assert everything["total"] == 5
+    paged = search(q="orders", page=2, page_size=2)
+    assert paged["total"] == 5 and paged["pages"] == 3 and paged["page"] == 2
+    assert len(paged["tasks"]) == 2
+
+    # 搜不出来的 q 回显原始关键词(带空白时已 strip)
+    assert search(q="  结算超时  ")["query"] == "结算超时"
 
 
 def test_auto_mode_persists_model_and_effort(env):

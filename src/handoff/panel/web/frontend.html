@@ -31,6 +31,7 @@
   button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button:disabled { opacity: .48; cursor: not-allowed; }
   button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+  button.danger { color: #fff; background: var(--red); border-color: var(--red); }
   input, select, textarea { width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; }
   textarea { min-height: 92px; resize: vertical; line-height: 1.55; }
   a { color: var(--accent-2); text-decoration: none; overflow-wrap: anywhere; }
@@ -50,6 +51,12 @@
   .toolbar { display: flex; align-items: center; gap: 9px; margin-bottom: 11px; flex-wrap: wrap; }
   .toolbar h2 { margin: 0; color: var(--muted); font-size: 14px; font-weight: 550; }
   #status-filter { width: 150px; }
+  .search-box { position: relative; display: flex; align-items: center; flex: 1 1 220px; min-width: 200px; max-width: 360px; }
+  #search-input { padding-right: 30px; }
+  #search-input::-webkit-search-cancel-button { display: none; }
+  #search-clear { position: absolute; right: 4px; padding: 1px 7px; border: 0; background: transparent; color: var(--muted); }
+  #search-clear:hover:not(:disabled) { color: var(--text); background: transparent; }
+  mark { padding: 0 1px; border-radius: 2px; background: #f5b45555; color: inherit; }
   .table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
   table { width: 100%; min-width: 850px; border-collapse: collapse; }
   th, td { padding: 9px 11px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
@@ -113,6 +120,7 @@
     main { padding: 12px 10px 44px; }
     .toolbar .spacer { display: none; }
     .toolbar h2 { width: 100%; }
+    .search-box { flex: 1 1 100%; min-width: 0; max-width: none; }
     #status-filter { flex: 1; width: auto; min-width: 130px; }
     .drawer-body { padding: 14px 13px 26px; }
     .kv { grid-template-columns: 88px minmax(0, 1fr); }
@@ -131,6 +139,11 @@
 <main>
   <div class="toolbar">
     <h2>后端任务</h2>
+    <div class="search-box">
+      <input id="search-input" type="search" autocomplete="off" spellcheck="false" aria-label="全文搜索任务"
+             placeholder="全文搜索:标题 / 任务 ID / 需求 / 仓库 / PR" title="搜索任务单全部字段,空格分隔多个关键词(按 / 聚焦)">
+      <button id="search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden>✕</button>
+    </div>
     <select id="status-filter" aria-label="按状态筛选">
       <option value="">全部状态</option>
       <option>open</option>
@@ -261,6 +274,21 @@
   </div>
 </div>
 
+<div class="overlay" id="cancel-task-overlay" role="dialog" aria-modal="true" aria-labelledby="cancel-task-title">
+  <div class="modal" style="width:min(480px, 100%)">
+    <div class="modal-head" id="cancel-task-title">确认取消任务</div>
+    <div class="modal-body">
+      <div>确定要取消这个失败任务吗？</div>
+      <div class="pre" id="cancel-task-id" style="margin-top:12px"></div>
+      <div class="hint" style="margin-top:10px;color:var(--red)">取消后任务将进入 cancelled 终态，无法恢复。</div>
+    </div>
+    <div class="modal-foot">
+      <button id="cancel-task-dismiss">返回</button>
+      <button class="danger" id="cancel-task-confirm">确认取消</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -328,7 +356,12 @@ let selectedTask = null;
 let drawerRequest = 0;
 let secretEditTaskId = null;
 let secretEditRequirements = [];
-
+let pendingCancelTaskId = null;
+// 当前生效的搜索词(已加载那一页用的),用于高亮、空态与分页文案
+let searchQuery = "";
+let searchTimer = null;
+// 打字防抖与 5s 轮询会并发,用序号丢弃过期响应,避免旧结果盖掉新结果
+let tasksRequest = 0;
 async function api(path, body) {
   const options = body === undefined ? undefined : {
     method: "POST",
@@ -392,10 +425,17 @@ async function refreshTasks(resetPage = false) {
   const query = new URLSearchParams();
   const status = byId("status-filter").value;
   if (status) query.set("status", status);
+  // 搜索在服务端过滤:面板是服务端分页,只筛当前页等于只搜了 20 条
+  const search = byId("search-input").value.trim();
+  if (search) query.set("q", search);
   query.set("page", String(currentPage));
   query.set("page_size", String(pageSize));
+  const requestId = ++tasksRequest;
   try {
     const data = await api(`/api/tasks?${query.toString()}`);
+    if (requestId !== tasksRequest) return;
+    searchQuery = search;
+    byId("search-clear").hidden = !search;
     tasks = Array.isArray(data.tasks) ? data.tasks : (Array.isArray(data.items) ? data.items : []);
     totalTasks = Number(data.total ?? data.count ?? tasks.length) || 0;
     pageCount = Math.max(1, Number(data.pages) || 1);
@@ -404,14 +444,51 @@ async function refreshTasks(resetPage = false) {
     renderPager();
     if (selectedTask) refreshDrawer(false);
   } catch (error) {
+    if (requestId !== tasksRequest) return;
     byId("task-rows").innerHTML = `<tr><td colspan="8" class="empty">加载失败：${escapeHtml(error.message)}</td></tr>`;
   }
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function searchTerms() {
+  return searchQuery.split(/\s+/).filter(Boolean);
+}
+
+// 表格里看得见的内容标出命中的词;命中的可能是别处字段(需求正文等),
+// 那种行没有高亮 —— 点开详情即可看到全文
+function highlight(value, terms) {
+  const text = String(value ?? "");
+  if (!terms.length) return escapeHtml(text);
+  const pattern = new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
+  return text.split(pattern)
+    .map((part, index) => (index % 2 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+    .join("");
+}
+
+function setSearch(value) {
+  byId("search-input").value = value;
+  byId("search-clear").hidden = !value.trim();
+  refreshTasks(true);
+}
+
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => refreshTasks(true), 220);
+}
+
 function renderTasks() {
   const body = byId("task-rows");
+  const terms = searchTerms();
   if (!tasks.length) {
-    body.innerHTML = '<tr><td colspan="8" class="empty">暂无任务</td></tr>';
+    body.innerHTML = searchQuery
+      ? `<tr><td colspan="8" class="empty">没有匹配「${escapeHtml(searchQuery)}」的任务<br>
+         <button id="empty-clear" type="button">清空搜索</button></td></tr>`
+      : '<tr><td colspan="8" class="empty">暂无任务</td></tr>';
+    const clearButton = byId("empty-clear");
+    if (clearButton) clearButton.addEventListener("click", () => setSearch(""));
     return;
   }
   body.innerHTML = tasks.map((task) => {
@@ -422,12 +499,12 @@ function renderTasks() {
     const selected = selectedTask && selectedTask.id === task.id ? "selected" : "";
     return `<tr data-task-id="${escapeHtml(task.id)}" class="${selected}">
       <td><span class="chip ${statusClass(task.status)}">${escapeHtml(task.status || "—")}</span></td>
-      <td class="task-title">${escapeHtml(task.title || "（无标题）")}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
-      <td class="mono"><span class="task-id" data-copy-id="${escapeHtml(task.id)}" title="点击复制">${escapeHtml(task.id)}</span></td>
-      <td class="mono" title="${escapeHtml(task.frontend_repo || "")}">${escapeHtml(shortRepo(task.frontend_repo))}</td>
-      <td class="mono">${escapeHtml(task.repo || "—")}</td>
+      <td class="task-title">${highlight(task.title || "（无标题）", terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
+      <td class="mono"><span class="task-id" data-copy-id="${escapeHtml(task.id)}" title="点击复制">${highlight(task.id, terms)}</span></td>
+      <td class="mono" title="${escapeHtml(task.frontend_repo || "")}">${highlight(shortRepo(task.frontend_repo), terms)}</td>
+      <td class="mono">${highlight(task.repo || "—", terms)}</td>
       <td>${pr}</td>
-      <td>${escapeHtml(deployment)}</td>
+      <td>${highlight(deployment, terms)}</td>
       <td class="muted">${escapeHtml(timeAgo(task.updated_at))}</td>
     </tr>`;
   }).join("");
@@ -447,7 +524,9 @@ function renderTasks() {
 
 function renderPager() {
   byId("page-info").textContent = `第 ${currentPage} / ${pageCount} 页`;
-  byId("page-total").textContent = `共 ${totalTasks} 个任务`;
+  byId("page-total").textContent = searchQuery
+    ? `搜索「${searchQuery}」:共 ${totalTasks} 个匹配`
+    : `共 ${totalTasks} 个任务`;
   byId("page-prev").disabled = currentPage <= 1;
   byId("page-next").disabled = currentPage >= pageCount;
 }
@@ -522,6 +601,7 @@ function renderDrawer() {
   const scope = task.scope || {};
   const canDeliver = ["merged", "deployed", "verifying"].includes(task.status);
   const canAccept = task.status === "verified";
+  const canCancel = task.status === "failed";
 
   byId("drawer-title").textContent = task.title || task.id;
   byId("drawer-status").textContent = task.status || "—";
@@ -568,11 +648,22 @@ function renderDrawer() {
     sections.push(`<section class="section"><h3>后端交付摘要</h3><div class="pre">${escapeHtml(result.diff_summary || "")}${changed ? `\n\n变更路径：\n${escapeHtml(changed)}` : ""}${result.notes ? `\n\n备注：\n${escapeHtml(result.notes)}` : ""}</div></section>`);
   }
 
-  if (canDeliver || canAccept) {
+  if (canDeliver || canAccept || canCancel) {
     const buttons = [];
-    if (canDeliver) buttons.push('<button class="primary" id="deliver-button">拉取交付并验收</button>');
-    if (canAccept) buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
-    sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div><div class="action-note">验收仅适用于 merged / deployed / verifying；确认接收仅适用于 verified。</div></section>`);
+    const notes = [];
+    if (canDeliver) {
+      buttons.push('<button class="primary" id="deliver-button">拉取交付并验收</button>');
+      notes.push("验收仅适用于 merged / deployed / verifying");
+    }
+    if (canAccept) {
+      buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
+      notes.push("确认接收仅适用于 verified");
+    }
+    if (canCancel) {
+      buttons.push('<button class="danger" id="cancel-task-button">取消任务</button>');
+      notes.push("取消仅适用于 failed，取消后不可恢复");
+    }
+    sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div><div class="action-note">${notes.join("；")}。</div></section>`);
   }
 
   const timeline = selectedTask.events.slice(-50).map((event) => {
@@ -589,6 +680,8 @@ function renderDrawer() {
   if (deliverButton) deliverButton.addEventListener("click", () => deliverTask(task.id));
   const acceptButton = byId("accept-button");
   if (acceptButton) acceptButton.addEventListener("click", () => acceptTask(task.id));
+  const cancelTaskButton = byId("cancel-task-button");
+  if (cancelTaskButton) cancelTaskButton.addEventListener("click", () => cancelTask(task.id));
   const secretButton = byId("secret-edit-button");
   if (secretButton) secretButton.addEventListener("click", () => openSecretEditor(task.id));
 }
@@ -685,6 +778,46 @@ async function acceptTask(taskId) {
   } catch (error) {
     toast(error.message, true);
     if (button) { button.disabled = false; button.textContent = "确认前端验收通过"; }
+  }
+}
+
+function cancelTask(taskId) {
+  if (!selectedTask || selectedTask.task.id !== taskId || selectedTask.task.status !== "failed") {
+    toast("只有 failed 任务可以取消", true);
+    return;
+  }
+  pendingCancelTaskId = taskId;
+  byId("cancel-task-id").textContent = taskId;
+  byId("cancel-task-overlay").classList.add("show");
+  byId("cancel-task-confirm").focus();
+}
+
+function closeCancelTask() {
+  byId("cancel-task-overlay").classList.remove("show");
+  pendingCancelTaskId = null;
+}
+
+async function submitCancelTask() {
+  const taskId = pendingCancelTaskId;
+  if (!taskId || !selectedTask || selectedTask.task.id !== taskId || selectedTask.task.status !== "failed") {
+    closeCancelTask();
+    toast("任务状态已变化，请刷新后重试", true);
+    return;
+  }
+  const button = byId("cancel-task-confirm");
+  button.disabled = true;
+  button.textContent = "取消中…";
+  try {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {reason: "前端面板：取消失败任务"});
+    closeCancelTask();
+    toast("任务已取消");
+    await refreshTasks();
+    await refreshDrawer(false);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "确认取消";
   }
 }
 
@@ -811,6 +944,25 @@ async function syncTasks() {
 }
 
 byId("status-filter").addEventListener("change", () => refreshTasks(true));
+byId("search-input").addEventListener("input", () => {
+  byId("search-clear").hidden = !byId("search-input").value.trim();
+  scheduleSearch();
+});
+byId("search-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    clearTimeout(searchTimer);
+    refreshTasks(true);
+  } else if (event.key === "Escape" && byId("search-input").value) {
+    // 先清搜索,别顺带把详情抽屉也关了
+    event.stopPropagation();
+    setSearch("");
+  }
+});
+byId("search-clear").addEventListener("click", () => {
+  clearTimeout(searchTimer);
+  byId("search-input").focus();
+  setSearch("");
+});
 byId("page-prev").addEventListener("click", () => goPage(-1));
 byId("page-next").addEventListener("click", () => goPage(1));
 byId("page-size").addEventListener("change", (event) => {
@@ -823,6 +975,8 @@ byId("new-task-cancel").addEventListener("click", closeNewTask);
 byId("new-task-submit").addEventListener("click", submitNewTask);
 byId("secret-cancel").addEventListener("click", closeSecretEditor);
 byId("secret-submit").addEventListener("click", submitSecretUpdate);
+byId("cancel-task-dismiss").addEventListener("click", closeCancelTask);
+byId("cancel-task-confirm").addEventListener("click", submitCancelTask);
 byId("task-repo").addEventListener("change", () => { renderBaseRefs(); renderScopeProfiles(); });
 byId("task-scope-profile").addEventListener("change", renderScopePreview);
 byId("drawer-close").addEventListener("click", closeDrawer);
@@ -833,11 +987,27 @@ byId("new-task-overlay").addEventListener("click", (event) => {
 byId("secret-overlay").addEventListener("click", (event) => {
   if (event.target === byId("secret-overlay")) closeSecretEditor();
 });
+byId("cancel-task-overlay").addEventListener("click", (event) => {
+  if (event.target === byId("cancel-task-overlay")) closeCancelTask();
+});
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();
-  else if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
-  else closeDrawer();
+  if (event.key === "Escape") {
+    if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
+    else if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();
+    else if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
+    else closeDrawer();
+    return;
+  }
+  // 按 / 聚焦搜索框(光标本来就在输入控件里时不抢)
+  if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const target = event.target;
+    const tag = target && target.tagName ? target.tagName : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (target && target.isContentEditable) return;
+    event.preventDefault();
+    byId("search-input").focus();
+    byId("search-input").select();
+  }
 });
 
 refreshState();

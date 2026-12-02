@@ -121,6 +121,57 @@ def _path_list(value) -> list[str]:
     return out
 
 
+# 面板全文搜索:检索词按空白切分、词间 AND、大小写不敏感。
+# 词内不做分词 —— 任务单是中文短文本,整词子串匹配比任何近似切分都稳:
+# 「结算超时」搜得到「结算超时自动重试」,输入「结算 超时」也能命中同一张单。
+_SEARCH_MAX_TERMS = 8
+_SEARCH_MAX_TERM_CHARS = 64
+
+
+def search_terms(query: str | None) -> list[str]:
+    """把搜索框原文整理成去重后的检索词;空查询 = 不过滤。
+
+    限词数(8)与单词语长度(64)是为了让病态输入(整段粘贴、几千字符)依然
+    是常数级开销,而不是把每个任务单都拿去做一次超长子串比对。
+    """
+    if not isinstance(query, str):
+        return []
+    terms: list[str] = []
+    for raw in query.casefold().split():
+        term = raw[:_SEARCH_MAX_TERM_CHARS]
+        if term and term not in terms:
+            terms.append(term)
+        if len(terms) >= _SEARCH_MAX_TERMS:
+            break
+    return terms
+
+
+def _search_values(value) -> list[str]:
+    """递归收集任务单里的可搜索文本值(含嵌套对象与数组)。"""
+    if isinstance(value, dict):
+        out: list[str] = []
+        for item in value.values():
+            out.extend(_search_values(item))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_search_values(item))
+        return out
+    # None / 布尔值没有检索价值,跳过可以避免搜 "false" 把全部任务都捞出来
+    if value is None or isinstance(value, bool):
+        return []
+    return [str(value)]
+
+
+def task_matches(task: dict, terms: list[str]) -> bool:
+    """任务单的全部文本值里是否包含每一个检索词(AND)。"""
+    if not terms:
+        return True
+    haystack = "\n".join(_search_values(task)).casefold()
+    return all(term in haystack for term in terms)
+
+
 def _atomic_write_secret(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     """在目标目录内原子替换密钥文件，避免读到半截值。"""
     parent_existed = path.parent.exists()
@@ -593,12 +644,20 @@ class PanelService:
     def _conflict_runner_for_advance(self, task):
         return None
 
-    def list_tasks(self, *, status: str | list[str] | None = None) -> list[dict]:
+    def list_tasks(
+        self, *, status: str | list[str] | None = None, query: str | None = None
+    ) -> list[dict]:
         # 只读快照：轮询不走 git sync（一次 fetch 6 秒，会把面板拖成"点不动"）
         # 面板表格按创建时间倒序：最新任务排最上面；同一时刻用任务 id 兜底，
         # 避免顺序在两次轮询之间跳动。这里只影响展示，自动认领顺序不受影响
         # （_pick_open_task 走 store.list_tasks，仍按 created_at 正序，老单优先）。
+        # query 非空时做全文过滤:状态筛选走 peek_tasks 的快筛,搜索则拿完整
+        # 任务单正文再比 —— 需求正文、范围外说明、结果备注、PR 链接这些不在
+        # 表格列里的字段同样搜得到。
         tasks = self._store().peek_tasks(status=status)
+        terms = search_terms(query)
+        if terms:
+            tasks = [task for task in tasks if task_matches(task, terms)]
         return sorted(
             tasks,
             key=lambda t: (str(t.get("created_at") or ""), str(t.get("id") or "")),
@@ -2181,6 +2240,26 @@ class PanelService:
         self._require_backend("release")
         store = self._store(push=True)
         return store.release_lease(task_id, actor=self.PANEL_ACTOR, reason=reason)
+
+    def cancel_task(self, task_id: str, reason: str = "前端面板：取消失败任务") -> dict:
+        """取消失败任务：failed → cancelled，并清除失败时可能残留的租约。"""
+        store = self._store(push=True)
+        task = store.get(task_id)
+        if task["status"] != "failed":
+            raise ConflictError(f"只有 failed 状态才能取消任务（当前 {task['status']}）")
+
+        def clear_claim(current: dict) -> None:
+            current["claim"] = None
+
+        return store.transition(
+            task_id,
+            "cancelled",
+            expected_revision=task["revision"],
+            summary=reason,
+            actor=self.PANEL_ACTOR,
+            mutate=clear_claim,
+            event_type="task.cancelled",
+        )
 
     def accept(self, task_id: str, reason: str = "面板：前端验收通过") -> dict:
         """前端验收通过：verified → frontend_accepted（终态记录，不重发完成通知）。"""

@@ -92,10 +92,12 @@ class PanelServer:
                         query = parse_qs(parts.query)
                         status = query.get("status")
                         status = status[-1] if status else None
+                        # 全文搜索 q:首尾空白去掉,空串等于没搜索
+                        search = (query.get("q") or [""])[-1].strip() or None
                         page = _positive_int(query, "page", default=1)
                         page_size = _positive_int(query, "page_size", default=20, cap=100)
                         self._require_loopback()
-                        all_tasks = owner.service.list_tasks(status=status)
+                        all_tasks = owner.service.list_tasks(status=status, query=search)
                         total = len(all_tasks)
                         pages = max(1, math.ceil(total / page_size))
                         page = min(page, pages)
@@ -113,6 +115,7 @@ class PanelServer:
                             "page": page,
                             "page_size": page_size,
                             "pages": pages,
+                            "query": search,
                         })
                         return
                     if path.startswith("/api/tasks/") and path.endswith("/sessions"):
@@ -214,6 +217,11 @@ class PanelServer:
                         task_id = _task_id_from(path, suffix="/accept")
                         reason = str(payload.get("reason") or "面板：前端验收通过")
                         self._send_json({"ok": True, **owner.service.accept(task_id, reason)})
+                        return
+                    if path.startswith("/api/tasks/") and path.endswith("/cancel"):
+                        task_id = _task_id_from(path, suffix="/cancel")
+                        reason = str(payload.get("reason") or "前端面板：取消失败任务")
+                        self._send_json({"ok": True, **owner.service.cancel_task(task_id, reason)})
                         return
                     if path.startswith("/api/tasks/") and path.endswith("/secrets"):
                         task_id = _task_id_from(path, suffix="/secrets")
@@ -327,7 +335,7 @@ def _post_allowed(role: str, path: str) -> bool:
         return True
     if path in _FRONTEND_POST_ROUTES:
         return True
-    return path.startswith("/api/tasks/") and path.endswith(("/accept", "/secrets"))
+    return path.startswith("/api/tasks/") and path.endswith(("/accept", "/cancel", "/secrets"))
 
 
 def _role_forbidden(path: str, role: str | None = None) -> dict:
