@@ -215,6 +215,15 @@ class PanelServer:
                         reason = str(payload.get("reason") or "面板：前端验收通过")
                         self._send_json({"ok": True, **owner.service.accept(task_id, reason)})
                         return
+                    if path.startswith("/api/tasks/") and path.endswith("/secrets"):
+                        task_id = _task_id_from(path, suffix="/secrets")
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.update_task_secrets(task_id, payload),
+                            }
+                        )
+                        return
                     if path.startswith("/api/tasks/") and path.endswith("/advance"):
                         task_id = _task_id_from(path, suffix="/advance")
                         self._send_json({"ok": True, **owner.service.advance(task_id)})
@@ -318,7 +327,7 @@ def _post_allowed(role: str, path: str) -> bool:
         return True
     if path in _FRONTEND_POST_ROUTES:
         return True
-    return path.startswith("/api/tasks/") and path.endswith("/accept")
+    return path.startswith("/api/tasks/") and path.endswith(("/accept", "/secrets"))
 
 
 def _role_forbidden(path: str, role: str | None = None) -> dict:

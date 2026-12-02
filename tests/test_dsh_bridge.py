@@ -86,7 +86,7 @@ def test_dsh_completion_posts_to_bridge_and_marks_dispatched(tmp_path):
 
     result = dispatcher.send_due()
 
-    assert result == {"sent": 1, "failed": 0, "pending": 0, "errors": []}
+    assert result == {"sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
     assert len(bridge.calls) == 1
     call = bridge.calls[0]
     assert call["session_id"] == "session-abc"

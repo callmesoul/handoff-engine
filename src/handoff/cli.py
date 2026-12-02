@@ -950,6 +950,8 @@ def cmd_deliver(args, config: Config) -> dict:
         task = store.get(task_id)
 
     verifier = Verifier(root, config, client=_probe_client(config))
+    # 这次验收是以哪个 revision 为基准写结论的:下面所有落盘都按它做乐观锁。
+    base_revision = task["revision"]
     results = verifier.run(task, observed_sha=observed)
     final_observed, _err = probe.fetch(env)
     drifted = final_observed != observed
@@ -961,6 +963,24 @@ def cmd_deliver(args, config: Config) -> dict:
         t["result"]["checks"] = checks
         t["deployment"]["observed_sha"] = final_observed
         t["deployment"]["updated_at"] = iso()
+
+    # 对端(另一台机器上的同一个交接仓)可能在我们跑检查的这段时间里已经写下了
+    # 同一轮结论。再写一遍只会产生"语义重复分叉":两端各有一份 r+1 快照,rebase
+    # 必冲突,整个交接仓卡死。读到对端已是终态就直接复用它的结论,不再重复落盘。
+    peer = store.get(task_id)
+    if peer["revision"] > base_revision and peer["status"] in ("verified", "failed"):
+        reused = {
+            "id": task_id,
+            "result": "verified" if peer["status"] == "verified" else "failed",
+            "summary": summarize(results),
+            "checks": peer["result"].get("checks") or checks,
+            "observed_sha": peer["deployment"].get("observed_sha"),
+            "deduplicated": True,
+            "message": "对端已写入同一轮验收结论,沿用对端结果,未重复落盘",
+        }
+        if peer.get("failure"):
+            reused["failure"] = peer["failure"]
+        return reused
 
     if drifted:
 
@@ -981,6 +1001,7 @@ def cmd_deliver(args, config: Config) -> dict:
             event_type="verification.completed",
             summary="环境漂移，验收结果不采信",
             metadata={"target_sha": target_sha, "observed_sha": final_observed},
+            expected_revision=base_revision,
         )
         return {
             "id": task_id,
@@ -1011,6 +1032,7 @@ def cmd_deliver(args, config: Config) -> dict:
             event_type="verification.completed",
             summary=f"验收失败：{failed[0].id}",
             metadata={"failed_checks": ",".join(r.id for r in failed)},
+            expected_revision=base_revision,
         )
         return {
             "id": task_id,
@@ -1030,6 +1052,7 @@ def cmd_deliver(args, config: Config) -> dict:
         event_type="verification.completed",
         summary=f"{len(results)} 项检查全部通过",
         metadata={"observed_sha": final_observed},
+        expected_revision=base_revision,
     )
     # 把完成通知入队结果暴露给调用方（面板/CLI），不再静默丢弃。
     notification_result = written.get("_completion_notification")
@@ -1687,7 +1710,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--state",
         default="all",
-        choices=["all", "pending", "failed", "dispatched"],
+        choices=["all", "pending", "failed", "dispatched", "skipped"],
         help="按派发状态过滤（默认 all）",
     )
     p.add_argument("--limit", type=int, default=50, help="最多返回多少条记录（默认 50）")

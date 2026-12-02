@@ -246,6 +246,21 @@
   </div>
 </div>
 
+<div class="overlay" id="secret-overlay" role="dialog" aria-modal="true" aria-labelledby="secret-title">
+  <div class="modal">
+    <div class="modal-head" id="secret-title">更新任务密钥</div>
+    <div class="modal-body">
+      <div class="hint" style="margin:0 0 14px">新值只发送到本机面板；面板会安全写入前端本机、同步后端并做同值确认。只有三步都完成才会显示成功。需在 config/local.yaml 开启 secrets.provision_push: true 后使用。</div>
+      <div id="secret-fields"></div>
+      <div class="hint">可只填写要更新的项。输入值不会写入任务、Git、事件或响应。</div>
+    </div>
+    <div class="modal-foot">
+      <button id="secret-cancel">取消</button>
+      <button class="primary" id="secret-submit">双端更新并确认</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -311,6 +326,8 @@ let totalTasks = 0;
 let pageSize = 20;
 let selectedTask = null;
 let drawerRequest = 0;
+let secretEditTaskId = null;
+let secretEditRequirements = [];
 
 async function api(path, body) {
   const options = body === undefined ? undefined : {
@@ -534,6 +551,14 @@ function renderDrawer() {
   const checks = (Array.isArray(acceptance.checks) ? acceptance.checks : []).map(describeCheck).join("\n");
   sections.push(`<section class="section"><h3>验收 · ${escapeHtml(acceptance.environment || deployment.environment || "—")}</h3><div class="pre">${escapeHtml(checks || "（无预设检查项）")}</div></section>`);
 
+  const requiredSecrets = Array.isArray(task.required_secrets) ? task.required_secrets : [];
+  if (requiredSecrets.length) {
+    const secretList = requiredSecrets.map((item) =>
+      `${escapeHtml(item.ref || "—")} → ${escapeHtml(item.env || "—")}`
+    ).join("<br>");
+    sections.push(`<section class="section"><h3>任务密钥</h3><div class="pre">${secretList}</div><div class="action-row" style="margin-top:8px"><button id="secret-edit-button">更新并同步后端</button></div><div class="action-note">只可更新该任务已声明的密钥；成功表示前端与后端均已写入且同值确认通过。</div></section>`);
+  }
+
   const allowed = Array.isArray(scope.allowed_paths) ? scope.allowed_paths : [];
   const forbidden = Array.isArray(scope.forbidden_paths) ? scope.forbidden_paths : [];
   sections.push(`<section class="section"><h3>范围</h3><div class="pre">允许：\n${escapeHtml(allowed.join("\n") || "（无）")}\n\n禁止：\n${escapeHtml(forbidden.join("\n") || "（无额外项）")}</div></section>`);
@@ -564,6 +589,67 @@ function renderDrawer() {
   if (deliverButton) deliverButton.addEventListener("click", () => deliverTask(task.id));
   const acceptButton = byId("accept-button");
   if (acceptButton) acceptButton.addEventListener("click", () => acceptTask(task.id));
+  const secretButton = byId("secret-edit-button");
+  if (secretButton) secretButton.addEventListener("click", () => openSecretEditor(task.id));
+}
+
+function openSecretEditor(taskId) {
+  if (!selectedTask || !selectedTask.task || selectedTask.task.id !== taskId) return;
+  const requirements = Array.isArray(selectedTask.task.required_secrets)
+    ? selectedTask.task.required_secrets.filter((item) => item && item.ref && item.env)
+    : [];
+  if (!requirements.length) {
+    toast("该任务没有声明需要更新的密钥", true);
+    return;
+  }
+  secretEditTaskId = taskId;
+  secretEditRequirements = requirements.map((item) => ({ref: String(item.ref), env: String(item.env)}));
+  byId("secret-fields").innerHTML = secretEditRequirements.map((item, index) => `
+    <div class="form-row">
+      <label for="secret-value-${index}"><span class="mono">${escapeHtml(item.ref)}</span> → <span class="mono">${escapeHtml(item.env)}</span></label>
+      <input id="secret-value-${index}" class="secret-value" type="password" autocomplete="new-password" maxlength="2048" placeholder="留空则不更新此项">
+    </div>
+  `).join("");
+  byId("secret-overlay").classList.add("show");
+  const first = byId("secret-value-0");
+  if (first) first.focus();
+}
+
+function closeSecretEditor() {
+  byId("secret-overlay").classList.remove("show");
+  byId("secret-fields").replaceChildren();
+  secretEditTaskId = null;
+  secretEditRequirements = [];
+}
+
+async function submitSecretUpdate() {
+  if (!secretEditTaskId || !secretEditRequirements.length) return;
+  const taskId = secretEditTaskId;
+  const secrets = [];
+  secretEditRequirements.forEach((item, index) => {
+    const input = byId(`secret-value-${index}`);
+    const value = input ? input.value : "";
+    if (value) secrets.push({ref: item.ref, env: item.env, value});
+    if (input) input.value = "";
+  });
+  if (!secrets.length) {
+    toast("请至少填写一个要更新的密钥值", true);
+    return;
+  }
+  const button = byId("secret-submit");
+  button.disabled = true;
+  button.textContent = "双端更新中…";
+  try {
+    const result = await api(`/api/tasks/${encodeURIComponent(taskId)}/secrets`, {secrets});
+    closeSecretEditor();
+    toast(`已更新并确认 ${Array.isArray(result.updated) ? result.updated.length : secrets.length} 项密钥`);
+    await refreshDrawer(false);
+  } catch (error) {
+    toast(`密钥更新失败：${error.message}`, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = "双端更新并确认";
+  }
 }
 
 async function deliverTask(taskId) {
@@ -735,6 +821,8 @@ byId("sync-button").addEventListener("click", syncTasks);
 byId("new-button").addEventListener("click", openNewTask);
 byId("new-task-cancel").addEventListener("click", closeNewTask);
 byId("new-task-submit").addEventListener("click", submitNewTask);
+byId("secret-cancel").addEventListener("click", closeSecretEditor);
+byId("secret-submit").addEventListener("click", submitSecretUpdate);
 byId("task-repo").addEventListener("change", () => { renderBaseRefs(); renderScopeProfiles(); });
 byId("task-scope-profile").addEventListener("change", renderScopePreview);
 byId("drawer-close").addEventListener("click", closeDrawer);
@@ -742,9 +830,13 @@ byId("drawer-overlay").addEventListener("click", closeDrawer);
 byId("new-task-overlay").addEventListener("click", (event) => {
   if (event.target === byId("new-task-overlay")) closeNewTask();
 });
+byId("secret-overlay").addEventListener("click", (event) => {
+  if (event.target === byId("secret-overlay")) closeSecretEditor();
+});
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
+  if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();
+  else if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
   else closeDrawer();
 });
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -145,3 +146,139 @@ def test_sync_allow_dirty_never_resets_worktree(tmp_path):
 
     # 旧实现在这里会 reset --hard 到远端，把未提交的改动清空。
     assert (work / DIRTY_PATH).read_text(encoding="utf-8") == "LOCAL_UNCOMMITTED_EDIT\n"
+
+
+# --- 语义重复分叉的自动化解(2026-11-30 真实事故的回归) ---------------------
+
+DUP_TASK_ID = "ho-20261130-01DUP000000000000000000000"
+OTHER_TASK_ID = "ho-20261130-01DUP000000000000000000001"
+BASE_EVENT = "01M8NX5AAAAAAAAAAAAAAAAAA0"
+PEER_EVENT = "01M8NX5DFGJ42R6W43EZV4PZ03"
+MINE_EVENT = "01M8NX5B6YH0T5CNZN9ZKHM17W"
+
+
+def _task_snapshot(revision, updated_at, *, status="verified", note=""):
+    return {
+        "schema_version": 1,
+        "id": DUP_TASK_ID,
+        "revision": revision,
+        "status": status,
+        "updated_at": updated_at,
+        "notes": note,
+    }
+
+
+def _verification_event(event_id, occurred_at, *, task_revision=12, summary="2 项检查全部通过", to_status="verified"):
+    return {
+        "schema_version": 1,
+        "event_id": event_id,
+        "task_id": DUP_TASK_ID,
+        "task_revision": task_revision,
+        "type": "verification.completed",
+        "occurred_at": occurred_at,
+        "summary": summary,
+        "from_status": "verifying",
+        "to_status": to_status,
+    }
+
+
+def _write_json(root, rel, payload):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 单行 JSON:任何一处改动都落在同一行,rebase 必定冲突——这正是事故的形态。
+    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _commit_all(root, message):
+    git(root, "add", "-A")
+    git(root, "commit", "-m", message)
+    return _head(root)
+
+
+def _peer_clone(tmp_path, bare):
+    other = tmp_path / "peer"
+    subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "config", "user.email", "peer@example.com"], check=True)
+    subprocess.run(["git", "-C", str(other), "config", "user.name", "peer"], check=True)
+    return other
+
+
+def _duplicate_divergence(work, bare, tmp_path, *, mine, mine_event):
+    """造出"两端各写一遍同一次验收"的分叉,返回本地独有提交的 sha。"""
+    _write_json(work, f"tasks/{DUP_TASK_ID}.json", _task_snapshot(11, "2026-11-30T09:39:00Z", status="verifying"))
+    _write_json(
+        work,
+        f"events/{DUP_TASK_ID}/{BASE_EVENT}.json",
+        _verification_event(BASE_EVENT, "2026-11-30T09:39:05Z", task_revision=11, summary="开始验收", to_status="verifying"),
+    )
+    _commit_all(work, "r11 verifying")
+    git(work, "push", "-q", "origin", "main")
+
+    peer = _peer_clone(tmp_path, bare)
+    _write_json(peer, f"tasks/{DUP_TASK_ID}.json", _task_snapshot(12, "2026-11-30T09:39:19Z"))
+    _write_json(peer, f"events/{DUP_TASK_ID}/{PEER_EVENT}.json", _verification_event(PEER_EVENT, "2026-11-30T09:39:19Z"))
+    _commit_all(peer, "peer r12")
+    git(peer, "push", "-q", "origin", "main")
+
+    _write_json(work, f"tasks/{DUP_TASK_ID}.json", mine)
+    _write_json(work, f"events/{DUP_TASK_ID}/{MINE_EVENT}.json", mine_event)
+    return _commit_all(work, "mine r12")
+
+
+def test_sync_auto_resolves_duplicate_verification_divergence(tmp_path):
+    """两端各写一遍同一次验收(只差时间与 event_id):自动对齐,不再卡死整条链路。"""
+    work, bare, config = _build(tmp_path)
+    local = _duplicate_divergence(
+        work,
+        bare,
+        tmp_path,
+        mine=_task_snapshot(12, "2026-11-30T09:39:16Z"),
+        mine_event=_verification_event(MINE_EVENT, "2026-11-30T09:39:16Z"),
+    )
+
+    TaskStore(work, config).sync()
+
+    assert _head(work) == _remote_head(bare), "应当对齐到远端"
+    assert (work / "events" / DUP_TASK_ID / f"{PEER_EVENT}.json").exists(), "远端事件不能被丢"
+    assert not (work / "events" / DUP_TASK_ID / f"{MINE_EVENT}.json").exists(), "重复事件应当被丢弃"
+    refs = git(work, "for-each-ref", "--format=%(refname)", "refs/handoff-backup").splitlines()
+    assert len(refs) == 1, f"被丢弃的提交必须留备份引用,实际 {refs}"
+    assert git(work, "rev-parse", refs[0]) == local
+
+
+def test_sync_still_refuses_a_real_divergence(tmp_path):
+    """同一 revision 上结论不同(远端 verified、本地 failed)是真冲突,必须人工处理。"""
+    work, bare, config = _build(tmp_path)
+    local = _duplicate_divergence(
+        work,
+        bare,
+        tmp_path,
+        mine=_task_snapshot(12, "2026-11-30T09:39:16Z", status="failed", note="本地这一轮没过"),
+        mine_event=_verification_event(MINE_EVENT, "2026-11-30T09:39:16Z", summary="验收失败:orders", to_status="failed"),
+    )
+
+    with pytest.raises(GitError, match="人工处理"):
+        TaskStore(work, config).sync()
+
+    assert _head(work) == local, "真冲突时不能丢本地提交"
+    assert git(work, "for-each-ref", "--format=%(refname)", "refs/handoff-backup").splitlines() == []
+
+
+def test_sync_keeps_local_only_new_files(tmp_path):
+    """本地独有的新任务单是真实信息:同一分叉里只要有一个,就必须人工处理。"""
+    work, bare, config = _build(tmp_path)
+    _duplicate_divergence(
+        work,
+        bare,
+        tmp_path,
+        mine=_task_snapshot(12, "2026-11-30T09:39:16Z"),
+        mine_event=_verification_event(MINE_EVENT, "2026-11-30T09:39:16Z"),
+    )
+    _write_json(work, f"tasks/{OTHER_TASK_ID}.json", {"id": OTHER_TASK_ID, "revision": 1})
+    local = _commit_all(work, "another task")
+
+    with pytest.raises(GitError, match="人工处理"):
+        TaskStore(work, config).sync()
+
+    assert _head(work) == local
+    assert (work / "tasks" / f"{OTHER_TASK_ID}.json").exists()
