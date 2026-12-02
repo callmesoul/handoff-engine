@@ -1600,6 +1600,12 @@ class _FakeAdvanceStore:
     def get(self, task_id):
         return self.peek(task_id)
 
+    def peek_tasks(self, *, status=None):
+        wanted = {status} if isinstance(status, str) else set(status) if status else None
+        if wanted and self.task.get("status") not in wanted:
+            return []
+        return [self.peek(self.task["id"])]
+
     def task_commit(self, task_id):
         return "e" * 40
 
@@ -1791,6 +1797,29 @@ def test_advance_merge_branch_continues_to_deliver(env, monkeypatch):
     assert "merged" in result["steps"]
 
 
+def test_advance_does_not_leak_the_verify_lock_when_state_check_fails(env, monkeypatch):
+    """状态校验失败时不能把已经拿到的验收锁带走。
+
+    以前 `_advance_task` 靠再读一次状态推断「锁是不是我拿的」；一旦读状态就抛错，
+    那把锁永远不释放，之后所有验收都会报「已有部署/验收在进行」直到重启进程。
+    """
+    from handoff.errors import HandoffError, ConflictError
+
+    class ExplodingStore(_FakeAdvanceStore):
+        def get(self, task_id):
+            raise HandoffError("读任务失败")
+
+    fake = ExplodingStore(_delivered_task(env, worktree="D:/project/api"))
+    monkeypatch.setattr(env.service, "_store", lambda *, push=True: fake)
+
+    env.service.advance(env.task["id"])
+    result = _wait_advance(env.service)
+    assert result["error"] and "读任务失败" in result["error"]
+    # 关键：锁没被带走
+    assert env.service._verify_mutex.acquire(blocking=False), "验收锁泄漏了"
+    env.service._verify_mutex.release()
+
+
 def test_advance_rejects_second_run_while_busy(env, monkeypatch):
     from handoff.errors import ConflictError
 
@@ -1810,6 +1839,102 @@ def test_advance_rejects_second_run_while_busy(env, monkeypatch):
     finally:
         gate.set()
     assert _wait_advance(env.service)["error"] is None
+
+
+def test_advance_merge_does_not_need_the_verify_lock(env, monkeypatch):
+    """只合并的任务不该被「别的任务正在验收」挡住。
+
+    它压根不跑 cmd_deliver、也不改验收状态，却曾因为抢同一把 _verify_mutex，
+    在别人长验收期间连**启动**都被拒（同步抛「已有部署/验收在进行」），
+    PR 明明可合也推不动。合并做完之后接上的验收仍然要走那把锁。
+    """
+    import handoff.cli as cli
+
+    task = _delivered_task(env, pr_number=42)
+    fake = _FakeAdvanceStore(task)
+    monkeypatch.setattr(env.service, "_store", lambda *, push=True: fake)
+    monkeypatch.setattr(
+        env.service, "_advance_merge", lambda tid, pr, steps: steps.append("merged") or True
+    )
+    monkeypatch.setattr(
+        cli, "cmd_deliver", lambda args, config: {"id": args.task_id, "result": "verified"}
+    )
+
+    # 模拟另一单正在进行验收：验收锁被占着
+    assert env.service._verify_mutex.acquire(blocking=False)
+    try:
+        # 回归点：这里以前会直接抛 ConflictError（连合并都开始不了）
+        env.service.advance(env.task["id"])
+        result = _wait_advance(env.service)
+    finally:
+        if env.service._verify_mutex.locked():
+            env.service._verify_mutex.release()
+
+    assert "merged" in result["steps"], "锁被占着也必须能把 PR 合掉"
+    # 合并之后的验收确实被那把锁挡住——这是正确行为，不是「合并推不动」
+    assert result["error"] and "已有部署/验收在进行" in result["error"]
+
+
+def test_advance_merge_does_not_block_the_verify_lock(env, monkeypatch):
+    """反过来说：合并在跑的时候，别人不该被它挡住验收。"""
+    import handoff.cli as cli
+
+    task = _delivered_task(env, pr_number=42)
+    fake = _FakeAdvanceStore(task)
+    monkeypatch.setattr(env.service, "_store", lambda *, push=True: fake)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_merge(tid, pr, steps):
+        entered.set()
+        release.wait(timeout=10)
+        steps.append("merged")
+        return True
+
+    monkeypatch.setattr(env.service, "_advance_merge", slow_merge)
+    monkeypatch.setattr(
+        cli, "cmd_deliver", lambda args, config: {"id": args.task_id, "result": "verified"}
+    )
+    try:
+        env.service.advance(env.task["id"])
+        assert entered.wait(timeout=5), "合并没开始"
+        # 合并阶段没持验收锁 → 此刻锁是空闲的
+        assert env.service._verify_mutex.acquire(blocking=False), "合并阶段不该占用验收锁"
+        env.service._verify_mutex.release()
+    finally:
+        release.set()
+    assert _wait_advance(env.service)["error"] is None
+
+
+def test_sweep_still_merges_while_an_executor_is_running(env, monkeypatch):
+    """执行器在跑时，纯合并的任务仍要被接管（否则 PR 可合也永远等不到推进）。"""
+    from datetime import timedelta
+
+    from handoff.timeutil import iso, now
+
+    stale = iso(now() - timedelta(seconds=600))
+    task = _delivered_task(env, pr_number=42)
+    task["status"] = "awaiting_merge"
+    task["updated_at"] = stale
+    fake = _FakeAdvanceStore(task)
+    monkeypatch.setattr(env.service, "_shared_store", fake)
+    monkeypatch.setattr(env.service, "_running_runs", lambda: [object()])  # 执行器忙碌
+    called = []
+    monkeypatch.setattr(env.service, "advance", lambda tid: called.append(tid) or {"task_id": tid})
+
+    env.service.auto_advance_sweep()
+    assert called == [env.task["id"]]
+
+    # 还没到推迟记录里的重试时刻时，不要每轮都打平台
+    from handoff.merge_serial import note_deferral
+
+    called.clear()
+    note_deferral(
+        env.service.root, env.task["id"], reason="锁忙", next_at="2099-01-01T00:00:00Z"
+    )
+    env.service._sweep_cooldown.clear()
+    env.service.auto_advance_sweep()
+    assert called == []
 
 
 def test_resend_notify_api_rejects_non_terminal_task(env):

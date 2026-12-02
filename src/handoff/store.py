@@ -173,6 +173,15 @@ class TaskStore:
         # 只看已跟踪文件的改动：reset --hard / rebase / checkout 都会毁掉它们；
         # 未跟踪文件本身不受影响。
         dirty = git(self.root, "status", "--porcelain", "-uno").stdout.strip()
+        # 进程被杀在「写文件 → commit」之间会留下**已暂存未提交**的索引。它不是人的
+        # 未提交改动，却和后者一样让每个 sync 都抛 git_error：面板的自动推进、
+        # CLI 的 show、验收、合并全部停摆，一停就是几个小时（2026-12-02 的
+        # ho-20261202-01M8T5HARB0NZFNVGJ3ZS03TFB 就是这样卡住的）。
+        # 修法是**提交**而不是丢弃：把孤儿索引原样变成一个提交，工作区立刻回到
+        # 干净状态，随后照常走「本地领先 → push」；哪怕判断错了，数据也只是一次
+        # 提交，随时可 revert，不存在被 reset 销毁的可能。
+        if dirty and self._recover_interrupted_commit():
+            dirty = git(self.root, "status", "--porcelain", "-uno").stdout.strip()
         if dirty:
             if not self.allow_dirty:
                 raise GitError(
@@ -247,6 +256,67 @@ class TaskStore:
             )
 
     # -- 分叉判定 ----------------------------------------------------------
+    def _store_dirs(self) -> tuple[str, ...]:
+        return tuple(
+            str(d).strip("/").replace("\\", "/")
+            for d in (
+                self.config.store.tasks_dir,
+                self.config.store.events_dir,
+                self.config.store.contracts_dir,
+                self.config.store.artifacts_dir,
+            )
+        )
+
+    def _recover_interrupted_commit(self) -> bool:
+        """把进程崩溃遗留的**已暂存**改动补成一次提交，让 sync 重新可用。
+
+        为什么只提交、绝不丢弃：这些改动就是本 clone 自己写出来的任务单与事件，
+        内容和它被杀之前完全一致（`_atomic_write` 写完才 add，add 完才 commit）。
+        丢弃等于让一次恰好落在窗口里的写入凭空消失；补提交则把「本来要落地的那次
+        提交」补上，工作区立刻干净，后续 sync 照常走「本地领先 → push」。
+        哪怕判断有误，代价也只是一次可 revert 的提交，而不是丢失数据。
+
+        条件刻意收窄，宁可报错也不乱提交：
+        - 暂存区里只有任务/事件/契约/产物目录下的文件（别的目录不是本层写的）；
+        - 工作区与索引一致（只要还有未暂存改动，就说明有人在编辑工作区，
+          这不是「写文件→commit」之间被杀，提交会把两件事混成一件）。
+        """
+        staged = git(self.root, "diff", "--cached", "--name-only").stdout.strip()
+        if not staged:
+            return False
+        paths = [line.strip().replace("\\", "/") for line in staged.splitlines() if line.strip()]
+        dirs = self._store_dirs()
+        outside = [
+            path for path in paths if not any(path == d or path.startswith(d + "/") for d in dirs)
+        ]
+        if outside:
+            logger.warning(
+                "交接仓索引里有非任务目录的暂存改动，不自动补提交（请人工确认）: %s",
+                "; ".join(outside[:5]),
+            )
+            return False
+        # porcelain 第二位是工作区状态；非空格即存在未暂存改动。
+        for line in git(self.root, "status", "--porcelain", "-uno").stdout.splitlines():
+            if not line.strip():
+                continue
+            if len(line) < 2 or line[1] != " ":
+                logger.warning("交接仓有未暂存改动，不自动补提交（请人工确认）: %s", clean(line, 200))
+                return False
+        commit = git(
+            self.root,
+            "commit",
+            "-m",
+            f"handoff: 补提交进程中断遗留的暂存改动（{len(paths)} 个文件，内容未改动）",
+        )
+        if not commit.ok:
+            logger.warning("交接仓自动补提交失败: %s", clean(commit.stderr, 300))
+            return False
+        logger.warning(
+            "交接仓发现中断遗留的暂存改动，已补提交为一次可回溯的 commit: %s",
+            ", ".join(paths[:5]) + (" …" if len(paths) > 5 else ""),
+        )
+        return True
+
     def _blob_text(self, rev: str, rel: str) -> str | None:
         """读某个 commit 里指定路径的内容;不存在返回 None。"""
         res = git(self.root, "show", f"{rev}:{rel}")

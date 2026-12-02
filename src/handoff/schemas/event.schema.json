@@ -98,6 +98,8 @@
         "pr.created",
         "pr.checks_updated",
         "pr.merged",
+        "merge.deferred",
+        "merge.blocked",
         "deployment.started",
         "deployment.completed",
         "deployment.failed",

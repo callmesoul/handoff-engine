@@ -305,6 +305,93 @@ def test_auto_merge_blocked_by_migration(tmp_path):
     assert current["status"] == "awaiting_merge"
     assert host.auto_merge_calls == []
     assert current["result"]["merge_sha"] is None
+    # 「为什么没合」必须留在交接仓里，而不是只在 worker 的内存日志里
+    blocked = [e for e in _events(work, task["id"]) if e["type"] == "merge.blocked"]
+    assert blocked, "gate 未通过时必须写 merge.blocked 事件"
+    assert "迁移" in blocked[-1]["summary"]
+
+
+def _events(work, task_id):
+    return [
+        load_json(path)
+        for path in sorted((work / "events" / task_id).glob("*.json"))
+    ]
+
+
+def _awaiting_merge(tmp_path):
+    """先把一单交付到 awaiting_merge（不自动合并），供合并相关测试复用。
+
+    返回创建该 PR 的 host：合并相关的断言必须看同一个 FakeHost，
+    换一个就查不到那张 PR 了。
+    """
+    work, config, backend, store, task = build(tmp_path)
+    host = FakeHost(merged=False, remotes={"org/api": backend})
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=False)
+    worker.run_once()
+    current = store.get(task["id"])
+    assert current["status"] == "awaiting_merge", current.get("failure")
+    assert current["result"]["pr_number"]
+    return work, config, backend, store, current, host
+
+
+def test_merge_skipped_by_lock_is_deferred_and_visible(tmp_path):
+    """合流锁被别的任务占着时，不能只写一行内存日志就永久放弃。
+
+    2026-12-02 的真实事故：PR #24 与 #25 同时交付，后一单拿不到锁直接跳过，
+    之后再也没有任何路径重试，任务停在 awaiting_merge 两小时。现在必须落下
+    推迟记录（含下次重试时刻）和 merge.deferred 事件。
+    """
+    from handoff.merge_serial import read_deferrals, try_merge_lock
+
+    work, config, backend, store, task, host = _awaiting_merge(tmp_path)
+    host.should_merge = True
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=True)
+
+    # 另一个任务正持有合流锁
+    with try_merge_lock(work) as acquired:
+        assert acquired
+        worker._try_auto_merge(task["id"], config.repo("org/api"), host)
+
+    assert host.auto_merge_calls == [], "没拿到锁时不应调用平台合并"
+    deferred = read_deferrals(work)
+    assert task["id"] in deferred
+    assert deferred[task["id"]]["attempts"] == 1
+    assert deferred[task["id"]]["next_at"]
+    events = _events(work, task["id"])
+    assert any(e["type"] == "merge.deferred" for e in events), "推迟必须留痕"
+
+
+def test_deferred_merge_is_retried_when_due(tmp_path):
+    """推迟到期后 `_settle_merge_again` 会真的再试一次并合并成功。"""
+    from handoff.merge_serial import note_deferral, read_deferrals
+
+    work, config, backend, store, task, host = _awaiting_merge(tmp_path)
+    host.should_merge = True
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=True)
+
+    # 先伪造一次「没合上」的推迟记录，并把重试时刻设到过去
+    note_deferral(work, task["id"], reason="另一任务正在合并分支", next_at="2020-01-01T00:00:00Z")
+    worker._settle_merge_again(task["id"], config.repo("org/api"))
+
+    assert host.auto_merge_calls == [1], "到期后必须真的重试合并"
+    current = store.get(task["id"])
+    assert current["status"] == "merged"
+    assert task["id"] not in read_deferrals(work), "合并成功后要清掉推迟记录"
+
+
+def test_deferred_merge_waits_until_due(tmp_path):
+    """还没到重试时刻就不要再打平台（避免每轮都撞同一把锁）。"""
+    from handoff.merge_serial import note_deferral
+
+    work, config, backend, store, task, host = _awaiting_merge(tmp_path)
+    host.should_merge = True
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=True)
+
+    note_deferral(work, task["id"], reason="另一任务正在合并分支", next_at="2099-01-01T00:00:00Z")
+    worker._settle_merge_again(task["id"], config.repo("org/api"))
+
+    assert host.auto_merge_calls == []
+    assert store.get(task["id"])["status"] == "awaiting_merge"
 
 
 def test_auto_merge_records_merge_sha(tmp_path):

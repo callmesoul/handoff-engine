@@ -23,7 +23,7 @@ from .gitcmd import resolve_remote_ref
 from .pathgate import evaluate as path_evaluate
 from .sanitize import clean, redact
 from .store import Actor, TaskStore
-from .timeutil import iso
+from .timeutil import iso, now, parse, plus
 
 # 契约原文进 prompt 的硬上限：正常契约几万字符，这里只是防止病态大文件
 _CONTRACT_HARD_LIMIT = 400_000
@@ -38,6 +38,12 @@ class WorkerOptions:
     auto_merge: bool = False
     wait_deployment: bool = False
     merge_timeout_seconds: float = 1800
+    # 合流锁没拿到时的重试基数（秒），按推迟次数指数退避，上限 900s。
+    #
+    # 以前拿不到锁就直接放弃，能不能合上取决于「交付那一刻别人有没有在合并」。
+    # 两单同时交付时后一单必然错过窗口，而那之后没有任何路径会再试一次，
+    # 任务就永久停在 awaiting_merge（2026-12-02 PR #24 卡了两小时）。
+    merge_retry_seconds: float = 60
     heartbeat_interval_seconds: float = 60
     lease_renew_interval_seconds: float = 900
     poll_interval_seconds: float = 15
@@ -646,14 +652,25 @@ class Worker:
         return bool(result.get("head_sha") or result.get("merge_sha") or result.get("pr_number"))
 
     def _try_auto_merge(self, task_id: str, repo, host=None, *, deliver_failed: bool = False) -> None:
-        from .merge_serial import clear_pending, read_pending, try_merge_lock
+        from .merge_serial import (
+            clear_deferral,
+            clear_pending,
+            note_deferral,
+            read_pending,
+            try_merge_lock,
+        )
 
         host = host or self.host or get_host(repo.host, root=self.root)
         # 一套交付服务的所有 worker 共享这把跨进程锁。锁覆盖冲突修复、
         # 推送、PR 合并和等待平台结果；不能并发推进不同分支的合并。
         with try_merge_lock(self.root) as acquired:
             if not acquired:
-                self.log(f"{task_id}: 另一任务正在合并分支，本次跳过，等待下一轮")
+                # 这里**不能**只打一行内存日志就结束：另一次合并可能正卡在
+                # 冲突修复或 30 分钟的平台轮询上，等锁释放时本任务早就离开
+                # awaiting_merge 的接管窗口，于是永久停在这个状态（2026-12-02
+                # PR #24 与 #25 并发时就是这样）。改成记下推迟原因与下次重试
+                # 时刻，写进交接仓事件，并在自动推进的冷却过后重新尝试。
+                self._defer_merge(task_id, reason="另一任务正在合并分支，未拿到合流锁")
                 return
             task = self.store.get(task_id)
             pr_number = task["result"].get("pr_number")
@@ -665,10 +682,13 @@ class Worker:
                 if pending_pr.state.upper() in ('MERGED', 'CLOSED'):
                     clear_pending(self.root)
                 else:
-                    self.log(f"{task_id}: PR #{pending['pr_number']} 尚未结束合并，等待其完成")
+                    self._defer_merge(
+                        task_id,
+                        reason=f"PR #{pending['pr_number']} 的合并在平台上尚未结束",
+                    )
                     return
             try:
-                self._merge_once(task_id, task, repo, host, pr_number)
+                merged = self._merge_once(task_id, task, repo, host, pr_number)
             except HandoffError as exc:
                 if deliver_failed:
                     raise
@@ -676,32 +696,76 @@ class Worker:
                     f"{task_id}: 自动合并未完成（{exc.code}: {exc.message}）；"
                     "PR 仍在 awaiting_merge，处理后可点「恢复推进」"
                 )
+                return
+            if merged:
+                clear_deferral(self.root, task_id)
+            else:
+                # gate 未通过 / PR 状态未就绪：留给人，但不留成「无声」——
+                # _merge_once 已经把原因写进 merge.blocked 事件。
+                clear_deferral(self.root, task_id)
 
-    def _merge_once(self, task_id: str, task: dict, repo, host, pr_number: int, *, allow_repair: bool = True) -> None:
+    def _defer_merge(self, task_id: str, *, reason: str) -> None:
+        """合并这次没试成：记推迟记录 + 写 merge.deferred 事件（可见、可追溯）。"""
+        from .merge_serial import note_deferral
+
+        delay = min(self.options.merge_retry_seconds * (2 ** self._deferral_count(task_id)), 900)
+        next_at = plus(delay)
+        state = note_deferral(self.root, task_id, reason=reason, next_at=next_at)
+        self.log(f"{task_id}: 本次未合并（{reason}）；{delay}s 后重试（第 {state['attempts']} 次）")
+        try:
+            task = self.store.get(task_id)
+            self.store.update(
+                task_id,
+                expected_revision=task["revision"],
+                mutate=lambda t: None,
+                event_type="merge.deferred",
+                summary=f"本次未合并：{clean(reason, 240)}（{delay}s 后重试）",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"attempts": state["attempts"], "next_at": next_at, "delay_seconds": delay},
+            )
+        except HandoffError as exc:
+            # 事件写不进去不能反过来阻断交付：推迟记录已经落盘，下一轮还会再试。
+            self.log(f"{task_id}: 记录合并推迟原因失败（{exc.code}: {exc.message}），不影响稍后重试")
+
+    def _deferral_count(self, task_id: str) -> int:
+        from .merge_serial import read_deferrals
+
+        try:
+            return min(int((read_deferrals(self.root).get(task_id) or {}).get("attempts") or 0), 8)
+        except RuntimeError:
+            return 0
+
+    def _merge_once(self, task_id: str, task: dict, repo, host, pr_number: int, *, allow_repair: bool = True) -> bool:
+        """尝试把 PR 合掉。返回是否已经落到 merged（含「本来就已合并」）。"""
         if (task.get("result") or {}).get("conflict_resolution_pending"):
             self.log(f"{task_id}: 上次冲突修复的推送结果需要人工核对，暂停自动推进")
-            return
+            self._record_merge_blocked(task_id, "上次冲突修复的推送结果尚未核对，暂停自动推进")
+            return False
         from .merge_serial import clear_pending, mark_pending
 
         pr = host.get_pr(repo.id, pr_number)
         if pr.merged:
             self._record_pr_merged(task_id, pr_number, pr)
             clear_pending(self.root)
-            return
+            return True
         if pr.state.upper() == 'CLOSED':
             clear_pending(self.root)
             self.log(f"{task_id}: PR 已关闭，停止合并")
-            return
+            self._record_merge_blocked(task_id, f"PR #{pr_number} 已关闭，不会再合并")
+            return False
         if (pr.mergeable or "").upper() == "CONFLICTING":
             if allow_repair and self._resolve_pr_conflict(task, repo, host, pr_number, pr):
                 # Recheck the new PR immediately, without recursively repairing a
                 # stale platform response. Normal CI/branch protection still apply.
-                self._merge_once(task_id, self.store.get(task_id), repo, host, pr_number, allow_repair=False)
-            return
+                return self._merge_once(
+                    task_id, self.store.get(task_id), repo, host, pr_number, allow_repair=False
+                )
+            return False
         decision = merge_gate.evaluate(task, pr, self.config.checks)
         if not decision.ok:
             self.log(f"{task_id}: 自动合并 gate 未通过，留给人：{'; '.join(decision.reasons[:5])}")
-            return
+            self._record_merge_blocked(task_id, "；".join(decision.reasons[:5]))
+            return False
         # 持久记录先于平台调用。即使进程崩溃或等待超时，也不让其他 PR
         # 在平台排队中的合并尚未结束时继续；只能查询确认结束后清除。
         mark_pending(self.root, task_id, repo.id, pr_number)
@@ -719,9 +783,63 @@ class Worker:
             if pr.state.upper() == 'CLOSED':
                 clear_pending(self.root)
             self.log(f"{task_id}: PR 未确认合并（state={pr.state}），不写 merged")
-            return
+            # 已发起合并但平台没给出 MERGED：留在 awaiting_merge 等人，但必须留痕，
+            # 否则界面上只有「一直没动」，看不出是等待、还是根本没试。
+            self._record_merge_blocked(
+                task_id,
+                f"已请求合并，但平台未确认 MERGED（state={pr.state}，"
+                f"{self.options.merge_timeout_seconds}s 内未完成）",
+            )
+            return False
         self._record_pr_merged(task_id, pr_number, pr)
         clear_pending(self.root)
+        return True
+
+    def _record_merge_blocked(self, task_id: str, reason: str) -> None:
+        """把「为什么这一单没有自动合并」写进交接仓事件。
+
+        gate 未通过、PR 冲突无法修复、平台迟迟不给 MERGED……旧实现只写内存日志，
+        交接仓里查不到任何痕迹，人只能猜（2026-12-02「为什么没自动合并」就是这么
+        变成悬案的）。事件不改任务状态，只记录判定原因。
+        """
+        try:
+            task = self.store.get(task_id)
+            self.store.update(
+                task_id,
+                expected_revision=task["revision"],
+                mutate=lambda t: None,
+                event_type="merge.blocked",
+                summary=f"未自动合并：{clean(reason, 300)}",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"status": task["status"], "pr_number": (task.get("result") or {}).get("pr_number")},
+            )
+        except HandoffError as exc:
+            self.log(f"{task_id}: 记录未合并原因失败（{exc.code}: {exc.message}）")
+
+    def _settle_merge_again(self, task_id: str, repo) -> None:
+        """自动推进用：离上次推迟够久就再试一次合并。
+
+        与交付线程里的 `_try_auto_merge` 共用同一把合流锁和同一份推迟记录，
+        区别只在这里是"外围线程补一次"，所以失败只记录、不抛。
+        """
+        from .merge_serial import read_deferrals
+
+        try:
+            record = read_deferrals(self.root).get(task_id) or {}
+        except RuntimeError as exc:
+            self.log(f"{task_id}: 读取合并推迟记录失败，跳过本轮（{exc}）")
+            return
+        next_at = record.get("next_at")
+        if next_at:
+            try:
+                if parse(next_at) > now():
+                    return
+            except (ValueError, TypeError):
+                pass
+        try:
+            self._try_auto_merge(task_id, repo)
+        except HandoffError as exc:
+            self.log(f"{task_id}: 补试合并未完成（{exc.code}: {exc.message}）")
 
     def _record_pr_merged(self, task_id: str, pr_number: int, pr) -> None:
         task = self.store.get(task_id)

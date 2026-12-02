@@ -2168,15 +2168,15 @@ class PanelService:
     def auto_advance_sweep(self) -> list[dict]:
         """扫一遍交付链，把能自动推进的任务交给 advance()（后台线程跑）。
 
-        安全阀：执行器运行中不碰（运行收尾自己会验收；并发时任意一单在跑都算，
-        否则同一批次里本单收尾的验收会和别的单抢状态）；_verify_mutex 被手动
-        验收占用时本轮直接放弃（advance() 内部会抛 Conflict，这里顺势停扫，
-        不跟人抢）；每个任务带冷却，失败不会变成重试轰炸。
+        安全阀：**验收**类推进在执行器运行中不碰（运行收尾自己会验收；并发时任意
+        一单在跑都算，否则同一批次里本单收尾的验收会和别的单抢状态）；纯合并的
+        任务不受这条限制——合并只改 PR 平台和任务状态，不跑执行器、不碰验收结果，
+        却曾被「有人正在跑任务」整轮跳过，于是 PR 明明可合也永远等不到推进。
+        _verify_mutex 被手动验收占用时本轮放弃（advance() 内部会抛 Conflict，
+        这里顺势停扫，不跟人抢）；每个任务带冷却，失败不会变成重试轰炸。
         """
         with self._lock:
             busy = bool(self._running_runs())
-        if busy:
-            return []
         try:
             tasks = self._shared_store.peek_tasks(
                 status=["delivered", "awaiting_merge", "merged", "deployed", "verifying"]
@@ -2185,6 +2185,17 @@ class PanelService:
             return []
         current = now()
         picked = self._auto_advance_candidates(tasks, current)
+        if busy:
+            # 执行器在跑：只留「纯合并」这一类，而且必须已经过完退避等待。
+            # auto_merge 关掉的仓库 `_auto_advance_candidates` 已经把那类滤掉了；
+            # 交付线程中的单子自己会合并，不需要这里插手。
+            by_id = {t.get("id"): t for t in tasks}
+            picked = [
+                tid for tid in picked
+                if self._advance_is_merge_first(by_id.get(tid)) and self._merge_retry_due(tid)
+            ]
+            if not picked:
+                return []
         fired: list[dict] = []
         for tid in picked:
             record: dict = {"task_id": tid, "at": iso(), "action": "advance", "result": None, "error": None}
@@ -2205,6 +2216,22 @@ class PanelService:
             del self._sweep_history[:-10]
             self._sweep_cooldown[tid] = current
         return fired
+
+    def _merge_retry_due(self, task_id: str) -> bool:
+        """合并推迟记录里写的下次重试时刻到了没有（没有记录就视为可以试）。"""
+        from ..merge_serial import read_deferrals
+
+        try:
+            record = read_deferrals(self.root).get(task_id) or {}
+        except RuntimeError:
+            return False
+        next_at = record.get("next_at")
+        if not next_at:
+            return True
+        try:
+            return parse(next_at) <= now()
+        except (ValueError, TypeError):
+            return True
 
     def expire_stale_leases_sweep(self) -> list[str]:
         """把租约已过期的 claimed/in_progress 任务放回 open。
@@ -2332,11 +2359,17 @@ class PanelService:
                 f"当前状态 {current.get('status')} 不需要恢复推进"
                 f"（仅 {', '.join(sorted(_ADVANCE_STATES))} 可用）"
             )
+        # 只做合并的任务不碰验收锁：合并不跑 cmd_deliver，也不改验收状态，
+        # 却因为抢同一把锁被别的任务的长验收挡在外面——那正是「PR 明明可合，
+        # 恢复推进却一直报『已有部署/验收在进行』」的来源。真正需要互斥的是
+        # 验收本身，所以锁改成在进入 cmd_deliver 之前才拿。
+        merge_first = self._advance_is_merge_first(current)
         with self._lock:
             if self._advance and not self._advance.get("done"):
                 raise ConflictError(f"已有恢复推进在进行: {self._advance.get('task_id')}")
-            if not self._verify_mutex.acquire(blocking=False):
-                raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
+            if not merge_first:
+                if not self._verify_mutex.acquire(blocking=False):
+                    raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
             self._advance = {
                 "task_id": task_id,
                 "done": False,
@@ -2347,15 +2380,36 @@ class PanelService:
                 "error": None,
             }
         threading.Thread(
-            target=self._advance_task, args=(task_id,), name=f"panel-advance-{task_id}", daemon=True
+            target=self._advance_task,
+            args=(task_id, not merge_first),
+            name=f"panel-advance-{task_id}",
+            daemon=True,
         ).start()
         return dict(self._advance)
 
-    def _advance_task(self, task_id: str) -> None:
+    @staticmethod
+    def _advance_is_merge_first(task) -> bool:
+        """这一步是否只是「把 PR 合掉」，不需要验收锁。
+
+        判据与 `_advance_task` 的分支完全一致：只有 delivered/awaiting_merge 且
+        带 PR 号的任务才先走合并；其余路径（目录模式、merged/deployed/verifying）
+        都会直接进 cmd_deliver。
+        """
+        if not isinstance(task, dict):
+            return False
+        if task.get("status") not in ("delivered", "awaiting_merge"):
+            return False
+        return bool((task.get("result") or {}).get("pr_number"))
+
+    def _advance_task(self, task_id: str, caller_holds_mutex: bool = False) -> None:
         from ..cli import cmd_deliver
 
         store = self._store(push=True)
         steps: list[str] = self._advance["steps"] if self._advance else []
+        # 锁的归属必须由调用方显式交代：advance() 只在「不需要合并」时预先持锁。
+        # 这里不能靠状态重新推断——状态一读失败，那把已经拿到的锁就再也没人释放，
+        # 之后所有验收都会报「已有部署/验收在进行」，直到进程重启。
+        mutex_held = caller_holds_mutex
         try:
             task = store.get(task_id)
             status = task["status"]
@@ -2363,6 +2417,17 @@ class PanelService:
                 raise ConflictError(
                     f"当前状态 {status} 不需要恢复推进（仅 {', '.join(sorted(_ADVANCE_STATES))} 可用）"
                 )
+
+            def deliver_now() -> dict:
+                """进入 cmd_deliver 前拿到验收互斥锁；拿不到就明确报冲突。"""
+                nonlocal mutex_held
+                if not mutex_held:
+                    mutex_held = self._verify_mutex.acquire(blocking=False)
+                    if not mutex_held:
+                        raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
+                args = SimpleNamespace(task_id=task_id, no_push=False)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    return cmd_deliver(args, self.config)
 
             # 1) 断在合并前：有 PR 走自动合并；目录模式（无 PR）没有合并环节，直接部署验收
             if status in ("delivered", "awaiting_merge"):
@@ -2393,9 +2458,7 @@ class PanelService:
                     # delivered 时先补推未推上去的提交；已推送则是 no-op。
                     elif status == "delivered":
                         self._advance_push(task, steps)
-                    args = SimpleNamespace(task_id=task_id, no_push=False)
-                    with contextlib.redirect_stderr(io.StringIO()):
-                        outcome = cmd_deliver(args, self.config)
+                    outcome = deliver_now()
                     steps.append(f"目录模式跳过合并，直接部署验收：{outcome.get('result', 'unknown')}")
                     self._advance.update(
                         done=True,
@@ -2407,9 +2470,7 @@ class PanelService:
 
             # 2) 合并之后断掉：复用现有验收命令（部署对齐 + checks → verified）
             if status in ("merged", "deployed", "verifying"):
-                args = SimpleNamespace(task_id=task_id, no_push=False)
-                with contextlib.redirect_stderr(io.StringIO()):
-                    outcome = cmd_deliver(args, self.config)
+                outcome = deliver_now()
                 steps.append(f"验收：{outcome.get('result', 'unknown')}")
                 self._advance.update(
                     done=True,
@@ -2425,7 +2486,8 @@ class PanelService:
         except Exception as exc:  # noqa: BLE001 - 后台线程不能崩
             self._advance.update(done=True, error=f"{type(exc).__name__}: {exc}")
         finally:
-            self._verify_mutex.release()
+            if mutex_held:
+                self._verify_mutex.release()
 
     def _advance_merge(self, task_id: str, pr_number, steps: list[str]) -> bool:
         """复用 worker 的自动合并子流程；返回是否真的推进到 merged。"""

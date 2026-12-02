@@ -148,6 +148,65 @@ def test_sync_allow_dirty_never_resets_worktree(tmp_path):
     assert (work / DIRTY_PATH).read_text(encoding="utf-8") == "LOCAL_UNCOMMITTED_EDIT\n"
 
 
+# --- 中断遗留的暂存索引（2026-12-02 真实事故的回归） -----------------------
+#
+# 进程被硬杀在「写文件 → commit」之间会留下已暂存未提交的索引。旧实现把它当成
+# 「人的未提交改动」，于是每个 sync 都抛 git_error：面板自动推进、CLI show、验收、
+# 合并全部停摆（ho-20261202-01M8T5HARB0NZFNVGJ3ZS03TFB 因此卡了两小时）。
+# 现在的行为是**补提交**（绝不丢弃），并且只在能证明「是崩溃遗留」时才动手。
+
+
+def _stage(work, rel: str, content: str) -> None:
+    path = work / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    git(work, "add", rel)
+
+
+def test_sync_commits_interrupted_staged_change_and_pushes(tmp_path):
+    """崩溃遗留的暂存改动被补成一次提交并推上去，随后 sync 恢复正常。"""
+    work, bare, config = _build(tmp_path)
+    _stage(work, "tasks/ho-20261202-01STAGED00000000000000.json", '{"id": "staged"}\n')
+    before = _head(work)
+
+    TaskStore(work, config).sync()
+
+    # 内容原样进了提交，没有被丢弃
+    after = _head(work)
+    assert after != before
+    assert _is_ancestor(work, before, after)
+    assert git(work, "status", "--porcelain", "-uno").strip() == ""
+    assert git(work, "show", f"{after}:tasks/ho-20261202-01STAGED00000000000000.json").strip() == '{"id": "staged"}'
+    # 补提交之后照常推送，远端拿到了这份状态
+    assert _remote_head(bare) == after
+
+
+def test_sync_refuses_to_commit_staged_files_outside_store_dirs(tmp_path):
+    """暂存区里有任务目录以外的文件：不是本层写的，宁可报错也不乱提交。"""
+    work, _bare, config = _build(tmp_path)
+    _stage(work, "src/orders/Order.java", "class Order { int x; }\n")
+    before = _head(work)
+
+    with pytest.raises(GitError, match="工作区有未提交改动"):
+        TaskStore(work, config).sync()
+    assert _head(work) == before
+    assert (work / "src/orders/Order.java").read_text(encoding="utf-8") == "class Order { int x; }\n"
+
+
+def test_sync_refuses_when_worktree_has_unstaged_edits_too(tmp_path):
+    """暂存之外还有未暂存改动：说明有人在编辑工作区，不能把两件事混成一个提交。"""
+    work, _bare, config = _build(tmp_path)
+    _stage(work, "tasks/ho-20261202-01MIXED000000000000000.json", '{"id": "mixed"}\n')
+    # 再改一个已跟踪文件但不暂存
+    (work / DIRTY_PATH).write_text("LOCAL_UNCOMMITTED_EDIT\n", encoding="utf-8")
+    before = _head(work)
+
+    with pytest.raises(GitError, match="工作区有未提交改动"):
+        TaskStore(work, config).sync()
+    assert _head(work) == before
+    assert (work / DIRTY_PATH).read_text(encoding="utf-8") == "LOCAL_UNCOMMITTED_EDIT\n"
+
+
 # --- 语义重复分叉的自动化解(2026-11-30 真实事故的回归) ---------------------
 
 DUP_TASK_ID = "ho-20261130-01DUP000000000000000000000"
