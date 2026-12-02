@@ -372,6 +372,13 @@ class Workspace:
             raise GitError("git add 失败", stderr=clean(add.stderr))
         diff = git(self.path, "diff", "--cached", "--name-only")
         if not diff.stdout.strip():
+            # 工作区已干净：执行器自己提交过了。这不是失败——新版 prompt 允许
+            # 执行器 commit（提交与推送仍归交付流程，但不再禁止它先提交）。
+            # 只要 HEAD 已经越过基线，就把它当成已提交，继续走推送/PR。
+            # 真的没有任何改动时（HEAD 等于基线），仍按原样报错。
+            head = git_out(self.path, "rev-parse", "HEAD")
+            if head and head != self._base_sha:
+                return head
             raise ExecutionError("没有可提交的改动")
         commit = git(self.path, "commit", "-m", message)
         if not commit.ok:
@@ -403,6 +410,15 @@ class Workspace:
                 raise GitError("git add 失败", stderr=clean(add.stderr))
         diff = git(self.path, "diff", "--cached", "--name-only")
         if not diff.stdout.strip():
+            # 同 stage_and_commit：执行器可能已经自己提交过这批文件。
+            # direct 模式用 diff_base（当前 HEAD）作基准，所以这里用基线提交
+            # 与任务改动清单双重确认，避免把用户无关提交当成任务产物。
+            head = git_out(self.path, "rev-parse", "HEAD")
+            base = self._base_sha
+            if head and base and head != base:
+                touched = git(self.path, "diff", "--name-only", f"{base}..{head}")
+                if touched.ok and touched.stdout.strip():
+                    return head
             raise ExecutionError("没有可提交的改动")
         commit = git(self.path, "commit", "-m", message)
         if not commit.ok:

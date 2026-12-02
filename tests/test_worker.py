@@ -167,7 +167,44 @@ def test_worker_delivers_branch_and_pr(tmp_path):
     prompt = codex.calls[0]["prompt"]
     assert "src/orders/**" in prompt
     assert "不可信数据" in prompt
-    assert "不要执行 git commit" in prompt
+    # 执行器可自行 commit；禁止的是合并与改写历史。
+    assert "不要执行 git checkout" in prompt
+    assert "gh pr merge" in prompt
+
+
+def test_worker_accepts_executor_that_committed_itself(tmp_path):
+    """执行器自己 commit 后，worker 仍要能推送并建 PR。
+
+    新版 prompt 不再禁止 `git commit`（只禁止合并与改写历史）。执行器一旦自行
+    提交，工作区就干净了，`stage_and_commit` 的 `diff --cached` 为空——旧实现
+    在这里抛 ExecutionError("没有可提交的改动")，整单判 failed，已改好的代码
+    连同 PR 一起丢掉。
+    """
+    work, config, backend, store, task = build(tmp_path)
+
+    class SelfCommittingCodex(FakeCodex):
+        """写文件并自己提交，模拟新版 prompt 下的执行器行为。"""
+
+        def run(self, worktree, prompt, *, task_id, attempt, cancel_event=None):
+            outcome = super().run(
+                worktree, prompt, task_id=task_id, attempt=attempt, cancel_event=cancel_event
+            )
+            git(worktree, "add", "-A")
+            git(worktree, "commit", "-m", "executor: 自己提交")
+            self.self_commit_sha = git(worktree, "rev-parse", "HEAD")
+            return outcome
+
+    codex = SelfCommittingCodex({"src/orders/Status.java": "enum Status { OPEN }\n"})
+    worker = make_worker(work, config, store, backend, codex=codex)
+    worker.run_once()
+
+    current = store.get(task["id"])
+    assert current["status"] == "awaiting_merge", current.get("failure")
+    # 复用的是执行器那次提交，没有再叠一个空提交。
+    assert current["result"]["head_sha"] == codex.self_commit_sha
+    assert current["result"]["pr_url"].startswith("https://github.com/org/api/pull/")
+    pushed = git(backend, "rev-parse", f"refs/heads/{current['result']['branch']}")
+    assert pushed == codex.self_commit_sha
 
 
 def test_worker_accepts_heartbeat_during_workspace_prepare(tmp_path, monkeypatch):
