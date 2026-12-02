@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .errors import ExecutionError
+from .errors import ExecutionError, TransportError
 
 
 @dataclass
@@ -71,7 +71,7 @@ class HttpClient:
         try:
             infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80))
         except socket.gaierror as exc:
-            raise ExecutionError(f"无法解析主机 {host}: {exc}") from exc
+            raise TransportError(f"无法解析主机 {host}: {exc}") from exc
         for info in infos:
             ip = ipaddress.ip_address(info[4][0])
             for net in self._deny:
@@ -131,7 +131,7 @@ class HttpClient:
                     if attempt < self.retries:
                         self._sleep(self.retry_backoff * (2 ** attempt))
                         continue
-                    raise ExecutionError(f"请求失败 {current}: {exc}（重试 {self.retries} 次后仍失败）") from exc
+                    raise TransportError(f"请求失败 {current}: {exc}（重试 {self.retries} 次后仍失败）") from exc
             if isinstance(result, str):  # 重定向 Location
                 current = urljoin(current, result)
                 continue

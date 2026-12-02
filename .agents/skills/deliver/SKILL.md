@@ -26,20 +26,23 @@ $CTL deliver <id> --json
 
 1. 同步任务仓，读最新 revision；
 2. 状态不到 `deployed` 时，先轮询版本接口；`observed_sha == merge_sha`，或 Git 提交图证明目标是当前 dev 的祖先，均算已部署；
-3. 部署超时写 `deployment.status=timeout`，**报「部署没完成」，不是「验收通过」**；
-4. 环境 SHA 对不上就报环境漂移，不跑检查、不写 `verified`；
-5. 跑 `acceptance.checks`，逐条记状态、耗时、脱敏输出；
-6. 验收前后各读一次版本接口；即使两版都包含目标，验收过程中 SHA 发生变化仍判环境漂移，结果不采信；
-7. 全绿且未漂移才写 `verified`。
+3. 部署超时写 `deployment.status=timeout` 和结构化环境异常，**报「部署没完成」，不把任务判成失败**；
+4. 环境 SHA 对不上就延期验收，不跑检查、不写 `verified` 或 `failed`；
+5. 跑 `acceptance.checks`，逐条记真实状态、严重级别、耗时、脱敏输出和结构化失败原因；
+6. 检查严重级别分为 `blocking`（默认）、`repairable`、`warning`：前两者失败会阻断，`warning` 失败只记录警告；
+7. 仅有 DNS、网络、版本探测等可重试环境异常时回到 `deployed`，写 `verification.deferred`，稍后可直接重验；
+8. 验收前后各读一次版本接口；即使两版都包含目标，验收过程中 SHA 发生变化仍延期验收，结果不采信；
+9. 没有阻断失败且环境稳定时写 `verified`；可能是“通过但有警告”。
 
 ## 怎么回报
 
 按结果分支，原文优先，不要总结成「大概没问题」：
 
-- `verified`：列出每项检查的 PASS，附 `observed_sha`。然后按 `contract` 对齐前端调用代码。前端在自己环境验收通过后，运行 `handoffctl accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）把任务标记为 `frontend_accepted` 终态。
-- `failed`：贴失败检查的 `id` 与输出原文，附 `observed_sha`。
-- `deployment_not_ready`：说明目标 SHA 和当前观测 SHA，让用户决定等还是重部。
-- `environment_drift`：明确写「验收时的环境和现在不是同一版」，附两个 SHA。
+- `verified`：列出检查结果和 `observed_sha`；`warning_count > 0` 时明确写“通过但有警告”，并列出警告的结构化原因。然后按 `contract` 对齐前端调用代码。前端在自己环境验收通过后，运行 `handoffctl accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）把任务标记为 `frontend_accepted` 终态。
+- `failed`：贴失败检查的 `id`、`severity`、`category`、期望/实际值、修复建议与脱敏输出，附 `observed_sha`。
+- `verification_deferred`：明确说明这是可重试的环境异常，任务仍为 `deployed`、未判失败，并给出 `remediation`。
+- `deployment_not_ready`：说明目标 SHA 和当前观测 SHA，让用户决定等还是重部；这不是任务失败。
+- `environment_drift`：说明当前环境无法证明包含目标版本，验收已延期且任务未判失败。
 - `not_ready`：只报当前状态，继续等。
 
 ## 不要

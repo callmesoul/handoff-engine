@@ -104,6 +104,7 @@
         "verification.started",
         "verification.check_completed",
         "verification.completed",
+        "verification.deferred",
         "verification.retry_requested",
         "frontend.accepted",
         "admin.retry_requested",

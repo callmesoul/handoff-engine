@@ -14,6 +14,7 @@
     failed → open（重新入队，attempt+1）/ claimed（原地重试，attempt+1）
     failed(verification) → deployed（修正验收契约后重新验收，不增加 attempt）
     failed(交付已部署) → deployed（重新验收，不增加 attempt；如执行器被取消但产物已上线）
+    verifying → deployed（环境/DNS/网络异常，验收延期，不判任务失败）
     delivered / verified / frontend_accepted → open（会话续跑：任务结束后用户在会话里继续派活，attempt+1）
 
     前端验收：verified → frontend_accepted。
@@ -50,7 +51,8 @@ ALLOWED: dict[str, frozenset[str]] = {
     "awaiting_merge": frozenset({"merged", "deployed", "failed", "cancelled"}),
     "merged": frozenset({"deployed", "failed", "cancelled"}),
     "deployed": frozenset({"verifying", "failed", "cancelled"}),
-    "verifying": frozenset({"verified", "failed", "cancelled"}),
+    # 环境/DNS/网络异常不等于任务失败：退回 deployed，稍后可直接重验。
+    "verifying": frozenset({"deployed", "verified", "failed", "cancelled"}),
     # 重新验收：verified 先回 deployed，再跑 verifying
     "verified": frozenset({"deployed", "open", "frontend_accepted"}),
     # 前端已验收：终态记录；会话续跑时仍可回到 open

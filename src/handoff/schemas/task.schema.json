@@ -426,6 +426,9 @@
         "type": {
           "const": "http"
         },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
         "method": {
           "enum": [
             "GET",
@@ -520,6 +523,9 @@
         "type": {
           "const": "openapi_diff"
         },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
         "expected_path": {
           "type": "string",
           "pattern": "^contracts/[^/]+/.+$",
@@ -556,6 +562,9 @@
         "type": {
           "const": "repo_script"
         },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
         "repo": {
           "$ref": "#/$defs/repo"
         },
@@ -587,6 +596,9 @@
         "type": {
           "const": "test_suite"
         },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
         "repo": {
           "$ref": "#/$defs/repo"
         },
@@ -605,6 +617,15 @@
     "check_id": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "check_severity": {
+      "enum": [
+        "blocking",
+        "repairable",
+        "warning"
+      ],
+      "default": "blocking",
+      "description": "blocking/repairable 会阻断验收；warning 只记录警告。省略时保持旧行为，按 blocking 处理。"
     },
     "migration": {
       "type": "object",
@@ -736,6 +757,66 @@
               "type": "null"
             }
           ]
+        },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
+        "failure": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/check_failure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "check_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category",
+        "message",
+        "retryable"
+      ],
+      "properties": {
+        "category": {
+          "enum": [
+            "assertion",
+            "environment",
+            "configuration",
+            "internal"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "expected": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
+        },
+        "actual": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
+        },
+        "remediation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
+        },
+        "retryable": {
+          "type": "boolean"
         }
       }
     },
@@ -993,6 +1074,38 @@
             "null"
           ],
           "maxLength": 64
+        },
+        "severity": {
+          "$ref": "#/$defs/check_severity"
+        },
+        "category": {
+          "enum": [
+            "assertion",
+            "environment",
+            "configuration",
+            "internal"
+          ]
+        },
+        "expected": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
+        },
+        "actual": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
+        },
+        "remediation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1000
         },
         "observed_sha": {
           "oneOf": [

@@ -25,7 +25,7 @@ import yaml
 
 from .config import Config, SuiteSpec
 from . import secrets as secret_files
-from .errors import ExecutionError, SchemaError
+from .errors import ExecutionError, SchemaError, TransportError
 from .gitcmd import run
 from .http_client import HttpClient
 from .sanitize import clean
@@ -38,6 +38,28 @@ _ENV_TOKEN_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 @dataclass
+class CheckFailure:
+    """单项验收失败的机器可读说明，供自动重试和人工修复使用。"""
+
+    category: str
+    message: str
+    expected: str | None = None
+    actual: str | None = None
+    remediation: str | None = None
+    retryable: bool = False
+
+    def as_dict(self) -> dict:
+        return {
+            "category": self.category,
+            "message": self.message,
+            "expected": self.expected,
+            "actual": self.actual,
+            "remediation": self.remediation,
+            "retryable": self.retryable,
+        }
+
+
+@dataclass
 class CheckResult:
     id: str
     status: str
@@ -45,6 +67,8 @@ class CheckResult:
     duration_ms: int = 0
     output: str = ""
     observed_sha: str | None = None
+    severity: str = "blocking"
+    failure: CheckFailure | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -54,6 +78,8 @@ class CheckResult:
             "duration_ms": self.duration_ms,
             "output": self.output,
             "observed_sha": self.observed_sha,
+            "severity": self.severity,
+            "failure": self.failure.as_dict() if self.failure else None,
         }
 
 
@@ -110,6 +136,7 @@ class Verifier:
     def run_one(self, check: dict, task: dict, base_url: str, observed_sha: str | None) -> CheckResult:
         started_at = iso()
         started = time.monotonic()
+        caught: Exception | None = None
         try:
             kind = check["type"]
             if kind == "http":
@@ -123,8 +150,14 @@ class Verifier:
             else:
                 status, output = "error", f"未知检查类型: {kind}"
         except Exception as exc:  # noqa: BLE001 - 单条检查失败不能拖垮整轮验收
+            caught = exc
             status, output = "error", f"{type(exc).__name__}: {exc}"
+
+        severity = check.get("severity", "blocking")
+        # 先脱敏再派生 failure，避免异常文本里的凭据被复制进结构化字段。
         output = _redact_required_secrets(str(output), self.config, task)
+        failure = _describe_failure(check, status, output, caught)
+        # status 描述检查事实，severity 决定是否阻断，两者保持正交。
         duration = int((time.monotonic() - started) * 1000)
         result = CheckResult(
             id=check["id"],
@@ -133,6 +166,8 @@ class Verifier:
             duration_ms=duration,
             output=clean(output, self.limit),
             observed_sha=observed_sha,
+            severity=severity,
+            failure=failure,
         )
         self.log(f"  → {result.status}（{duration}ms）")
         return result
@@ -262,6 +297,62 @@ class Verifier:
         if not path.is_absolute():
             path = self.root / path
         return path if path.is_dir() else None
+
+
+def _describe_failure(
+    check: dict, status: str, output: str, exc: Exception | None
+) -> CheckFailure | None:
+    """把自由文本输出归一成稳定的失败类别与修复提示。"""
+    if status == "passed":
+        return None
+
+    category = "assertion"
+    retryable = False
+    if exc is not None:
+        if isinstance(exc, TransportError):
+            category = "environment"
+            retryable = True
+        elif isinstance(exc, (ExecutionError, SchemaError)):
+            category = "configuration"
+        else:
+            category = "internal"
+    elif status == "error":
+        category = "configuration"
+
+    expected: str | None = None
+    actual: str | None = None
+    kind = check.get("type")
+    first_line = next((line.strip() for line in output.splitlines() if line.strip()), status)
+    if kind == "http":
+        expected = f"HTTP {check.get('expect_status')} 及全部 JSONPath 断言通过"
+        matched = re.search(r"→ HTTP (\d+)", output)
+        actual = f"HTTP {matched.group(1)}" if matched else first_line
+    elif kind == "openapi_diff":
+        expected = "实际 OpenAPI 与固定契约兼容"
+        actual = first_line
+    elif kind in ("repo_script", "test_suite"):
+        expected = "登记的检查命令退出码为 0"
+        actual = first_line
+
+    if category == "environment":
+        remediation = "确认验收环境、DNS 和网络可达后重试 deliver；该异常不会判定任务失败"
+    elif category == "configuration":
+        remediation = "修正验收项或 verifier 本机配置后重新验收"
+    elif category == "internal":
+        remediation = "查看验收日志并修复验收器异常后重试"
+    elif check.get("severity") == "warning":
+        remediation = "确认该警告可接受；若必须阻断交付，请将 severity 调整为 blocking"
+    else:
+        remediation = "根据期望值与实际值修复实现或验收契约后重新验收"
+
+    return CheckFailure(
+        category=category,
+        message=clean(first_line, 1000),
+        expected=clean(expected, 1000) if expected else None,
+        actual=clean(actual, 1000) if actual else None,
+        remediation=remediation,
+        retryable=retryable,
+    )
 
 
 def client_timeout_is(client: HttpClient, timeout: float) -> bool:
@@ -572,7 +663,12 @@ def _collect_props(
 def summarize(results: list[CheckResult]) -> str:
     lines = []
     for result in results:
-        lines.append(f"[{result.status.upper():<6}] {result.id}  ({result.duration_ms}ms)")
+        label = (
+            "WARNING"
+            if result.status != "passed" and result.severity == "warning"
+            else result.status.upper()
+        )
+        lines.append(f"[{label:<7}] {result.id}  ({result.duration_ms}ms)")
         if result.status != "passed" and result.output:
             for line in result.output.splitlines()[:20]:
                 lines.append("    " + line)

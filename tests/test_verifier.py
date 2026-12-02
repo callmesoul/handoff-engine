@@ -14,6 +14,7 @@ from handoff import ids
 from handoff.codex_runner import build_prompt
 from handoff.config import Config
 from handoff.deploy import wait_for_deployment
+from handoff.errors import TransportError
 from handoff.http_client import HttpClient
 from handoff.store import TaskStore
 from handoff.verifier import Verifier, _display_url, _schema_props, _substitute, diff_specs, jsonpath_get
@@ -153,7 +154,66 @@ def test_http_check_fails_on_status(tmp_path, http_base):
     verifier = Verifier(work, config, client=HttpClient(timeout=2, allow_private=True))
     results = verifier.run(task, base_url=http_base)
     assert results[0].status == "failed"
+    assert results[0].severity == "blocking"
+    assert results[0].failure.category == "assertion"
+    assert "HTTP 200" in results[0].failure.expected
     assert "404" in results[0].output
+
+
+def test_warning_and_repairable_keep_real_status_and_structured_failure(tmp_path, http_base):
+    checks = [
+        {
+            "id": "warning-missing",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/nope",
+            "expect_status": 200,
+            "severity": "warning",
+        },
+        {
+            "id": "repairable-missing",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/nope",
+            "expect_status": 200,
+            "severity": "repairable",
+        },
+    ]
+    work, config, _store, task = build(tmp_path, acceptance_checks=checks)
+    results = Verifier(work, config, client=HttpClient(timeout=2, allow_private=True)).run(
+        task, base_url=http_base
+    )
+
+    assert [result.status for result in results] == ["failed", "failed"]
+    assert [result.severity for result in results] == ["warning", "repairable"]
+    assert all(result.failure.category == "assertion" for result in results)
+    assert "将 severity 调整为 blocking" in results[0].failure.remediation
+
+
+def test_transport_error_is_retryable_environment_failure(tmp_path):
+    class BrokenClient:
+        timeout = 2
+
+        def request(self, *_args, **_kwargs):
+            raise TransportError("dns temporarily unavailable")
+
+    checks = [
+        {
+            "id": "network",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/health",
+            "expect_status": 200,
+        }
+    ]
+    work, config, _store, task = build(tmp_path, acceptance_checks=checks)
+    result = Verifier(work, config, client=BrokenClient()).run(
+        task, base_url="https://example.invalid"
+    )[0]
+
+    assert result.status == "error"
+    assert result.failure.category == "environment"
+    assert result.failure.retryable is True
 
 
 def test_openapi_diff_passes(tmp_path, http_base):

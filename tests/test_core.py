@@ -86,6 +86,7 @@ def test_state_machine_whitelist():
     assert state.can_transition("awaiting_merge", "deployed")
     assert state.can_transition("awaiting_merge", "merged")
     # 前端已验收：后端验收通过后前端自行验收成功，再落终态记录
+    assert state.can_transition("verifying", "deployed")
     assert state.can_transition("verified", "frontend_accepted")
     assert state.can_transition("frontend_accepted", "open")
     assert not state.can_transition("frontend_accepted", "verified")

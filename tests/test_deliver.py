@@ -9,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from handoff import ids, schema
 from handoff.cli import main as cli_main
 from handoff.config import Config
-from handoff.deploy import CommitAncestry
+from handoff.deploy import CommitAncestry, VersionProbe
 from handoff.store import Actor, TaskStore
-from handoff.verifier import Verifier
+from handoff.verifier import CheckFailure, CheckResult, Verifier
 from handoff.worker import Worker, WorkerOptions
 from helpers import (
     FakeCodex,
@@ -26,6 +26,44 @@ from helpers import (
 
 MERGE_SHA = "b" * 40
 DEPLOYED_SHA = "c" * 40
+
+
+def _make_deployed_task(tmp_path, checks):
+    work, _bare = make_store_repo(tmp_path)
+    backend = make_bare_remote(tmp_path, "acceptance-api", {"src/orders/Order.java": "class Order {}\n"})
+    write_config(
+        work,
+        repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)],
+        environments=[
+            {
+                "name": "dev",
+                "url": "https://acceptance.example.invalid",
+                "version_path": "/version",
+                "shared": False,
+                "concurrency_group": "deploy-dev",
+            }
+        ],
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "test"))
+    task = make_task(
+        ids.task_id(),
+        base_sha=git(backend, "rev-parse", "dev"),
+        checks=checks,
+    )
+    task["status"] = "deployed"
+    task["result"]["merge_sha"] = MERGE_SHA
+    task["deployment"].update(
+        {
+            "status": "deployed",
+            "target_sha": MERGE_SHA,
+            "observed_sha": DEPLOYED_SHA,
+            "url": "https://acceptance.example.invalid",
+            "updated_at": "2026-11-05T00:00:00Z",
+        }
+    )
+    store.create(task)
+    return work, config, store, task
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -123,6 +161,188 @@ def test_deliver_end_to_end_accepts_newer_stable_dev_version(tmp_path, monkeypat
         assert "verification.completed" in types
     finally:
         httpd.shutdown()
+
+
+def test_warning_only_verification_is_verified_with_warning_details(tmp_path, monkeypatch):
+    check = {
+        "id": "advisory",
+        "type": "http",
+        "method": "GET",
+        "url": "{base_url}/advisory",
+        "expect_status": 200,
+        "severity": "warning",
+    }
+    work, _config, store, task = _make_deployed_task(tmp_path, [check])
+    result = CheckResult(
+        id="advisory",
+        status="failed",
+        started_at="2026-11-05T00:00:00Z",
+        output="HTTP 404",
+        observed_sha=DEPLOYED_SHA,
+        severity="warning",
+        failure=CheckFailure(
+            category="assertion",
+            message="HTTP 404",
+            expected="HTTP 200",
+            actual="HTTP 404",
+            remediation="review advisory",
+        ),
+    )
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: [result])
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "verified"
+    assert final["failure"] is None
+    assert final["result"]["checks"][0]["status"] == "failed"
+    assert final["result"]["checks"][0]["severity"] == "warning"
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+    assert any("1 项警告" in event["summary"] for event in events)
+
+
+def test_environment_only_verification_is_deferred_not_failed(tmp_path, monkeypatch):
+    check = {
+        "id": "health",
+        "type": "http",
+        "method": "GET",
+        "url": "{base_url}/health",
+        "expect_status": 200,
+    }
+    work, _config, store, task = _make_deployed_task(tmp_path, [check])
+    result = CheckResult(
+        id="health",
+        status="error",
+        started_at="2026-11-05T00:00:00Z",
+        output="network timeout",
+        observed_sha=DEPLOYED_SHA,
+        failure=CheckFailure(
+            category="environment",
+            message="network timeout",
+            remediation="retry later",
+            retryable=True,
+        ),
+    )
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: [result])
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "deployed"
+    assert final["failure"]["category"] == "environment"
+    assert final["failure"]["retryable"] is True
+    assert final["result"]["checks"][0]["status"] == "error"
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+    assert any(event["type"] == "verification.deferred" for event in events)
+    assert not any(event["type"] == "verification.completed" for event in events)
+
+
+def test_repairable_assertion_failure_still_fails_with_structure(tmp_path, monkeypatch):
+    check = {
+        "id": "contract",
+        "type": "http",
+        "method": "GET",
+        "url": "{base_url}/contract",
+        "expect_status": 200,
+        "severity": "repairable",
+    }
+    work, _config, store, task = _make_deployed_task(tmp_path, [check])
+    result = CheckResult(
+        id="contract",
+        status="failed",
+        started_at="2026-11-05T00:00:00Z",
+        output="HTTP 409",
+        observed_sha=DEPLOYED_SHA,
+        severity="repairable",
+        failure=CheckFailure(
+            category="assertion",
+            message="HTTP 409",
+            expected="HTTP 200",
+            actual="HTTP 409",
+            remediation="fix contract",
+        ),
+    )
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: [result])
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "failed"
+    assert final["failure"]["severity"] == "repairable"
+    assert final["failure"]["category"] == "assertion"
+    assert final["failure"]["expected"] == "HTTP 200"
+    assert final["failure"]["actual"] == "HTTP 409"
+
+
+def test_product_failure_wins_over_environment_failure_in_same_run(tmp_path, monkeypatch):
+    checks = [
+        {
+            "id": "network",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/health",
+            "expect_status": 200,
+        },
+        {
+            "id": "contract",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/contract",
+            "expect_status": 200,
+        },
+    ]
+    work, _config, store, task = _make_deployed_task(tmp_path, checks)
+    results = [
+        CheckResult(
+            id="network",
+            status="error",
+            started_at="2026-11-05T00:00:00Z",
+            failure=CheckFailure(category="environment", message="timeout", retryable=True),
+        ),
+        CheckResult(
+            id="contract",
+            status="failed",
+            started_at="2026-11-05T00:00:00Z",
+            failure=CheckFailure(category="assertion", message="contract mismatch"),
+        ),
+    ]
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: results)
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "failed"
+    assert final["failure"]["check_id"] == "contract"
+    assert final["failure"]["category"] == "assertion"
+
+
+def test_sha_drift_during_verification_returns_to_deployed(tmp_path, monkeypatch):
+    work, _config, store, task = _make_deployed_task(tmp_path, [])
+    observations = iter([(DEPLOYED_SHA, None), ("d" * 40, None)])
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: next(observations))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: [])
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "deployed"
+    assert final["failure"]["category"] == "environment"
+    assert final["failure"]["expected"] == DEPLOYED_SHA
+    assert final["failure"]["actual"] == "d" * 40
+
+
+def test_final_probe_failure_preserves_last_proven_deployment_sha(tmp_path, monkeypatch):
+    work, _config, store, task = _make_deployed_task(tmp_path, [])
+    observations = iter([(DEPLOYED_SHA, None), (None, "version endpoint timeout")])
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: next(observations))
+    monkeypatch.setattr(Verifier, "run", lambda _self, _task, **_kwargs: [])
+
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "deployed"
+    assert final["deployment"]["observed_sha"] == DEPLOYED_SHA
+    assert final["failure"]["category"] == "environment"
+    assert "version endpoint timeout" in final["failure"]["actual"]
+    assert schema.errors_for("task", final) == []
 
 
 def test_record_result_unblocks_a_manually_committed_direct_delivery(tmp_path):
@@ -268,6 +488,49 @@ def test_deliver_reuses_the_peer_conclusion_instead_of_writing_again(tmp_path, m
         assert verification[0]["summary"] == "对端同时验收通过"
     finally:
         httpd.shutdown()
+
+
+def test_deliver_reuses_peer_deferred_conclusion(tmp_path, monkeypatch):
+    work, config, store, task = _make_deployed_task(tmp_path, [])
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+
+    def run_with_peer_defer(_self, current_task, **_kwargs):
+        peer = TaskStore(work, config, actor=Actor("worker", "peer"))
+        current = peer.get(current_task["id"])
+        peer.update(
+            current_task["id"],
+            expected_revision=current["revision"],
+            mutate=lambda t: (
+                t.__setitem__("status", "deployed"),
+                t.__setitem__(
+                    "failure",
+                    {
+                        "stage": "verification",
+                        "message": "peer network timeout",
+                        "check_id": None,
+                        "severity": "blocking",
+                        "category": "environment",
+                        "expected": DEPLOYED_SHA,
+                        "actual": None,
+                        "remediation": "retry",
+                        "observed_sha": DEPLOYED_SHA,
+                        "retryable": True,
+                        "at": "2026-11-05T00:00:00Z",
+                    },
+                ),
+            ),
+            event_type="verification.deferred",
+            summary="对端已延期验收",
+        )
+        return []
+
+    monkeypatch.setattr(Verifier, "run", run_with_peer_defer)
+    assert cli_main(["--root", str(work), "deliver", task["id"]]) == 0
+    final = store.get(task["id"])
+    assert final["status"] == "deployed"
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+    deferred = [event for event in events if event["type"] == "verification.deferred"]
+    assert len(deferred) == 1
 
 
 def test_record_result_rejects_a_malformed_sha(tmp_path):

@@ -877,10 +877,23 @@ def cmd_deliver(args, config: Config) -> dict:
         )
         task = store.get(task_id)
         if outcome.status != "deployed":
+            failure = _failure_record(
+                stage="deploy",
+                message=outcome.error or "部署尚未对齐",
+                observed_sha=outcome.observed_sha,
+                category="environment",
+                remediation="等待部署完成并确认版本接口可达后重试 deliver",
+                retryable=True,
+            )
+
+            def mark_deployment_pending(t: dict) -> None:
+                _deployment(t, "timeout" if outcome.status == "timeout" else "failed", outcome, target)
+                t["failure"] = failure
+
             store.update(
                 task_id,
                 expected_revision=task["revision"],
-                mutate=lambda t: _deployment(t, "timeout" if outcome.status == "timeout" else "failed", outcome, target),
+                mutate=mark_deployment_pending,
                 event_type="deployment.failed",
                 summary=f"部署未对齐：{clean(outcome.error or '', 120)}",
                 metadata={"target_sha": target, "observed_sha": outcome.observed_sha},
@@ -891,15 +904,21 @@ def cmd_deliver(args, config: Config) -> dict:
                 "target_sha": target,
                 "observed_sha": outcome.observed_sha,
                 "error": outcome.error,
-                "message": "部署没完成，不是验收通过",
+                "failure": failure,
+                "message": "部署没完成；已保留为环境异常，不判定任务失败",
             }
         task = store.get(task_id)
+
+        def mark_deployed(t: dict) -> None:
+            _deployment(t, "deployed", outcome, target)
+            t["failure"] = None
+
         store.transition(
             task_id,
             "deployed",
             expected_revision=task["revision"],
             summary=f"环境已包含目标 {target[:12]}（当前 {outcome.observed_sha[:12]}）",
-            mutate=lambda t: _deployment(t, "deployed", outcome, target),
+            mutate=mark_deployed,
             metadata={"target_sha": target, "observed_sha": outcome.observed_sha},
         )
         task = store.get(task_id)
@@ -922,12 +941,33 @@ def cmd_deliver(args, config: Config) -> dict:
     if not contains_target:
         task = store.get(task_id)
         detail = error or relation_error or "环境提交不包含目标提交"
+        failure = _failure_record(
+            stage="deploy",
+            message=detail,
+            observed_sha=observed,
+            category="environment",
+            expected=f"环境提交包含目标 {target_sha}",
+            actual=observed or "无法读取环境提交",
+            remediation="检查部署状态、版本接口和验收机仓库读取权限后重试 deliver",
+            retryable=True,
+        )
+
+        def record_environment_drift(t: dict) -> None:
+            # 已证明部署过的任务不能因一次探测异常退化成 task.failed；保留 deployed
+            # 状态，下一次 deliver 会重新探测。尚在 merged 时则记录独立部署失败。
+            if t["status"] not in ("deployed", "verifying"):
+                _deployment(t, "failed", _Outcome(observed, detail), target_sha)
+            elif t["status"] == "verifying":
+                state.assert_transition("verifying", "deployed", task_id)
+                t["status"] = "deployed"
+            t["failure"] = failure
+
         store.update(
             task_id,
             expected_revision=task["revision"],
-            mutate=lambda t: _deployment(t, "failed", _Outcome(observed, detail), target_sha),
-            event_type="deployment.failed",
-            summary="环境版本未包含目标任务，拒绝自动验收",
+            mutate=record_environment_drift,
+            event_type="verification.deferred" if task["status"] in ("deployed", "verifying") else "deployment.failed",
+            summary="环境版本未包含目标任务，验收延期",
             metadata={"target_sha": target_sha, "observed_sha": observed},
         )
         return {
@@ -935,7 +975,8 @@ def cmd_deliver(args, config: Config) -> dict:
             "result": "environment_drift",
             "target_sha": target_sha,
             "observed_sha": observed,
-            "message": "环境版本落后、分叉或无法证明包含目标提交；请检查部署或仓库只读权限",
+            "failure": failure,
+            "message": "环境版本落后、分叉或暂时无法证明包含目标提交；任务未判失败，可稍后重验",
         }
 
     if task["status"] == "deployed":
@@ -945,6 +986,7 @@ def cmd_deliver(args, config: Config) -> dict:
             "verifying",
             expected_revision=task["revision"],
             summary="开始验收",
+            mutate=lambda t: t.__setitem__("failure", None),
             metadata={"observed_sha": observed},
         )
         task = store.get(task_id)
@@ -953,25 +995,47 @@ def cmd_deliver(args, config: Config) -> dict:
     # 这次验收是以哪个 revision 为基准写结论的:下面所有落盘都按它做乐观锁。
     base_revision = task["revision"]
     results = verifier.run(task, observed_sha=observed)
-    final_observed, _err = probe.fetch(env)
-    drifted = final_observed != observed
+    final_observed, final_probe_error = probe.fetch(env)
+    probe_failed = final_observed is None
+    drifted = final_observed is not None and final_observed != observed
 
     checks = [r.as_dict() for r in results]
-    failed = [r for r in results if r.status != "passed"]
+    failed = [r for r in results if r.status in ("failed", "error")]
+    warnings = [r for r in failed if r.severity == "warning"]
+    blocking_failures = [r for r in failed if r.severity != "warning"]
+    environment_failures = [
+        r
+        for r in blocking_failures
+        if r.failure is not None and r.failure.category == "environment"
+    ]
+    product_failures = [r for r in blocking_failures if r not in environment_failures]
 
     def mutate(t: dict) -> None:
         t["result"]["checks"] = checks
-        t["deployment"]["observed_sha"] = final_observed
+        # 探测失败时保留上一次已经证明的部署 SHA，不能破坏 deployed 的证据。
+        if final_observed is not None:
+            t["deployment"]["observed_sha"] = final_observed
         t["deployment"]["updated_at"] = iso()
 
     # 对端(另一台机器上的同一个交接仓)可能在我们跑检查的这段时间里已经写下了
     # 同一轮结论。再写一遍只会产生"语义重复分叉":两端各有一份 r+1 快照,rebase
     # 必冲突,整个交接仓卡死。读到对端已是终态就直接复用它的结论,不再重复落盘。
     peer = store.get(task_id)
-    if peer["revision"] > base_revision and peer["status"] in ("verified", "failed"):
+    peer_deferred = (
+        peer["status"] == "deployed"
+        and (peer.get("failure") or {}).get("category") == "environment"
+    )
+    if peer["revision"] > base_revision and (
+        peer["status"] in ("verified", "failed") or peer_deferred
+    ):
+        peer_result = {
+            "verified": "verified",
+            "failed": "failed",
+            "deployed": "verification_deferred",
+        }[peer["status"]]
         reused = {
             "id": task_id,
-            "result": "verified" if peer["status"] == "verified" else "failed",
+            "result": peer_result,
             "summary": summarize(results),
             "checks": peer["result"].get("checks") or checks,
             "observed_sha": peer["deployment"].get("observed_sha"),
@@ -982,56 +1046,118 @@ def cmd_deliver(args, config: Config) -> dict:
             reused["failure"] = peer["failure"]
         return reused
 
-    if drifted:
+    if probe_failed or drifted:
+        if probe_failed:
+            message = f"验收后无法重新确认环境版本：{final_probe_error or '版本探测失败'}"
+            actual = final_probe_error or "无法读取环境提交"
+            remediation = "确认版本接口、DNS 和网络恢复后重新运行 deliver"
+        else:
+            message = (
+                f"验收期间环境 SHA 变化（{(observed or 'unknown')[:12]} → "
+                f"{(final_observed or 'unknown')[:12]}），结果不可信"
+            )
+            actual = final_observed
+            remediation = "等待环境版本稳定后重新运行 deliver"
+        failure = _failure_record(
+            stage="verification",
+            message=message,
+            observed_sha=final_observed or observed,
+            category="environment",
+            expected=observed,
+            actual=actual,
+            remediation=remediation,
+            retryable=True,
+        )
 
-        def mutate_fail(t: dict) -> None:
+        def defer_drifted_verification(t: dict) -> None:
+            state.assert_transition(t["status"], "deployed", task_id)
             mutate(t)
-            t["status"] = "failed"
-            t["failure"] = {
-                "stage": "verification",
-                "message": f"验收期间环境 SHA 变化（{(observed or 'unknown')[:12]} → {(final_observed or 'unknown')[:12]}），结果不可信",
-                "check_id": None,
-                "observed_sha": final_observed,
-                "at": iso(),
-            }
+            t["status"] = "deployed"
+            t["failure"] = failure
 
-        store._write(  # 显式绕过状态白名单：verifying → failed 是合法转换，这里要一并写多个字段
+        store._write(
             task_id,
-            lambda t: (state.assert_transition(t["status"], "failed", task_id), mutate_fail(t)),
-            event_type="verification.completed",
-            summary="环境漂移，验收结果不采信",
-            metadata={"target_sha": target_sha, "observed_sha": final_observed},
+            defer_drifted_verification,
+            event_type="verification.deferred",
+            summary="环境漂移，验收延期且结果不采信",
+            metadata={"target_sha": target_sha, "observed_sha": final_observed or observed},
             expected_revision=base_revision,
         )
         return {
             "id": task_id,
-            "result": "environment_drift",
+            "result": "verification_deferred",
             "summary": summarize(results),
             "checks": checks,
-            "message": "验收过程中环境前后不一致，不写 verified",
+            "failure": failure,
+            "message": "验收后无法确认环境版本稳定；任务未判失败，可稍后重验",
         }
 
-    if failed:
+    if environment_failures and not product_failures:
+        first = environment_failures[0]
+        detail = first.failure
+        failure = _failure_record(
+            stage="verification",
+            message=detail.message if detail else (first.output or first.id),
+            check_id=first.id,
+            observed_sha=final_observed,
+            severity=first.severity,
+            category="environment",
+            expected=detail.expected if detail else None,
+            actual=detail.actual if detail else None,
+            remediation=detail.remediation if detail else "确认验收环境可达后重试 deliver",
+            retryable=True,
+        )
+
+        def defer_environment_failure(t: dict) -> None:
+            state.assert_transition(t["status"], "deployed", task_id)
+            mutate(t)
+            t["status"] = "deployed"
+            t["failure"] = failure
+
+        store._write(
+            task_id,
+            defer_environment_failure,
+            event_type="verification.deferred",
+            summary=f"验收环境异常，延期重试：{first.id}",
+            metadata={"failed_checks": ",".join(r.id for r in environment_failures)},
+            expected_revision=base_revision,
+        )
+        return {
+            "id": task_id,
+            "result": "verification_deferred",
+            "summary": summarize(results),
+            "checks": checks,
+            "observed_sha": final_observed,
+            "failure": failure,
+            "message": "仅检测到环境类异常；任务未判失败，可稍后重验",
+        }
+
+    if product_failures:
+        first = product_failures[0]
+        detail = first.failure
+        failure = _failure_record(
+            stage="verification",
+            message=detail.message if detail else (first.output or first.id),
+            check_id=first.id,
+            observed_sha=final_observed,
+            severity=first.severity,
+            category=detail.category if detail else "internal",
+            expected=detail.expected if detail else None,
+            actual=detail.actual if detail else None,
+            remediation=detail.remediation if detail else None,
+            retryable=detail.retryable if detail else False,
+        )
         store._write(
             task_id,
             lambda t: (
                 state.assert_transition(t["status"], "failed", task_id),
                 mutate(t),
-                t.__setitem__(
-                    "failure",
-                    {
-                        "stage": "verification",
-                        "message": clean(failed[0].output or failed[0].id, 2000),
-                        "check_id": failed[0].id,
-                        "observed_sha": final_observed,
-                        "at": iso(),
-                    },
-                ),
+                t.__setitem__("failure", failure),
                 t.__setitem__("status", "failed"),
             ),
             event_type="verification.completed",
-            summary=f"验收失败：{failed[0].id}",
-            metadata={"failed_checks": ",".join(r.id for r in failed)},
+            summary=f"验收失败：{first.id}",
+            metadata={"failed_checks": ",".join(r.id for r in product_failures)},
             expected_revision=base_revision,
         )
         return {
@@ -1040,6 +1166,7 @@ def cmd_deliver(args, config: Config) -> dict:
             "summary": summarize(results),
             "checks": checks,
             "observed_sha": final_observed,
+            "failure": failure,
         }
 
     written = store._write(
@@ -1047,16 +1174,27 @@ def cmd_deliver(args, config: Config) -> dict:
         lambda t: (
             state.assert_transition(t["status"], "verified", task_id),
             mutate(t),
+            t.__setitem__("failure", None),
             t.__setitem__("status", "verified"),
         ),
         event_type="verification.completed",
-        summary=f"{len(results)} 项检查全部通过",
-        metadata={"observed_sha": final_observed},
+        summary=(
+            f"{len(results)} 项检查通过，含 {len(warnings)} 项警告"
+            if warnings
+            else f"{len(results)} 项检查全部通过"
+        ),
+        metadata={"observed_sha": final_observed, "warning_count": len(warnings)},
         expected_revision=base_revision,
     )
     # 把完成通知入队结果暴露给调用方（面板/CLI），不再静默丢弃。
     notification_result = written.get("_completion_notification")
-    result = {"id": task_id, "result": "verified", "summary": summarize(results), "checks": checks}
+    result = {
+        "id": task_id,
+        "result": "verified",
+        "summary": summarize(results),
+        "checks": checks,
+        "warning_count": len(warnings),
+    }
     if notification_result is not None:
         result["completion_notification"] = notification_result
     return result
@@ -1066,6 +1204,35 @@ class _Outcome:
     def __init__(self, observed, error):
         self.observed_sha = observed
         self.error = error
+
+
+def _failure_record(
+    *,
+    stage: str,
+    message: str,
+    check_id: str | None = None,
+    observed_sha: str | None = None,
+    severity: str = "blocking",
+    category: str = "environment",
+    expected: str | None = None,
+    actual: str | None = None,
+    remediation: str | None = None,
+    retryable: bool = False,
+) -> dict:
+    """任务级结构化失败；非 failed 状态也可记录可重试的环境异常。"""
+    return {
+        "stage": stage,
+        "message": clean(message, 4000),
+        "check_id": check_id,
+        "severity": severity,
+        "category": category,
+        "expected": clean(expected, 1000) if expected else None,
+        "actual": clean(actual, 1000) if actual else None,
+        "remediation": clean(remediation, 1000) if remediation else None,
+        "observed_sha": observed_sha,
+        "retryable": retryable,
+        "at": iso(),
+    }
 
 
 def _deployment(task: dict, status: str, outcome, target_sha: str | None = None) -> None:

@@ -32,6 +32,7 @@
       {
         "id": "version",
         "type": "http",
+        "severity": "blocking",
         "method": "GET",
         "url": "{base_url}/version",
         "expect_status": 200,
@@ -42,6 +43,7 @@
       {
         "id": "orders-status",
         "type": "http",
+        "severity": "repairable",
         "method": "GET",
         "url": "{base_url}/api/orders?page=1",
         "headers": { "Accept": "application/json" },
@@ -53,6 +55,7 @@
       {
         "id": "contract",
         "type": "openapi_diff",
+        "severity": "blocking",
         "expected_path": "contracts/<id>/openapi.yaml",
         "actual_url": "{base_url}/docs/openapi.json?apikey={env:DOCS_API_KEY}",
         "allow_additions": true

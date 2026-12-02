@@ -73,3 +73,9 @@ class LeaseError(HandoffError):
 class ExecutionError(HandoffError):
     code = "execution_error"
     exit_code = 10
+
+
+class TransportError(ExecutionError):
+    """DNS、连接、超时等瞬态传输异常；调用方可安全安排稍后重试。"""
+
+    code = "transport_error"
