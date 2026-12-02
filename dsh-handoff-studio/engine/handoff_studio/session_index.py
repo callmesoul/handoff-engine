@@ -42,6 +42,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -50,6 +51,12 @@ INDEX_FILENAME = "studio-sessions.jsonl"
 
 #: 只保留最近这么多条，避免索引无限长（一次执行一行，几十万行没有意义）。
 MAX_RECORDS = 4000
+
+#: 写入串行化。并行执行时同一时刻可能有几个 run 各自开跑、各自收尾，都会往同一个
+#: 追加文件里写一行。`open(..., "a")` 的单次 write 在多数平台上是原子的，但
+#: `_trim` 会整文件重写（`os.replace`）——它和别人的追加撞在一起就会丢掉刚写的那
+#: 一行。所以追加与修剪放在同一把进程级锁里。
+_WRITE_LOCK = threading.Lock()
 
 
 def index_path(base: str | Path) -> Path:
@@ -98,11 +105,12 @@ def record(
     target = Path(path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        with _WRITE_LOCK:
+            with open(target, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            _trim(target)
     except OSError:
         return
-    _trim(target)
 
 
 def _trim(path: Path) -> None:

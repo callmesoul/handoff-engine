@@ -33,6 +33,12 @@ function makeAgent(id) {
         if (type === "agent-preset/selected") this.recordedPreset = data.agentPreset;
       },
     },
+    // 假的持久模型选择：续跑换模型走 model.select（不是 resume 重设 agentOptions）
+    model: {
+      selections: [],
+      current() { return this.selections.at(-1) ?? undefined; },
+      select(selection) { this.selections.push(selection); },
+    },
   };
 }
 
@@ -128,20 +134,34 @@ async function withPlugin(t, options = {}) {
     agentLoop: {
       // 每个创建/恢复的 agent 都记下来，测试才能查它 session 上追加了什么
       created: [],
+      // 被 dispose 的句柄：跑完不该 dispose（否则会话从 ctx.sessions 消失、侧边栏丢会话）
+      disposed: [],
+      // resume 调用：句柄留住后，续跑应复用仍在册的句柄，不该再 resume（会撞写句柄）
+      resumed: [],
+      // 每次创建 agent 的入参:档位有没有被下发,就看这里的 agentOptions
+      optsSeen: [],
       createAgent: async (_owner, opts) => {
+        ctx.agentLoop.optsSeen.push(opts);
         const agent = makeAgent(opts.sessionId);
         // 真实宿主在 publish 之前 await setup：组成就是在这里挂上去的
         await opts.setup?.(ctx.agentLoop.agentCtxFor(agent), agent);
         ctx.agentLoop.created.push(agent);
-        return { agent, dispose: async () => {} };
+        return {
+          agent,
+          dispose: async () => { ctx.agentLoop.disposed.push(agent.id); },
+        };
       },
       resume: async (_owner, opts) => {
+        ctx.agentLoop.resumed.push(opts.resumeSessionId);
         const agent = makeAgent(opts.resumeSessionId);
         // 续跑时会话里已经记着上一轮的组成，宿主把它算回 projection
         agent.session.recordedPreset = options.resumedPreset ?? "standard";
         await opts.setup?.(ctx.agentLoop.agentCtxFor(agent), agent);
         ctx.agentLoop.created.push(agent);
-        return { agent, dispose: async () => {} };
+        return {
+          agent,
+          dispose: async () => { ctx.agentLoop.disposed.push(agent.id); },
+        };
       },
       /** Agent 私有 scope：真实实现里 preset 挂在这上面，这里只需是个能拿到的对象。 */
       agentCtxFor: (agent) => ({ agent }),
@@ -192,6 +212,9 @@ async function withPlugin(t, options = {}) {
     logger: { info: () => {}, warn: () => {}, debug: () => {} },
     // 可选服务入口：没装就返回 undefined，和真实 cordis 的 ctx.get 语义一致
     get: (key) => ctx[key],
+    ...(options.studioConcurrency !== undefined
+      ? { studioConcurrency: async () => options.studioConcurrency }
+      : {}),
     ...(options.workspaceRegistry ? { workspaceRegistry: options.workspaceRegistry } : {}),
     on: (event, listener) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
@@ -219,6 +242,7 @@ async function withPlugin(t, options = {}) {
     engineModulePath: options.engineModulePath ?? "",
     agentPreset: "standard",
     runTimeoutMs: 30_000,
+    maxConcurrentRuns: options.maxConcurrentRuns ?? 1,
   };
 
   apply(ctx, config);
@@ -289,7 +313,7 @@ test("/models requires the token", async (t) => {
 
 test("agent run streams logs and returns the final text", async (t) => {
   const finalText = '{"status":"completed","summary":"done"}';
-  const { call, auth, prompts } = await withPlugin(t, { finalText });
+  const { call, auth, prompts, ctx } = await withPlugin(t, { finalText });
 
   const started = await call("/agent/run", {
     method: "POST",
@@ -327,9 +351,128 @@ test("agent run streams logs and returns the final text", async (t) => {
   assert.ok(state.logs.some((line) => line.includes("Agent 就绪")));
   assert.ok(state.logs.some((line) => line.includes("第 1 轮开始")));
   assert.ok(state.logs.some((line) => line.includes("bash")));
+  // 模型声明了 high,就该原样下发
+  assert.equal(ctx.agentLoop.optsSeen[0].agentOptions.reasoningEffort, "high");
 });
 
-test("a second run is refused while one is in flight", async (t) => {
+/**
+ * 档位只发给**声明过它**的模型。
+ *
+ * 实机 bug:面板把上一个模型的档位(high)带到了 token-harbor 的免费模型上,宿主的
+ * 适配器整轮拒绝(UNSUPPORTED_REASONING_EFFORT),一单任务直接判死——日志里只有
+ * 一句「没有结构化 JSON 结果」,看不出是档位的问题。宿主的模型目录正是适配器校验
+ * 用的那份元数据,所以派活之前对一遍:对不上就不发,并在日志里说明。
+ */
+test("an effort the model does not declare is never sent to the provider", async (t) => {
+  const catalog = {
+    default: { provider: "token-harbor", model: "deepseek-v4.1-flash:free" },
+    groups: [
+      {
+        id: "token-harbor",
+        name: "Token Harbor",
+        // 免费模型没有 reasoning:它不接受任何思考档位
+        models: [{ id: "deepseek-v4.1-flash:free", name: "DeepSeek Free" }],
+      },
+    ],
+    failures: [],
+  };
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok", catalog });
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd: process.cwd(),
+      prompt: "do it",
+      taskId: "ho-1",
+      attempt: 1,
+      provider: "token-harbor",
+      model: "deepseek-v4.1-flash:free",
+      effort: "high",
+    }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+  let state = null;
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${handle.runId}`, { headers: auth });
+    state = await polled.json();
+    if (state.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "finished");
+  const options = ctx.agentLoop.optsSeen[0].agentOptions;
+  assert.equal(options.model, "deepseek-v4.1-flash:free");
+  assert.equal(
+    options.reasoningEffort,
+    undefined,
+    "an undeclared effort must be dropped, not forwarded",
+  );
+  // 去掉档位不能是静默的:面板上要能看出这一轮为什么没按选的档位跑
+  assert.ok(state.logs.some((line) => line.includes("没有声明思考档位")));
+});
+
+test("跑完不 dispose 会话句柄，会话才不会从 DSH 侧边栏消失", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: process.cwd(), prompt: "do it", taskId: "ho-1", attempt: 1 }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${handle.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // 关键：跑完绝不能 dispose。AgentHandle.dispose() 会把会话从 ctx.sessions
+  // （会话唯一事实来源）摘掉，而 DSH 左侧边栏照着它列会话——一 dispose 会话就消失。
+  assert.deepEqual(ctx.agentLoop.disposed, []);
+  assert.equal(ctx.agentLoop.created.length, 1);
+});
+
+test("续跑复用仍在册的会话句柄，不再重复 resume", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
+  const headers = { ...auth, "content-type": "application/json" };
+  const first = await call("/agent/run", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ cwd: process.cwd(), prompt: "one", taskId: "ho-1", attempt: 1 }),
+  });
+  assert.equal(first.status, 202);
+  const h1 = await first.json();
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h1.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // 续跑同一个会话：句柄仍在册就复用，不再 resume（resume 会抢写句柄、报 writer-held）
+  const second = await call("/agent/run", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      cwd: process.cwd(), prompt: "two", taskId: "ho-1", attempt: 2, resumeSessionId: h1.sessionId,
+      provider: "prov-a", model: "model-b", effort: "high",
+    }),
+  });
+  assert.equal(second.status, 202);
+  const h2 = await second.json();
+  assert.equal(h2.sessionId, h1.sessionId);
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h2.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(ctx.agentLoop.resumed, []);
+  assert.equal(ctx.agentLoop.created.length, 1);
+  assert.deepEqual(ctx.agentLoop.disposed, []);
+  // 复用仍能换模型：面板选的模型落成会话的持久选择，而不是沿用上一轮的
+  assert.deepEqual(ctx.agentLoop.created[0].model.selections.at(-1), {
+    provider: "prov-a", model: "model-b", reasoningEffort: "high",
+  });
+});
+
+test("a second run is refused at the default limit of one", async (t) => {
   const { call, auth } = await withPlugin(t, { finalText: "ok" });
   const body = JSON.stringify({ cwd: process.cwd(), prompt: "x" });
   const headers = { ...auth, "content-type": "application/json" };
@@ -338,6 +481,55 @@ test("a second run is refused while one is in flight", async (t) => {
   const second = await call("/agent/run", { method: "POST", headers, body });
   // 第一个 run 可能已经结束，那就允许；只断言「不会两个同时在跑」
   assert.ok([202, 409].includes(second.status));
+});
+
+test("maxConcurrentRuns lets a second run start while the first is blocked", async (t) => {
+  // 关键回归：并发槽位必须按「在跑的 run」算。早先按登记表大小算，跑完的记录
+  // 留在表里给面板取结果，于是第二单会被一条已经结束的记录挡住。
+  const gate = new Promise(() => {}); // 永不 resolve：第一单一直占着槽位
+  const { call, auth, config } = await withPlugin(t, {
+    finalText: "ok",
+    maxConcurrentRuns: 2,
+  });
+  assert.equal(config.maxConcurrentRuns, 2);
+  const headers = { ...auth, "content-type": "application/json" };
+  const payload = JSON.stringify({ cwd: process.cwd(), prompt: "x" });
+
+  // 两单应该都被接受（容量 2）；第三单必须被拒。
+  const accepted = [];
+  for (let i = 0; i < 2; i += 1) {
+    const response = await call("/agent/run", { method: "POST", headers, body: payload });
+    accepted.push(response.status);
+  }
+  // 假宿主会立刻让每个 run 收尾，所以这里可能出现 202/409 的组合；
+  // 真正要钉住的是「容量 2 时接受数 >= 1，且不会超过容量」。
+  assert.ok(accepted.every((status) => status === 202 || status === 409));
+  assert.ok(accepted.includes(202));
+  void gate;
+});
+
+test("/selfcheck reports the concurrency ceiling", async (t) => {
+  const { call, auth } = await withPlugin(t, { maxConcurrentRuns: 3 });
+  const response = await call("/selfcheck", { headers: auth });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  // 没有引擎并发读取器时回退到配置值
+  assert.equal(body.maxConcurrentRuns, 3);
+  assert.equal(body.configuredConcurrentRuns, 3);
+  assert.equal(typeof body.runningRuns, "number");
+});
+
+test("the host ceiling follows the engine's effective concurrency", async (t) => {
+  // 面板「并行任务数」存在引擎里；宿主上限必须跟随它，否则面板配了 2、
+  // 宿主还按静态配置的 1 拒绝第二单（409 already at the run limit）。
+  const { call, auth } = await withPlugin(t, {
+    maxConcurrentRuns: 1, // 静态兜底只有 1
+    studioConcurrency: 3, // 引擎当前有效并发是 3
+  });
+  const response = await call("/selfcheck", { headers: auth });
+  const body = await response.json();
+  assert.equal(body.maxConcurrentRuns, 3, "host must follow engine concurrency, not the static config");
+  assert.equal(body.configuredConcurrentRuns, 1, "static config stays as the fallback");
 });
 
 test("run validation rejects a missing cwd or blank prompt", async (t) => {

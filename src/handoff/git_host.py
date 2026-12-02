@@ -41,6 +41,10 @@ class PRState:
     mergeable: str | None = None  # MERGEABLE | CONFLICTING | UNKNOWN
     merge_state_status: str | None = None
     checks: list[CheckRun] = field(default_factory=list)
+    base_sha: str | None = None
+    base_ref: str | None = None
+    head_ref: str | None = None
+    head_repo: str | None = None
 
     @property
     def merged(self) -> bool:
@@ -108,7 +112,7 @@ class GitHubHost:
                 "--repo",
                 repo,
                 "--json",
-                "number,url,state,headRefOid,mergeCommit,mergeable,mergeStateStatus,statusCheckRollup",
+                "number,url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefOid,baseRefName,mergeCommit,mergeable,mergeStateStatus,statusCheckRollup",
             ]
         )
         data = json.loads(raw)
@@ -132,10 +136,37 @@ class GitHubHost:
             mergeable=data.get("mergeable"),
             merge_state_status=data.get("mergeStateStatus"),
             checks=checks,
+            base_sha=data.get("baseRefOid"),
+            base_ref=data.get("baseRefName"),
+            head_ref=data.get("headRefName"),
+            head_repo=(
+                f"{data['headRepositoryOwner']['login']}/{data['headRepository']['name']}"
+                if (data.get("headRepositoryOwner") or {}).get("login")
+                and (data.get("headRepository") or {}).get("name") else None
+            ),
         )
 
     def enable_auto_merge(self, repo: str, number: int, *, method: str = "squash") -> None:
-        self._gh(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--auto"])
+        """开启「自动合并」。平台不支持时退回直接合并。
+
+        `gh pr merge --auto` 只在仓库打开了 auto-merge、且有必需检查时才可用；
+        没打开的仓库会直接报错（"Auto-merge is not allowed for this repository"）。
+        那不是「合并失败」，而是「这条路不适用」——本意是「PR 可以合就合掉」，
+        所以这里退成立即 squash 合并。真正的把关在前面：`merge_gate.evaluate`
+        已经确认平台报告 MERGEABLE、必需 CI 全绿、没有命中高风险路径。
+        """
+        try:
+            self._gh(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--auto"])
+            return
+        except ExecutionError as auto_error:
+            try:
+                # 不用 --delete-branch：删分支是人的决定，交付链路不替人做。
+                self._gh(["pr", "merge", str(number), "--repo", repo, f"--{method}"])
+            except ExecutionError as merge_error:
+                raise ExecutionError(
+                    f"PR #{number} 自动合并与直接合并都失败："
+                    f"{auto_error.message}；{merge_error.message}"
+                ) from merge_error
 
     def close_pr(self, repo: str, number: int) -> None:
         self._gh(["pr", "close", str(number), "--repo", repo])

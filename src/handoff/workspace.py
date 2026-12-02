@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import stat
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,45 @@ from .config import RepoConfig
 from .errors import ExecutionError, GitError
 from .gitcmd import git, git_out
 from .sanitize import clean
+
+#: 同一个仓库缓存（cache clone）上的 git 写操作必须串行。
+#:
+#: git 的 `worktree add` / `fetch` 都写 `$GIT_DIR` 下的元数据（`worktrees/`、
+#: `refs/`、`packed-refs`、`index.lock`），两个进程同时对同一个 clone 做这些事
+#: 会撞 `index.lock exists` 或写坏 `worktrees/` 目录——而面板并行执行时，每个
+#: attempt 都是同一个 cache 上的一个 worktree。锁按 cache 绝对路径分，跨 Worker
+#: 实例共享（同一进程内的线程），进程间的那份竞争交给 git 自己的重试与下面的
+#: 退化处理。
+_CACHE_LOCKS: dict[str, threading.RLock] = {}
+_CACHE_LOCKS_GUARD = threading.Lock()
+
+#: 撞上 git 的瞬时锁冲突时重试几次；每次等一会儿。
+_LOCK_RETRIES = 8
+_LOCK_RETRY_SLEEP = 0.5
+
+_LOCK_ERROR_MARKERS = (
+    "index.lock",
+    "cannot lock ref",
+    "unable to create",
+    "another git process",
+    "fatal: Unable to create",
+)
+
+
+def _cache_lock(cache: Path) -> threading.RLock:
+    """按 cache 绝对路径取一把可重入锁（prepare 内部可能再调 remove）。"""
+    key = os.path.normcase(str(cache.resolve() if cache.exists() else cache))
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CACHE_LOCKS[key] = lock
+        return lock
+
+
+def _looks_like_lock_conflict(result) -> bool:
+    text = f"{getattr(result, 'stderr', '') or ''}{getattr(result, 'stdout', '') or ''}"
+    return any(marker.lower() in text.lower() for marker in _LOCK_ERROR_MARKERS)
 
 _SECRET_MARKERS = [
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
@@ -68,27 +109,46 @@ class Workspace:
 
     # -- 准备 --------------------------------------------------------------
     def _ensure_cache(self) -> None:
-        if (self.cache / ".git").exists() or (self.cache / "HEAD").exists():
-            fetch = git(self.cache, "fetch", "--prune", "origin", timeout=600)
-            if not fetch.ok:
-                raise GitError("仓库缓存 fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode)
-            return
-        self.cache.parent.mkdir(parents=True, exist_ok=True)
-        clone = git(self.root, "clone", "--no-checkout", "--quiet", self.repo.remote_url, str(self.cache), timeout=1800)
-        if not clone.ok:
-            raise GitError(
-                f"clone 仓库失败: {self.repo.remote_url}",
-                stderr=clean(clone.stderr),
-                returncode=clone.returncode,
-            )
+        """保证 cache clone 存在且是最新的；并发执行时对同一 cache 串行。"""
+        with _cache_lock(self.cache):
+            if (self.cache / ".git").exists() or (self.cache / "HEAD").exists():
+                fetch = self._git_cached(self.cache, "fetch", "--prune", "origin", timeout=600)
+                if not fetch.ok:
+                    raise GitError("仓库缓存 fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode)
+                return
+            self.cache.parent.mkdir(parents=True, exist_ok=True)
+            clone = git(self.root, "clone", "--no-checkout", "--quiet", self.repo.remote_url, str(self.cache), timeout=1800)
+            if not clone.ok:
+                raise GitError(
+                    f"clone 仓库失败: {self.repo.remote_url}",
+                    stderr=clean(clone.stderr),
+                    returncode=clone.returncode,
+                )
+
+    @staticmethod
+    def _git_cached(cwd: Path, *args: str, timeout: float = 600):
+        """在共享 cache 里跑 git，撞上瞬时锁冲突时退避重试。
+
+        另一个 attempt 正在 `worktree add` 时，`fetch` 可能撞上
+        `cannot lock ref` / `index.lock` —— 那是瞬间的，重试就能过；重试完还不行
+        才把错误抛给调用方（绝不静默跳过：跳过会让新 worktree 落后于远端）。
+        """
+        result = None
+        for attempt in range(_LOCK_RETRIES):
+            result = git(cwd, *args, timeout=timeout)
+            if result.ok or not _looks_like_lock_conflict(result):
+                return result
+            time.sleep(_LOCK_RETRY_SLEEP * (attempt + 1))
+        return result
 
     def _ensure_commit(self, sha: str) -> None:
-        if git(self.cache, "cat-file", "-e", f"{sha}^{{commit}}").ok:
-            return
-        # 基线可能是较新的提交，单独取一次
-        git(self.cache, "fetch", "origin", sha, timeout=300)
-        if not git(self.cache, "cat-file", "-e", f"{sha}^{{commit}}").ok:
-            raise ExecutionError(f"基线提交 {sha} 在仓库 {self.repo.id} 中不可达")
+        with _cache_lock(self.cache):
+            if git(self.cache, "cat-file", "-e", f"{sha}^{{commit}}").ok:
+                return
+            # 基线可能是较新的提交，单独取一次
+            self._git_cached(self.cache, "fetch", "origin", sha, timeout=300)
+            if not git(self.cache, "cat-file", "-e", f"{sha}^{{commit}}").ok:
+                raise ExecutionError(f"基线提交 {sha} 在仓库 {self.repo.id} 中不可达")
 
     @staticmethod
     def _local_config_path(root: Path, name: str) -> Path:
@@ -158,28 +218,33 @@ class Workspace:
             return path
         self._ensure_cache()
         self._ensure_commit(base_sha)
-        if git(self.cache, "rev-parse", "--verify", f"refs/heads/{self.branch}").ok:
-            raise ExecutionError(f"分支已存在，拒绝覆盖: {self.branch}")
-        remote_branch = git(self.cache, "rev-parse", "--verify", f"refs/remotes/origin/{self.branch}")
-        if remote_branch.ok:
-            raise ExecutionError(f"远端分支已存在，拒绝覆盖: {self.branch}")
-        if self.path.exists():
-            # 上一轮残留，先尝试正常移除
-            self.remove(force=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        add = git(
-            self.cache,
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            self.branch,
-            str(self.path),
-            base_sha,
-            timeout=600,
-        )
-        if not add.ok:
-            raise GitError("创建 worktree 失败", stderr=clean(add.stderr), returncode=add.returncode)
+        # `worktree add` 会写 cache 的 `worktrees/` 与 refs；并发执行时同一 cache
+        # 上会同时有多个 attempt 在建自己的 worktree，必须串起来做，否则会撞
+        # `cannot lock ref` 或写坏 worktrees 元数据。校验分支是否存在也在同一把
+        # 锁里：先查后建之间不能被别的 attempt 插进来。
+        with _cache_lock(self.cache):
+            if git(self.cache, "rev-parse", "--verify", f"refs/heads/{self.branch}").ok:
+                raise ExecutionError(f"分支已存在，拒绝覆盖: {self.branch}")
+            remote_branch = git(self.cache, "rev-parse", "--verify", f"refs/remotes/origin/{self.branch}")
+            if remote_branch.ok:
+                raise ExecutionError(f"远端分支已存在，拒绝覆盖: {self.branch}")
+            if self.path.exists():
+                # 上一轮残留，先尝试正常移除
+                self.remove(force=True)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            add = self._git_cached(
+                self.cache,
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                self.branch,
+                str(self.path),
+                base_sha,
+                timeout=600,
+            )
+            if not add.ok:
+                raise GitError("创建 worktree 失败", stderr=clean(add.stderr), returncode=add.returncode)
         self._seed_local_config()
         return self.path
 
@@ -221,16 +286,18 @@ class Workspace:
         return head or base_sha
 
     def remove(self, *, force: bool = False) -> None:
-        if self.path.exists():
-            args = ["worktree", "remove"]
-            if force:
-                args.append("--force")
-            args.append(str(self.path))
-            git(self.cache, *args)
-            if self.path.exists() and force:
-                git(self.cache, "worktree", "prune")
-        else:
-            git(self.cache, "worktree", "prune")
+        """删掉本 attempt 的 worktree。并发执行时与别的 attempt 的 add 串行。"""
+        with _cache_lock(self.cache):
+            if self.path.exists():
+                args = ["worktree", "remove"]
+                if force:
+                    args.append("--force")
+                args.append(str(self.path))
+                self._git_cached(self.cache, *args, timeout=600)
+                if self.path.exists() and force:
+                    self._git_cached(self.cache, "worktree", "prune")
+            else:
+                self._git_cached(self.cache, "worktree", "prune")
 
     # -- 变更检查 ----------------------------------------------------------
     def collect_changes(self, base_sha: str) -> list[Change]:

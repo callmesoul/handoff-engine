@@ -13,6 +13,7 @@
   },
   "files": [
     "lib/index.js",
+    "lib/conflict-llm.js",
     "lib/client.js",
     "engine",
     "cordis.patch.yml",

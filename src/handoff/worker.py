@@ -55,6 +55,16 @@ class WorkerOptions:
     # 自动重试上限（不含第一次执行）与指数退避的基数秒数
     max_auto_retries: int = 3
     retry_base_seconds: int = 300
+    # 建 worktree 之前先把基线刷新到远端最新。
+    #
+    # 任务单里一旦写下 `target.base_sha`，之后就一直用它——那是「按订的时候那个
+    # 版本干活」，在 main/develop 天天前进的仓库里等于一直在旧代码上改，收工时
+    # 必然与主干冲突。打开这个开关后，每轮开跑前重新解析 base_ref 在当前远端的
+    # 提交，并以它作为基线（仍然记进 task.target.base_sha，交付链路其余部分不变）。
+    #
+    # 刻意**不动** `target.base_ref` 本身：换基线不等于换目标分支，PR 的 base 与
+    # 允许的 base_ref 白名单仍按任务单来。
+    refresh_base: bool = False
 
 
 class Worker:
@@ -72,6 +82,7 @@ class Worker:
         wake_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
         prompt_note: str | None = None,
+        conflict_sandbox_runner=None,
     ):
         self.root = Path(root)
         self.config = config
@@ -83,6 +94,9 @@ class Worker:
         self.external_cancel = cancel_event
         # 面板干预：追加到 prompt 末尾的额外指令（打断后带话续跑用）
         self.prompt_note = prompt_note
+        # Only an explicitly supplied, trusted isolation provider may run a repair.
+        # A regular runner is not sufficient to enforce test-before-push.
+        self.conflict_sandbox_runner = conflict_sandbox_runner
         self.store = store or TaskStore(
             self.root,
             config,
@@ -164,15 +178,12 @@ class Worker:
                 self._invalid_tasks.pop(task_id, None)
                 target = task["target"]
                 base_sha = target.get("base_sha")
-                if not base_sha:
-                    try:
-                        base_sha = resolve_remote_ref(
-                            self.config.repo(target["repo"]),
-                            target["base_ref"],
-                        )
-                    except HandoffError as exc:
-                        self._fail(task_id, "workspace", exc.message)
-                        return task_id
+                try:
+                    base_sha = self._resolve_base(task, self.config.repo(target["repo"]))
+                except HandoffError as exc:
+                    self._fail(task_id, "workspace", exc.message)
+                    return task_id
+                self._pin_base(task, base_sha)
                 claimed = self.store.claim(
                     task_id,
                     worker_id=self.options.worker_id,
@@ -207,10 +218,8 @@ class Worker:
         if errs:
             raise SchemaError("任务单校验失败: " + "; ".join(errs[:10]), errors=errs)
         target = task["target"]
-        base_sha = target.get("base_sha") or resolve_remote_ref(
-            self.config.repo(target["repo"]),
-            target["base_ref"],
-        )
+        base_sha = self._resolve_base(task, self.config.repo(target["repo"]))
+        self._pin_base(task, base_sha)
         claimed = self.store.claim(
             task_id,
             worker_id=self.options.worker_id,
@@ -227,6 +236,72 @@ class Worker:
         if registered is None:
             return False
         return registered.role == self.options.target_role
+
+    def _resolve_base(self, task: dict, repo) -> str:
+        """这一轮要用的基线提交：要么沿用任务单里钉好的，要么现查远端最新。
+
+        ## 为什么需要「现查」
+
+        任务单的 `target.base_sha` 是在认领那一刻钉死的（`resolve_remote_ref`），
+        之后就再不更新。对一个每天都在前进的 main/develop，这意味着后面的任务
+        一直在「订它的时候那个版本」上改：改动本身没错，但一推送就与主干冲突，
+        收工时要么 rebase 要么废掉重跑。
+
+        `refresh_base` 打开时，每轮开跑前重新解析同一个 `base_ref` 的当前提交。
+        刻意**不换** `base_ref`：换基线不等于换目标分支，PR 的 base 与
+        `allowed_base_refs` 白名单仍按任务单来。
+
+        刷新失败（远端连不上、分支被删）不阻断执行：退回任务单里那个提交，
+        并记一行日志。基线旧一点总比整单跑不起来强——真正的把关是交付时的
+        路径 gate 与合并 gate，不是基线的绝对新旧。
+        """
+        pinned = (task.get("target") or {}).get("base_sha")
+        if not self.options.refresh_base:
+            return pinned or resolve_remote_ref(repo, task["target"]["base_ref"])
+        base_ref = task["target"]["base_ref"]
+        try:
+            latest = resolve_remote_ref(repo, base_ref)
+        except HandoffError as exc:
+            self.log(
+                f"{task['id']}: 刷新基线失败（{exc.message}），"
+                f"沿用任务单里的 {str(pinned or '?')[:12]}"
+            )
+            if pinned:
+                return pinned
+            raise
+        if pinned and pinned == latest:
+            return latest
+        if pinned:
+            self.log(
+                f"{task['id']}: 基线已更新 {pinned[:12]} → {latest[:12]}（{base_ref} 远端最新）"
+            )
+        else:
+            self.log(f"{task['id']}: 基线取 {base_ref} 远端最新 {latest[:12]}")
+        return latest
+
+    def _pin_base(self, task: dict, base_sha: str) -> None:
+        """把这一轮实际用的基线写回任务单。
+
+        交付链路其余部分（path gate、diff、PR、部署对齐）都从
+        `target.base_sha` 读基线，写回去它们才看到同一份事实。只改 base_sha，
+        不碰 base_ref 与 revision 之外的任何东西。
+        """
+        if (task.get("target") or {}).get("base_sha") == base_sha:
+            return
+        try:
+            self.store.update(
+                task["id"],
+                expected_revision=task["revision"],
+                mutate=lambda t: t["target"].__setitem__("base_sha", base_sha),
+                event_type="audit.correction_recorded",
+                summary=f"基线刷新为 {base_sha[:12]}（{task['target']['base_ref']} 远端最新）",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"base_sha": base_sha, "base_ref": task["target"]["base_ref"]},
+            )
+        except HandoffError as exc:
+            # 写回失败不阻断本轮：claim 之后还会带着这个 base_sha 落库一次，
+            # 那一把会失败并在这里报出来，不需要现在就把整单判死。
+            self.log(f"{task['id']}: 基线写回失败（{exc.code}: {exc.message}），继续用 {base_sha[:12]}")
 
     def _self_heal_placeholders(self, task: dict) -> dict:
         """任务单落库前规范化的兜底自愈并落库。
@@ -401,7 +476,15 @@ class Worker:
             changes = workspace.collect_changes(workspace.diff_base(task["target"]["base_sha"]))
             paths = [c.path for c in changes]
             if not paths:
-                self._fail(task_id, "gate", f"{executor} 报告完成但没有产生任何改动", event_type="gate.failed")
+                # 执行器报告完成但没有任何改动。这里不再一律判 gate 失败：
+                # 「只读冒烟 / 验收验证」类任务本来就不该产生改动，把无改动直接
+                # 当失败会让这类任务永远停在 failed，进不到 deployed，
+                # deliver 也就永远没有入口。改按「无改动交付」继续走交付链路。
+                #
+                # 安全阀没有放松：不造空提交、不推分支、不建 PR；真正的把关仍在
+                # 部署对齐——环境里必须确实包含这个基线提交，否则 deliver 会报
+                # deployment_not_ready / environment_drift，不会假通过。
+                self._deliver_no_change(task, workspace, worktree, outcome)
                 return
 
             gate_cfg = self.config.checks.gate
@@ -501,7 +584,7 @@ class Worker:
                 actor=Actor("worker", self.options.worker_id),
             )
             if self.options.auto_merge:
-                self._try_auto_merge(task_id, repo)
+                self._try_auto_merge(task_id, repo, deliver_failed=self._delivery_is_done(task_id))
 
         except LeaseError as exc:
             heartbeat.cancel.set()
@@ -513,15 +596,25 @@ class Worker:
             heartbeat.stop()
             detail = "; ".join(getattr(exc, "errors", []) or [])
             self.log(f"{task_id}: {exc.code}: {exc.message}" + (f" · {detail}" if detail else ""))
-            self._fail(
-                task_id,
-                self._stage_for(exc),
-                exc.message + (f"（{clean(detail, 1500)}）" if detail else ""),
-            )
+            # 交付已经落地（分支推上去、PR 也建了）之后的失败——最典型的就是合并
+            # 这一步——不能把整单判死：产物已在平台上，判死只会让人以为代码没交
+            # 上去。改成「留在 awaiting_merge，等人处理合并」。
+            if self._delivery_is_done(task_id):
+                self.log(
+                    f"{task_id}: 交付已完成，后续步骤未成功；任务留在 awaiting_merge，"
+                    "处理后可点「恢复推进」"
+                )
+            else:
+                self._fail(
+                    task_id,
+                    self._stage_for(exc),
+                    exc.message + (f"（{clean(detail, 1500)}）" if detail else ""),
+                )
         except Exception as exc:  # noqa: BLE001 - 单任务失败不能拖垮 worker
             heartbeat.stop()
             self.log(f"{task_id}: 未预期错误 {type(exc).__name__}: {exc}")
-            self._fail(task_id, "internal", f"{type(exc).__name__}: {exc}")
+            if not self._delivery_is_done(task_id):
+                self._fail(task_id, "internal", f"{type(exc).__name__}: {exc}")
         finally:
             heartbeat.stop()
             cancel_watcher.set()
@@ -534,17 +627,84 @@ class Worker:
                 workspace.remove(force=True)
 
     # -- 子流程 ------------------------------------------------------------
-    def _try_auto_merge(self, task_id: str, repo, host=None) -> None:
+    def _delivery_is_done(self, task_id: str) -> bool:
+        """这一单的交付是否已经落地（分支推上去 + PR 建好，或目录模式已提交）。
+
+        用来区分「执行失败」和「交付之后的收尾失败」：后者不该把整单判死。
+        状态落在 awaiting_merge 且任务单里有 head_sha/PR 才算交付完成——只看
+        in_progress 之类的前置状态会被误判。
+        """
+        try:
+            task = self.store.peek(task_id)
+        except HandoffError:
+            return False
+        if not isinstance(task, dict):
+            return False
+        if task.get("status") not in ("delivered", "awaiting_merge", "merged"):
+            return False
+        result = task.get("result") or {}
+        return bool(result.get("head_sha") or result.get("merge_sha") or result.get("pr_number"))
+
+    def _try_auto_merge(self, task_id: str, repo, host=None, *, deliver_failed: bool = False) -> None:
+        from .merge_serial import clear_pending, read_pending, try_merge_lock
+
         host = host or self.host or get_host(repo.host, root=self.root)
-        task = self.store.get(task_id)
-        pr_number = task["result"].get("pr_number")
-        if not pr_number:
+        # 一套交付服务的所有 worker 共享这把跨进程锁。锁覆盖冲突修复、
+        # 推送、PR 合并和等待平台结果；不能并发推进不同分支的合并。
+        with try_merge_lock(self.root) as acquired:
+            if not acquired:
+                self.log(f"{task_id}: 另一任务正在合并分支，本次跳过，等待下一轮")
+                return
+            task = self.store.get(task_id)
+            pr_number = task["result"].get("pr_number")
+            if not pr_number:
+                return
+            pending = read_pending(self.root)
+            if pending and (pending['task_id'], pending['repo'], pending['pr_number']) != (task_id, repo.id, pr_number):
+                pending_pr = host.get_pr(pending['repo'], pending['pr_number'])
+                if pending_pr.state.upper() in ('MERGED', 'CLOSED'):
+                    clear_pending(self.root)
+                else:
+                    self.log(f"{task_id}: PR #{pending['pr_number']} 尚未结束合并，等待其完成")
+                    return
+            try:
+                self._merge_once(task_id, task, repo, host, pr_number)
+            except HandoffError as exc:
+                if deliver_failed:
+                    raise
+                self.log(
+                    f"{task_id}: 自动合并未完成（{exc.code}: {exc.message}）；"
+                    "PR 仍在 awaiting_merge，处理后可点「恢复推进」"
+                )
+
+    def _merge_once(self, task_id: str, task: dict, repo, host, pr_number: int, *, allow_repair: bool = True) -> None:
+        if (task.get("result") or {}).get("conflict_resolution_pending"):
+            self.log(f"{task_id}: 上次冲突修复的推送结果需要人工核对，暂停自动推进")
             return
+        from .merge_serial import clear_pending, mark_pending
+
         pr = host.get_pr(repo.id, pr_number)
+        if pr.merged:
+            self._record_pr_merged(task_id, pr_number, pr)
+            clear_pending(self.root)
+            return
+        if pr.state.upper() == 'CLOSED':
+            clear_pending(self.root)
+            self.log(f"{task_id}: PR 已关闭，停止合并")
+            return
+        if (pr.mergeable or "").upper() == "CONFLICTING":
+            if allow_repair and self._resolve_pr_conflict(task, repo, host, pr_number, pr):
+                # Recheck the new PR immediately, without recursively repairing a
+                # stale platform response. Normal CI/branch protection still apply.
+                self._merge_once(task_id, self.store.get(task_id), repo, host, pr_number, allow_repair=False)
+            return
         decision = merge_gate.evaluate(task, pr, self.config.checks)
         if not decision.ok:
             self.log(f"{task_id}: 自动合并 gate 未通过，留给人：{'; '.join(decision.reasons[:5])}")
             return
+        # 持久记录先于平台调用。即使进程崩溃或等待超时，也不让其他 PR
+        # 在平台排队中的合并尚未结束时继续；只能查询确认结束后清除。
+        mark_pending(self.root, task_id, repo.id, pr_number)
         host.enable_auto_merge(repo.id, pr_number, method="squash")
         self.log(f"{task_id}: 已开启自动合并，轮询 PR 状态")
         pr = merge_gate.wait_for_merge(
@@ -556,8 +716,14 @@ class Worker:
             sleep=self.sleeper,
         )
         if not pr.merged or not pr.merge_commit_sha:
+            if pr.state.upper() == 'CLOSED':
+                clear_pending(self.root)
             self.log(f"{task_id}: PR 未确认合并（state={pr.state}），不写 merged")
             return
+        self._record_pr_merged(task_id, pr_number, pr)
+        clear_pending(self.root)
+
+    def _record_pr_merged(self, task_id: str, pr_number: int, pr) -> None:
         task = self.store.get(task_id)
         merge_sha = pr.merge_commit_sha
         self.store.transition(
@@ -585,6 +751,94 @@ class Worker:
         )
         if self.options.wait_deployment:
             self._wait_deployment(task_id, merge_sha)
+
+    def _resolve_pr_conflict(self, task: dict, repo, host, pr_number: int, pr) -> bool:
+        """Repair only with an explicitly trusted sandbox; tests are currently skipped.
+
+        The durable pending marker is a cross-process CAS, not a timed lock: if
+        a process dies around push, later attempts stop until it is reconciled.
+        """
+        from .conflict_resolution import ResolutionError, resolve_conflicts
+
+        task_id = task["id"]
+        result = task.get("result") or {}
+        expected_base = repo.pr_base_ref or task["target"]["base_ref"]
+        branch = result.get("branch")
+        head = result.get("head_sha")
+        base_sha = getattr(pr, "base_sha", None)
+        if (task.get("status") != "awaiting_merge" or pr.state.upper() != "OPEN"
+                or not head or pr.head_sha != head or not base_sha or not branch
+                or getattr(pr, "head_ref", None) != branch
+                or getattr(pr, "base_ref", None) != expected_base
+                or (getattr(pr, "head_repo", None) or "").lower() != repo.id.lower()):
+            self.log(f"{task_id}: PR 身份、分支或提交不匹配，停止冲突修复")
+            return
+        if not callable(self.conflict_sandbox_runner):
+            self.log(f"{task_id}: 未配置可信冲突修复隔离执行器，保留 PR 等待人工处理")
+            return
+        # 用户要求暂时忽略测试；正常合并 gate 和平台分支保护不受影响。
+        head_ref, base_ref = f"refs/heads/{branch}", f"refs/heads/{expected_base}"
+
+        def verify_pr(_task, _repo, _head_ref, _base_ref, old, base):
+            current = host.get_pr(repo.id, pr_number)
+            return (current.state.upper() == "OPEN" and current.head_sha == old
+                    and getattr(current, "base_sha", None) == base
+                    and getattr(current, "head_ref", None) == branch
+                    and getattr(current, "base_ref", None) == expected_base
+                    and (getattr(current, "head_repo", None) or "").lower() == repo.id.lower())
+
+        def before_push(_task, old, new):
+            latest = self.store.get(task_id)
+            current = latest.get("result") or {}
+            if (latest.get("status") != "awaiting_merge" or current.get("head_sha") != old
+                    or current.get("branch") != branch or current.get("pr_number") != pr_number
+                    or current.get("conflict_resolution_pending")):
+                return False
+            self.store.update(
+                task_id, expected_revision=latest["revision"],
+                mutate=lambda t: t["result"].__setitem__("conflict_resolution_pending", {
+                    "old_head": old, "new_head": new, "base_sha": base_sha,
+                }),
+                event_type="audit.correction_recorded", summary="冲突修复完成，准备推送（本次未运行测试）",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"old_head": old, "new_head": new, "base_sha": base_sha},
+            )
+            return True
+
+        def after_push(_task, resolution):
+            latest = self.store.get(task_id)
+            current = latest.get("result") or {}
+            marker = current.get("conflict_resolution_pending") or {}
+            if (latest.get("status") != "awaiting_merge" or current.get("head_sha") != head
+                    or marker.get("new_head") != resolution.commit_sha):
+                return False
+            def record(t):
+                t["result"]["head_sha"] = resolution.commit_sha
+                t["result"]["changed_paths"] = list(resolution.changed_paths)
+                t["result"]["checks"] = []
+                t["result"]["conflict_resolution_pending"] = None
+            self.store.update(
+                task_id, expected_revision=latest["revision"], mutate=record,
+                event_type="audit.correction_recorded", summary="冲突修复已推送，等待新提交的 CI",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"old_head": head, "new_head": resolution.commit_sha, "base_sha": base_sha},
+            )
+            return True
+
+        try:
+            resolve_conflicts(
+                task=task, repo=repo, store=self.store, runner=self.codex, root=self.root,
+                head_sha=head, base_sha=base_sha, head_ref=head_ref, base_ref=base_ref,
+                tests=(), verify_pr=verify_pr, before_push=before_push,
+                after_push=after_push, sandbox_runner=self.conflict_sandbox_runner,
+                cancel_event=self.external_cancel, gate=self.config.checks.gate,
+                contract_text=self._contract_text(task),
+            )
+            self.log(f"{task_id}: 冲突修复已上传，检查 PR 是否可合并")
+            return True
+        except (ResolutionError, HandoffError) as exc:
+            self.log(f"{task_id}: 冲突修复未完成，保留 PR 等待处理：{clean(str(exc), 800)}")
+            return False
 
     def _wait_deployment(self, task_id: str, merge_sha: str) -> None:
         task = self.store.get(task_id)
@@ -733,6 +987,90 @@ class Worker:
         if self.options.wait_deployment and head_sha:
             self.log(f"{task_id}: 目录模式已推送，等待 dev 部署对齐 {head_sha[:12]} …")
             self._wait_deployment(task_id, head_sha)
+
+    def _deliver_no_change(self, task: dict, workspace, worktree, outcome) -> None:
+        """无改动交付：执行器报告完成，但工作区与基线相比一个文件都没变。
+
+        什么时候会走到这里：任务本身就是只读的（冒烟验证、行为确认、契约核对），
+        执行器按需求「不做改动」也是正确答案。旧实现把它当 gate 失败，
+        这类任务就永远停在 failed，deliver 连入口都没有。
+
+        这里做的事**只有**登记事实并推进状态：
+          - 不造空提交、不推分支、不建 PR（没有改动就没有可推的东西）；
+          - 交付目标记为基线提交 base_sha —— 这是环境里本来就该在的版本，
+            所以后面的部署对齐是真实检查，而不是放行；
+          - 不写 verified：验收仍要由 deliver 跑真实 checks 才会写。
+
+        auto_commit 打开时也不提交：空提交会在目标分支留下无意义的历史，
+        且会让「无改动」在 Git 上看起来像一次真实交付。
+        """
+        task_id = task["id"]
+        base_sha = task["target"]["base_sha"]
+        executor = self.executor_name
+        self.log(
+            f"{task_id}: {executor} 报告完成，无改动——按「无改动交付」推进到 delivered"
+            f"（基线 {base_sha[:12]}，不造空提交、不建 PR）"
+        )
+        notes = (
+            "无改动交付：执行器报告完成，工作区与基线相比没有任何改动。"
+            "本单属于只读验证类任务，未产生代码变更；不提交、不推送、不建 PR。"
+            "交付目标取基线提交，验收仍按 acceptance.checks 实跑。"
+        )
+        result_block = {
+            "branch": None,
+            "head_sha": None,
+            "pr_url": None,
+            "pr_number": None,
+            # 无改动就没有合并提交，merge_sha 保持为空——不要用基线冒充 merge_sha。
+            # 交付目标写在 deployment.target_sha 里，语义才是准的。
+            "merge_sha": None,
+            "executor": executor,
+            "executor_session_id": clean(getattr(outcome, "thread_id", "") or "", 200) or None,
+            "codex_run_id": clean(getattr(outcome, "run_id", "") or "", 200) or None,
+            "codex_cli_version": clean(getattr(outcome, "cli_version", "") or "", 100) or None,
+            "prompt_version": None,
+            "diff_summary": "",
+            "changed_paths": [],
+            "worktree": str(worktree),
+            "codex_thread_id": (
+                clean(getattr(outcome, "thread_id", "") or "", 200) or None
+                if executor == "codex"
+                else None
+            ),
+            "checks": [],
+            "notes": notes,
+        }
+        current = self.store.get(task_id)
+        # 直接写 deployment.target_sha：后续 deliver 直接从它对齐，
+        # 不必依赖 result 的字段回退，语义也更准确（目标就是基线）。
+        self.store.transition(
+            task_id,
+            "delivered",
+            expected_revision=current["revision"],
+            summary=f"无改动交付（{executor} 报告完成，无代码变更；目标 {base_sha[:12]}）",
+            actor=Actor("worker", self.options.worker_id),
+            mutate=lambda t: (
+                t.__setitem__("result", result_block),
+                t.__setitem__(
+                    "deployment",
+                    {
+                        "status": "pending",
+                        "target_sha": base_sha,
+                        "observed_sha": None,
+                        "environment": t["acceptance"]["environment"],
+                        "url": self.config.env(t["acceptance"]["environment"]).url,
+                        "updated_at": iso(),
+                        "error": None,
+                    },
+                ),
+            ),
+            event_type="task.status_changed",
+            metadata={"no_change": True, "target_sha": base_sha, "executor": executor},
+        )
+
+        if self.options.wait_deployment:
+            self.log(f"{task_id}: 无改动交付，等待环境对齐基线 {base_sha[:12]} …")
+            self._wait_deployment(task_id, base_sha)
 
     def _heartbeat_or_raise(self, task_id: str, attempt: int) -> None:
         if not self.store.still_owner(task_id, worker_id=self.options.worker_id, attempt=attempt):

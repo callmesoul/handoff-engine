@@ -348,6 +348,24 @@ window.__ModuleLoader__.load({
      * 所以这里按 (provider, model) 精确匹配；匹配不到再退回执行器全集，
      * 绝不在拿不到目录时伪造一个档位列表。
      */
+    /**
+     * 目录里这个模型那一行;没有就返回 null。
+     *
+     * 和 `effortsFor()` 的区别是有意义的一个:「空档位集合」和「目录里查不到」
+     * 在界面上必须是两种处理——前者说明模型不接受思考档位(提交上去会被宿主
+     * 整轮拒掉),后者只是这会儿没有元数据,不能据此动用户的选择。
+     */
+    function modelRow(executor, provider, modelId) {
+      var models = (executor && executor.models) || [];
+      for (var i = 0; i < models.length; i += 1) {
+        if (models[i].id !== modelId) continue;
+        // 有 provider 就要求一起对上,避免拿到同名但不同路由的元数据
+        if (provider && models[i].provider && models[i].provider !== provider) continue;
+        return models[i];
+      }
+      return null;
+    }
+
     function effortsFor(executor, provider, modelId) {
       var models = (executor && executor.models) || [];
       var mine = null;
@@ -884,6 +902,19 @@ window.__ModuleLoader__.load({
           if (effort && efforts.indexOf(effort) < 0) setEffort("");
         },
         [executor],
+      );
+
+      // 换模型也要重新校验档位:候选严格来自该模型自己声明的那组。一个都没声明
+      // 时同样要清——那不是「随便挑」,是「不接受思考档位」;把上一个模型的档位
+      // 留在 state 里,提交时会静默带上它,任务第一条 turn 就 UNSUPPORTED。
+      useEffect(
+        function () {
+          if (!effort || !model) return;
+          // 目录里查不到就别动:拿不到元数据不等于「它不支持」
+          if (!modelRow(current, null, model)) return;
+          if (effortsFor(current, null, model).indexOf(effort) < 0) setEffort("");
+        },
+        [model],
       );
 
       // 载入会话列表（用于续跑）
@@ -1440,9 +1471,12 @@ window.__ModuleLoader__.load({
       // 提交后被宿主拒掉（"模型 X 不支持思考程度 Y"）。
       useEffect(
         function () {
-          if (!effort) return;
+          if (!effort || !model) return;
+          // 目录里查不到就别动:拿不到元数据不等于「它不支持」
+          if (!modelRow(currentView, null, model)) return;
           var allowed = effortsFor(currentView, null, model);
-          if (allowed.length && allowed.indexOf(effort) < 0) setEffort("");
+          // 空集合也算「不支持」:留着上一个模型的档位,派单时会被宿主整轮拒掉
+          if (allowed.indexOf(effort) < 0) setEffort("");
         },
         [model],
       );
@@ -1455,6 +1489,13 @@ window.__ModuleLoader__.load({
       var autoCommitState = useState(Boolean(auto.auto_commit));
       var autoCommit = autoCommitState[0];
       var setAutoCommit = autoCommitState[1];
+      // 并行任务数：只在隔离 worktree 模式下真的生效（引擎那边会夹回 1）。
+      // 这里如实显示「指定目录模式只能串行」，而不是让人配了 3 却看着一直单跑。
+      var parallelState = useState(
+        Number(auto.max_parallel) >= 1 ? Math.floor(Number(auto.max_parallel)) : 1,
+      );
+      var parallel = parallelState[0];
+      var setParallel = parallelState[1];
       var busyState = useState(false);
       var busy = busyState[0];
       var setBusy = busyState[1];
@@ -1485,6 +1526,9 @@ window.__ModuleLoader__.load({
             auto_merge: autoMerge,
             wait_deployment: waitDeploy,
             auto_commit: autoCommit,
+            // 并行只在隔离 worktree 下生效：指定目录模式所有任务写同一个目录，
+            // 引擎会夹回 1。这里照实提交人填的值，由引擎决定并回报实际值。
+            max_parallel: isolation === "custom" ? 1 : Math.max(1, Math.floor(Number(parallel) || 1)),
             // 后备模型链只在 dsh 下有实际意义（codex/zcode 的模型来自各自
             // 配置文件，换模型不由这个面板管）。非 dsh 提交空表，免得让人以为
             // 一条 dsh 的候选链对 codex 也生效。
@@ -1520,7 +1564,9 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { className: "hs-hint", style: { marginBottom: 12 } },
-          "全自动模式会自动认领 open 的任务，单并发；同一时刻只跑一单。",
+          isolation === "custom"
+            ? "全自动模式会自动认领 open 的任务；指定目录模式必须串行——同一时刻只跑一单。"
+            : "全自动模式会自动认领 open 的任务；隔离 worktree 下可以并行，每个任务各自一份目录与分支。",
         ),
         h(
           "div",
@@ -1567,6 +1613,32 @@ window.__ModuleLoader__.load({
           workDirs: (view && view.work_dirs) || [],
           strategy: strategy,
         }),
+        // 并行任务数。只在隔离 worktree 下有效：指定目录模式所有任务写同一个目录，
+        // 引擎会夹回 1，这里就如实禁用并说明原因，而不是让人配了 3 却一直是单跑。
+        h(
+          Field,
+          {
+            label: "并行任务数",
+            hint:
+              isolation === "custom"
+                ? "指定目录模式只能串行：多个 agent 写同一个目录会互相提交对方的改动。"
+                : "每个任务一份隔离 worktree + 一条分支，互不干扰。会上浮本机资源与模型额度占用。",
+          },
+          h(
+            "select",
+            {
+              className: "hs-select",
+              value: isolation === "custom" ? 1 : parallel,
+              disabled: isolation === "custom",
+              onChange: function (event) {
+                setParallel(Number(event.target.value) || 1);
+              },
+            },
+            [1, 2, 3, 4, 5, 6, 7, 8].map(function (count) {
+              return h("option", { key: count, value: count }, count + " 单并行");
+            }),
+          ),
+        ),
         // 访问权限隔离：只对 dsh 有意义（codex 有自己那套 --sandbox 横幅）。
         executor === "dsh"
           ? h(SandboxPicker, {
@@ -1653,11 +1725,11 @@ window.__ModuleLoader__.load({
                   )
                 : h("input", {
                     className: "hs-input",
-                    placeholder: "留空 = 默认",
-                    value: effort,
-                    onChange: function (event) {
-                      setEffort(event.target.value);
-                    },
+                    // 模型不接受思考档位:留成可编辑的输入框等于让人白填一个会被
+                    // 宿主整轮拒掉的值。禁用显示,提交时档位是 null(用模型默认)。
+                    placeholder: "该模型不支持思考档位",
+                    value: "",
+                    disabled: true,
                   });
             })(),
           ),
@@ -2418,8 +2490,15 @@ window.__ModuleLoader__.load({
       );
 
       var cancelRun = useCallback(
-        function () {
-          postAction("POST", "/api/runs/cancel", {}, "已请求中断");
+        function (taskId) {
+          // 并发时「停止」必须指到具体一单：不带 task_id 会取消最近那单，
+          // 人想停的是横幅上写着的那个任务。
+          postAction(
+            "POST",
+            "/api/runs/cancel",
+            taskId ? { task_id: taskId } : {},
+            "已请求中断",
+          );
         },
         [postAction],
       );
@@ -2505,6 +2584,10 @@ window.__ModuleLoader__.load({
       );
 
       var run = state && state.active;
+      // 并发执行时不止一单：`runs` 是在跑的全部记录，`active` 只是最近一单。
+      // 单并发下两者指向同一单，所以老界面照旧读 active 也不会漏。
+      var runningRuns = (state && state.runs) || (run ? [run] : []);
+      var concurrency = (state && state.concurrency) || null;
       var mode = (state && state.mode) || "manual";
       var auto = (state && state.auto) || {};
       var engineOk = state && state.executors && state.executors.dsh && state.executors.dsh.ok;
@@ -2534,6 +2617,14 @@ window.__ModuleLoader__.load({
         progress = "验收进行中：" + deliverInfo.task_id + " …";
       } else if (deliverInfo && deliverInfo.done) {
         progress = "上次验收：" + deliverInfo.task_id + (deliverInfo.error ? " ✘ " + deliverInfo.error : " ✔");
+      }
+      // 并发状态：只在真的配了多单时显示，免得单并发下多一行噪音。
+      if (concurrency && concurrency.effective > 1) {
+        var busyCount = runningRuns.filter(function (item) {
+          return item && item.phase === "running";
+        }).length;
+        var concurrencyLabel = "并行 " + busyCount + "/" + concurrency.effective;
+        progress = progress ? progress + "；" + concurrencyLabel : concurrencyLabel;
       }
 
       var execInfo = state && state.executors ? state.executors : {};
@@ -2640,6 +2731,50 @@ window.__ModuleLoader__.load({
             )
           : null,
 
+        // 并发执行的「谁在跑」：横幅的日志只跟一单（active），另外几单在这里
+        // 列出来，各自可单独停止。单并发时这一条不渲染，界面与以前一致。
+        runningRuns.length > 1
+          ? h(
+              "div",
+              { className: "hs-run-head", style: { padding: "6px 10px" } },
+              h("strong", null, "并行执行中"),
+              h(
+                "span",
+                { className: "hs-muted" },
+                runningRuns.length + "/" + ((concurrency && concurrency.effective) || runningRuns.length),
+              ),
+              runningRuns.map(function (item) {
+                return h(
+                  "span",
+                  {
+                    key: item.task_id,
+                    className: "hs-muted",
+                    style: { display: "inline-flex", gap: 6, alignItems: "center", marginLeft: 8 },
+                  },
+                  h("span", {
+                    className: "hs-dot " + (item.phase === "running" ? "on" : "off"),
+                  }),
+                  item.task_id,
+                  executorChip(item.executor),
+                  item.phase === "running"
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "hs-btn sm danger",
+                          disabled: Boolean(busy),
+                          onClick: function () {
+                            cancelRun(item.task_id);
+                          },
+                        },
+                        "停",
+                      )
+                    : null,
+                );
+              }),
+            )
+          : null,
+
         // 执行横幅
         run && bannerShown
           ? h(
@@ -2675,7 +2810,9 @@ window.__ModuleLoader__.load({
                         type: "button",
                         className: "hs-btn danger",
                         disabled: Boolean(busy),
-                        onClick: cancelRun,
+                        onClick: function () {
+                          cancelRun(run.task_id);
+                        },
                       },
                       "停止",
                     )
@@ -3091,6 +3228,7 @@ window.__ModuleLoader__.load({
       SandboxPicker: SandboxPicker,
       FallbackPicker: FallbackPicker,
       effortsFor: effortsFor,
+      modelRow: modelRow,
       pumpLabel: pumpLabel,
       // 真实样式表文本，供渲染验证用（页面里是 <style>{CSS}</style>）。
       // CSS 在声明处就已经 join 成字符串了，这里不要再 join。

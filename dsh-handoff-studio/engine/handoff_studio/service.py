@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
 from handoff.errors import ConfigError, HandoffError, SchemaError
+from handoff.timeutil import now, parse
 from handoff.panel import service as panel_service
 from handoff.panel.service import PanelService, _clean_path
 from handoff.zcode_runner import PERMISSION_MODES as ZCODE_PERMISSION_MODES
@@ -188,8 +189,11 @@ class StudioService(PanelService):
             self._route, self._endpoint = discover_route()
         except ConfigError as exc:
             self._route_error = exc.message
-        # provider 不是 run_task 的参数（父类签名固定），用实例状态带着它走一次
-        self._pending_provider: str | None = None
+        # provider 不是 run_task 的参数（父类签名固定），用线程局部状态带着它走一次。
+        # 必须是 thread-local 而不是实例属性：并行执行时 run_task 与 _build_runner
+        # 在同一线程里连续调用，但几个任务各自在自己的线程里跑；用实例属性后一个
+        # 任务的 provider 会被另一个覆盖，于是模型被派到错的 provider（UNKNOWN_MODEL）。
+        self._pending = threading.local()
         self._catalog_synced_at = 0.0
         self._catalog_error: str | None = None
         self._studio_state_path = Path(root) / ".handoff-run" / "studio-state.json"
@@ -210,6 +214,11 @@ class StudioService(PanelService):
             logger=lambda message: self._pump_log(message),
         )
         self._notifications.start()
+        # 父类 `_wake_status` 的默认文案是「未启动（手动模式）」。落盘 mode 是 auto 时
+        # 这句话是错的（重启后、真正拉起之前），会把人往「是不是手动模式」上带偏。
+        # 先给一句准确的，`resume_saved_mode()` 起来后会覆盖成真实地址。
+        if self._panel_state.get("mode") == "auto":
+            self._wake_status = {"ok": False, "reason": "重启后尚未启动，等待恢复自动模式"}
 
     def _pump_log(self, message: str) -> None:
         """通知线程的日志：有执行中的 run 就并进它的实况，否则只留在泵的状态里。"""
@@ -297,6 +306,9 @@ class StudioService(PanelService):
         # 状态里显式选一次。
         auto["work_dir"] = None
         auto["auto_commit"] = False
+        # 并行任务数：只在隔离 worktree 模式下生效（见 _max_concurrent_runs）。
+        # 默认 1，与旧行为一致——并行要人显式打开，因为它会同时占用多份模型额度。
+        auto["max_parallel"] = 1
         state.setdefault("studio", {})
         return state
 
@@ -314,11 +326,19 @@ class StudioService(PanelService):
         studio = raw.get("studio") if isinstance(raw, dict) else None
         if isinstance(studio, dict):
             state["studio"] = studio
-        # fallback_models 是 studio 的字段，但它跟着「自动配置」存在 auto 里；
-        # 父类只合并它自己认识的 auto 键，不补这一步就会在重启后把候选链清空。
+        # fallback_models / max_parallel 是 studio 的字段，但它们跟着「自动配置」
+        # 存在 auto 里；父类只合并它自己认识的 auto 键，不补这一步就会在重启后
+        # 把候选链与并行数一起清空。
         auto = raw.get("auto") if isinstance(raw, dict) else None
-        if isinstance(auto, dict) and "fallback_models" in auto:
-            state["auto"]["fallback_models"] = self._clean_fallback_list(auto["fallback_models"])
+        if isinstance(auto, dict):
+            if "fallback_models" in auto:
+                state["auto"]["fallback_models"] = self._clean_fallback_list(auto["fallback_models"])
+            if "max_parallel" in auto:
+                try:
+                    value = int(auto["max_parallel"])
+                except (TypeError, ValueError):
+                    value = 1
+                state["auto"]["max_parallel"] = max(1, min(value, self.MAX_PARALLEL_LIMIT))
         return state
 
     @staticmethod
@@ -348,29 +368,174 @@ class StudioService(PanelService):
 
     # -- 模式 ----------------------------------------------------------------
     def set_mode(self, payload: dict) -> dict:
-        """切模式 / 存自动配置。多接一个字段：`auto.fallback_models`。
+        """切模式 / 存自动配置。多接两个字段：`auto.fallback_models` 与 `auto.max_parallel`。
 
-        父类只认识它自己那几个 auto 键，`fallback_models` 会被它的白名单过滤掉
-        （合并时 `if k in merged` 才收）。所以这里先校验并把它塞进 auto 补丁，
+        父类只认识它自己那几个 auto 键，这两个会被它的白名单过滤掉
+        （合并时 `if k in merged` 才收）。所以这里先校验并塞进 auto 补丁，
         再交给父类——父类照旧做 mode / executor / session_strategy / sandbox 的
-        校验与落盘，候选链只是多带一个已经清洗过的键。
+        校验与落盘，我们这两个键只是「已经清洗过的额外键」。
 
         校验失败必须**先于**落盘报错：半套配置比没有配置更难排查。
         """
         if isinstance(payload, dict):
             auto_patch = payload.get("auto")
-            if isinstance(auto_patch, dict) and "fallback_models" in auto_patch:
-                raw = auto_patch["fallback_models"]
-                if raw is not None and not isinstance(raw, list):
-                    raise SchemaError("auto.fallback_models 只能是数组或 null")
-                cleaned = self._clean_fallback_list(raw or [])
-                # 显式给了内容却一条都留不下（比如全是空 model），说明写错了；
-                # 空数组是有意义的（用户清空了候选链），不能当成错误。
-                if raw and not cleaned:
-                    raise SchemaError("auto.fallback_models 里的每一条都需要一个非空的 model")
-                payload = dict(payload)
-                payload["auto"] = {**auto_patch, "fallback_models": cleaned}
-        return super().set_mode(payload)
+            if isinstance(auto_patch, dict):
+                patch = dict(auto_patch)
+                if "fallback_models" in patch:
+                    raw = patch["fallback_models"]
+                    if raw is not None and not isinstance(raw, list):
+                        raise SchemaError("auto.fallback_models 只能是数组或 null")
+                    cleaned = self._clean_fallback_list(raw or [])
+                    # 显式给了内容却一条都留不下（比如全是空 model），说明写错了；
+                    # 空数组是有意义的（用户清空了候选链），不能当成错误。
+                    if raw and not cleaned:
+                        raise SchemaError("auto.fallback_models 里的每一条都需要一个非空的 model")
+                    patch["fallback_models"] = cleaned
+                if "max_parallel" in patch:
+                    raw = patch["max_parallel"]
+                    if raw is None:
+                        patch["max_parallel"] = 1
+                    else:
+                        try:
+                            value = int(raw)
+                        except (TypeError, ValueError):
+                            raise SchemaError("auto.max_parallel 必须是整数") from None
+                        if value < 1:
+                            raise SchemaError(
+                                f"auto.max_parallel 至少是 1（当前 {value}）"
+                            )
+                        # 超过硬顶不报错，夹到上限：这是「想要更多并发」而不是写错，
+                        # 拒绝保存只会让人以为配置没生效。
+                        patch["max_parallel"] = min(value, self.MAX_PARALLEL_LIMIT)
+                payload = {**payload, "auto": patch}
+        result = super().set_mode(payload)
+        # 父类的 set_mode 用白名单合并 auto：`if k in merged` 才收。一旦运行进程
+        # 加载的父类版本比这里旧（_default_state 里没有 max_parallel），clean 过的
+        # 值会被静默丢掉，界面上就表现为「保存了却还是 1」。studio 自己的字段自己
+        # 兜底写入并落盘，不依赖父类是否认识它。
+        if isinstance(payload, dict):
+            patch = payload.get("auto")
+            if isinstance(patch, dict) and "max_parallel" in patch:
+                with self._lock:
+                    self._panel_state["auto"]["max_parallel"] = patch["max_parallel"]
+                    self._save_state()
+                result["auto"]["max_parallel"] = patch["max_parallel"]
+        return result
+
+    def resume_saved_mode(self) -> dict:
+        """按落盘的 `mode` 把自动模式的运行时部件补起来。
+
+        ## 为什么需要这一步
+
+        父类只在 `set_mode()` 里调 `_ensure_auto_loop()`（`PanelService` 内唯一调用点），
+        而 studio 引擎是插件按需 spawn 的，命令行没有 `--mode`，构造时也不会调
+        `set_mode`。于是重启后状态文件里明明是 `mode: auto`，自动线程和 8788
+        唤醒监听却都不存在——面板上「全自动」亮着，端口是黑的。人只能手动切走
+        再切回，用一次 `set_mode` 把它拽起来，这就是「每次重启都要来回切一下」的原因。
+
+        原面板没这个问题是因为它的启动脚本固定带 `--mode auto`，`cmd_panel` 里
+        显式 `set_mode` 了一次。这里把同一个动作补在引擎自己身上：存的是 auto，
+        起来就恢复 auto，不需要人工再点一次。
+
+        手动模式什么都不做——那是父类构造后的原始状态，本来就对。
+        """
+        if self._panel_state.get("mode") != "auto":
+            return self.state()
+        if self._auto_thread is not None and self._auto_thread.is_alive():
+            return self.state()
+        self._ensure_auto_loop()
+        return self.state()
+
+    # -- 并发 ----------------------------------------------------------------
+    #: 并行上限的硬顶。再多也没意义：每个并行任务都要独占一份模型会话、
+    #: 一份 worktree、一次 git push，本机资源先撑不住，而面板也看不过来。
+    MAX_PARALLEL_LIMIT = 8
+
+    def _parallel_requested(self) -> int:
+        """自动配置里要求的并行数（已夹到 1..MAX_PARALLEL_LIMIT）。"""
+        raw = (self._panel_state.get("auto") or {}).get("max_parallel")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(value, self.MAX_PARALLEL_LIMIT))
+
+    def _max_concurrent_runs(self) -> int:
+        """同时最多跑几个任务。
+
+        **只有隔离 worktree 模式下才 >1。** 判据是「每个任务是否独占一份工作区」：
+
+        - 隔离 worktree（`auto.work_dir` 为空）：每个任务一个目录 + 一条分支，
+          互不相干，可以并行。共享的那份 repo cache 由 workspace 的 cache 锁串起来。
+        - 指定目录（`auto.work_dir` 非空）：所有任务写**同一个**目录。两个 agent
+          同时改，后交付的那个 `git add -A` 会把对方的改动一起提交，路径 gate 也
+          就查不出谁改了什么。这种模式必须单并发。
+
+        并行数来自 `auto.max_parallel`（面板「自动配置」里那一栏），默认 1。
+
+        注意这是**自动派单**的容量：手动执行不受它约束（人一次只点一单），
+        但如果某个任务被指定了目录（`auto.work_dir` 或续跑时解析出的 cwd），
+        并行就必须关掉——那几单会写同一个目录。
+        """
+        requested = self._parallel_requested()
+        if requested <= 1:
+            return 1
+        if (self._panel_state.get("auto") or {}).get("work_dir"):
+            return 1
+        # 有单正在以「指定目录」方式跑时，并行会让新单和它抢同一个目录。
+        # 判据看运行记录里的 work_dir，而不是配置：手动执行可以单独指定目录。
+        with self._lock:
+            for run in self._runs:
+                if run.phase == "running" and run.work_dir:
+                    return 1
+        return requested
+
+    def _auto_busy_task(self) -> str | None:
+        """自动派单的串行闸：只认**别的执行器**占着的单，不认本面板自己正在跑的。
+
+        父类的实现把所有带新鲜心跳的 claimed/in_progress/verifying 都当作「有人在
+        处理」，于是并发模式下第一单刚被本面板认领（进了 `_runs`、带心跳），第二单
+        就被这个闸拦下——capacity 明明是 3，实际永远只跑 1 个。这正是「配了 2 并发
+        却看不到第二条」的根因。
+
+        闸的目的是防止面板与常驻 worker 抢同一批任务，不是限制面板自己的并发。
+        本面板自己跑的单已经在 `_running_runs()` / capacity 闸里正确计数（而且同一
+        task_id 的重复派发在 `run_task` 里另有拦截），这里把它们排除掉即可。
+        单并发行为不变：capacity=1 时闸 1 会 join 等收尾，本方法放行也派不出第二条。
+        """
+        try:
+            tasks = self._store().peek_tasks(
+                status=list(panel_service._AUTO_BUSY_STATUSES)
+            )
+        except HandoffError:
+            return None
+        with self._lock:
+            own_ids = {run.task_id for run in self._running_runs()}
+        for task in tasks:
+            if task["id"] in own_ids:
+                continue
+            heartbeat_at = (task.get("claim") or {}).get("heartbeat_at")
+            if not heartbeat_at:
+                continue
+            try:
+                age = (now() - parse(heartbeat_at)).total_seconds()
+            except (ValueError, TypeError):
+                continue
+            if 0 <= age < panel_service._AUTO_BUSY_MAX_AGE_SECONDS:
+                return task["id"]
+        return None
+
+    def _dispatch_note(self) -> str:
+        """给面板的一句话：现在是几并发、为什么（诊断「为什么没并行」用）。"""
+        requested = self._parallel_requested()
+        effective = self._max_concurrent_runs()
+        if effective > 1:
+            return f"隔离 worktree 模式：最多 {effective} 单并行"
+        if requested > 1 and (self._panel_state.get("auto") or {}).get("work_dir"):
+            return f"指定目录模式必须串行（配置里写了 {requested} 并行，已按 1 执行）"
+        if requested > 1:
+            return f"有单正在指定目录里跑，暂时串行（配置里写了 {requested} 并行）"
+        return "单并发"
 
     # -- 执行器构造 ----------------------------------------------------------
     def _build_runner(
@@ -397,14 +562,21 @@ class StudioService(PanelService):
                 sandbox=sandbox,
             )
         studio = self._studio_state()
+        # 派给谁必须在这里规整一次:手动执行与自动模式都从这条路走,而后者的
+        # model/effort 直接来自自动配置,根本不经过 run_task 里的那几道校验。
+        target_model, target_provider, target_effort = self._dispatch_target(
+            model or studio.get("model"),
+            getattr(self._pending, "provider", None) or studio.get("provider"),
+            effort or studio.get("effort"),
+        )
         return DshAgentRunner(
             bridge_url=self._require_route(),
             token=studio_token(),
             timeout_seconds=self.config.codex.timeout_seconds,
             log_dir=self.root / ".handoff-run" / "logs",
-            model=model or studio.get("model"),
-            provider=self._pending_provider or studio.get("provider"),
-            effort=effort or studio.get("effort"),
+            model=target_model,
+            provider=target_provider,
+            effort=target_effort,
             # 候选模型链：主模型额度用尽/不可用时按顺序换下一个。只对 dsh 有意义
             # （codex/zcode 的模型来自各自的配置文件，换模型那条路在父类里）。
             fallbacks=self._fallback_chain(),
@@ -416,6 +588,15 @@ class StudioService(PanelService):
             # 会话索引：让「继续上次会话」能找到 dsh 这一轮用过的会话
             session_index=session_index.index_path(self.root),
         )
+
+    def _conflict_resolver_for(self, runner):
+        """Use a tool-free DSH model call even when the original runner was not DSH."""
+        from .conflict_runner import conflict_sandbox_runner
+
+        def resolve(original, *args, **kwargs):
+            selected = original if isinstance(original, DshAgentRunner) else self._build_runner("dsh")
+            return conflict_sandbox_runner(selected, *args, **kwargs)
+        return resolve
 
     # -- 状态 ----------------------------------------------------------------
     def state(self) -> dict:
@@ -437,6 +618,14 @@ class StudioService(PanelService):
         # 完成通知的投递线程：面板据此显示「还有几条没发出去 / 为什么没发」，
         # 而不是让人对着 outbox 的 pending 数猜。
         state["notify_pump"] = self._notifications.status()
+        # 并发：要求几个、实际几个、为什么（指定目录模式下即使配了并行也只能串行）。
+        # 面板顶栏据此显示「2/3 并行」，人一眼看出「配了没生效」是哪种原因。
+        state["concurrency"] = {
+            "requested": self._parallel_requested(),
+            "effective": self._max_concurrent_runs(),
+            "limit": self.MAX_PARALLEL_LIMIT,
+            "note": self._dispatch_note(),
+        }
         return state
 
     def _executor_options(self) -> dict:
@@ -506,8 +695,11 @@ class StudioService(PanelService):
                         )
             # 换 provider 后旧档位可能不适用，按新 (model, provider) 重算；
             # 新组合不支持时清空，交给执行器用模型默认档位。
-            efforts = self._efforts_for(model, provider)
-            if kwargs["effort"] and efforts and kwargs["effort"] not in efforts:
+            known, allowed = self._declared_efforts(model, provider)
+            # 模型不接受这个档位(含「一个档位都没声明」)就清空,交给执行器用
+            # 模型默认档位。不能只校验「声明了非空集合」:空集合恰恰是最常见的
+            # 那种——换模型时留下的旧档位,派下去就是 UNSUPPORTED_REASONING_EFFORT。
+            if kwargs["effort"] and known and kwargs["effort"] not in allowed:
                 kwargs["effort"] = None
             # 访问权限隔离：只接受宿主认识的三个值，别的当作「跟随部署默认」。
             #
@@ -520,7 +712,7 @@ class StudioService(PanelService):
             if sandbox not in SANDBOX_MODES:
                 sandbox = (self._panel_state.get("auto") or {}).get("sandbox")
             kwargs["sandbox"] = sandbox if sandbox in SANDBOX_MODES else None
-            self._pending_provider = provider
+            self._pending.provider = provider
             # 续跑必须回到上一轮那个目录。DSH 会话是按 cwd 组织的：换到另一个
             # 工作区去 resume，上下文里说「我改过这些文件」，磁盘上却是干净的一份，
             # agent 会直接跳到下一步，成果等于丢了。调用方显式给了 work_dir 就
@@ -544,7 +736,7 @@ class StudioService(PanelService):
         try:
             return super().run_task(task_id, executor=executor, **kwargs)
         finally:
-            self._pending_provider = None
+            self._pending.provider = None
 
     # -- 会话枚举 ------------------------------------------------------------
     def _last_session_for(self, task_id: str, executor: str) -> tuple[str, int] | None:
@@ -757,7 +949,16 @@ class StudioService(PanelService):
     def _studio_state(self) -> dict:
         return dict(self._panel_state.get("studio") or {})
 
-    def _remember_studio(self, patch: dict) -> None:
+    def _remember_studio(self, patch: dict, *, clear: tuple[str, ...] = ()) -> None:
+        """合并 studio 自己的键。
+
+        `None` 默认表示「这次不动这个键」(调用方经常只带一部分);要真的把某个键
+        落成 null,把它列进 `clear`。
+
+        为什么必须有 `clear`:换成不接受思考档位的模型时要**清空** effort,而
+        `None` 被当成「不动」的话这次清理根本落不了盘——状态里还留着旧档位,
+        下一个任务照样带着它派下去(这正是真机上任务被判死的那条路)。
+        """
         with self._lock:
             # 落盘前先把 mode/auto 从磁盘刷新一遍。studio 的模型目录每 20 秒自动
             # 同步一次，每次都会走到这里的 _save_state()，把**整个**状态文件重写；
@@ -774,7 +975,7 @@ class StudioService(PanelService):
                     if key in disk and isinstance(disk[key], type(self._panel_state.get(key))):
                         self._panel_state[key] = disk[key]
             studio = self._studio_state()
-            studio.update({k: v for k, v in patch.items() if v is not None})
+            studio.update({k: v for k, v in patch.items() if v is not None or k in clear})
             self._panel_state["studio"] = studio
             self._save_state()
 
@@ -834,15 +1035,26 @@ class StudioService(PanelService):
                 )
         default = catalog.get("default") or {}
         current = self._studio_state()
+        provider = current.get("provider") or str(default.get("provider") or "") or None
+        model = current.get("model") or str(default.get("model") or "") or None
+        effort = current.get("effort") or str(default.get("reasoningEffort") or "") or None
+        # 宿主换了默认模型(或目录变了)之后,上一条选择里的档位可能已经不适用。
+        # 不清理的后果不是「档位不好看」,而是每一轮都被 provider 整轮拒掉
+        # (UNSUPPORTED_REASONING_EFFORT),任务直接判死——见 _declared_efforts。
+        known, allowed = self._declared_efforts(model, provider, rows=models)
+        if effort and known and effort not in allowed:
+            effort = None
         self._remember_studio(
             {
                 "models": models[:400],
                 # 没选过就用宿主的部署默认，免得下拉一开始是空的
-                "provider": current.get("provider") or str(default.get("provider") or "") or None,
-                "model": current.get("model") or str(default.get("model") or "") or None,
-                "effort": current.get("effort") or str(default.get("reasoningEffort") or "") or None,
+                "provider": provider,
+                "model": model,
+                "effort": effort,
                 "catalog_updated_at": str(catalog.get("updatedAt") or ""),
-            }
+            },
+            # 目录变了之后 effort 可能已经无效:允许把它落成 null
+            clear=("effort",),
         )
         return self.studio_models()
 
@@ -863,21 +1075,28 @@ class StudioService(PanelService):
         model = patch.get("model") or self._studio_state().get("model")
         # provider 一起参与解析：同名模型在不同 provider 下档位不同
         provider = patch.get("provider") or self._studio_state().get("provider")
-        efforts = self._efforts_for(model, provider)
+        known, allowed = self._declared_efforts(model, provider)
         effort = patch.get("effort")
         # 只有「调用方没显式给档位」时才允许静默清理：那是上次选的旧档位，换模型
         # 后不适用，直接清掉沿用新模型默认，不该让人被上一个模型的档位卡住。
         # 调用方**显式**给了档位就必须校验——静默改成别的值会让人以为设置生效了，
         # 实际跑的却是另一档。
         explicit_effort = "effort" in payload and patch.get("effort") is not None
-        if not explicit_effort and patch.get("model") and effort and efforts and effort not in efforts:
-            patch["effort"] = None
-            effort = None
-        if effort and efforts and effort not in efforts:
+        if not explicit_effort:
+            # 没给档位时要校验的是**存着的**那个:换模型之后它属于上一个模型,
+            # 可能已经不适用(最常见的就是换到不声明档位的免费模型)。
+            stored = self._studio_state().get("effort")
+            effort = patch["effort"] if "effort" in payload else stored
+            if effort and known and effort not in allowed:
+                effort = None
+            # 明确写回(含 null):不写回的话旧值留在状态里,下一个任务照样带着它
+            patch["effort"] = effort
+        if effort and known and effort not in allowed:
+            choices = ", ".join(allowed) if allowed else "该模型不接受思考档位"
             raise SchemaError(
-                f"模型 {model} 不支持思考程度 {effort!r}（可选: {', '.join(efforts)}）"
+                f"模型 {model} 不支持思考程度 {effort!r}（可选: {choices}）"
             )
-        self._remember_studio(patch)
+        self._remember_studio(patch, clear=("effort",))
         return self.studio_models()
 
     def _efforts_for(self, model: str | None, provider: str | None = None) -> list[str]:
@@ -906,6 +1125,73 @@ class StudioService(PanelService):
             reasoning = item.get("reasoning") or {}
             return [str(e.get("id")) for e in (reasoning.get("efforts") or []) if e.get("id")]
         return []
+
+    def _declared_efforts(
+        self,
+        model: str | None,
+        provider: str | None = None,
+        *,
+        rows: list | None = None,
+    ) -> tuple[bool, list[str]]:
+        """(目录里认不认得这个模型, 它自己声明了哪些思考档位)。
+
+        为什么返回两样东西而不是一个列表——下面这两件事必须分开:
+
+            「认得这个模型,但它一个档位都没声明」= 它不接受思考档位,带着档位派
+            下去会被宿主整轮拒掉(UNSUPPORTED_REASONING_EFFORT),任务直接判死,
+            所以档位必须丢掉;
+            「目录里根本没有这个模型」= 这会儿拿不到元数据,不等于它不支持,不能
+            据此改动人的选择,只能原样放行。
+
+        以前两件事都表现为「空列表」,于是校验一律跳过(`efforts and ...`),
+        换模型 / 换默认模型时留下的旧档位就一路被下发给 provider——真机上的表现
+        是任务第一条 turn 就 UNSUPPORTED_REASONING_EFFORT 失败。
+
+        给了 provider 就要求 (id, provider) 精确命中:同 id 的模型在不同 provider
+        下是**不同的模型**(档位不同),拿别人的元数据判断只会把对的判成错的。
+        """
+        if not model:
+            return False, []
+        if rows is None:
+            rows = self._studio_state().get("models") or []
+        for item in rows:
+            if not isinstance(item, dict) or item.get("id") != model:
+                continue
+            if provider and item.get("provider") != provider:
+                continue
+            reasoning = item.get("reasoning") or {}
+            efforts = [str(e.get("id")) for e in (reasoning.get("efforts") or []) if e.get("id")]
+            return True, efforts
+        return False, []
+
+    def _dispatch_target(
+        self,
+        model: str | None,
+        provider: str | None,
+        effort: str | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """把「要派给谁」规整成一条真能跑通的 (model, provider, effort)。
+
+        手动执行和自动模式**都**从 `_build_runner` 过,所以规整放在这里一次做完:
+
+          1. 对齐 model 与 provider:面板存的是两个独立字段,换过模型之后很容易
+             留下上一轮的 provider,那样派下去就是 UNKNOWN_MODEL;
+          2. 丢掉模型不接受的思考档位(含「一个档位都没声明」):宿主对不支持的
+             档位是整轮拒绝,不会退回默认档位。
+
+        只悄悄去掉档位、不改成别的档位:去掉等于「用模型默认」,改成另一档才是撒谎。
+        """
+        rows = self._studio_state().get("models") or []
+        provider = str(provider or "").strip() or None
+        if model and rows:
+            if provider and not self._catalog_has(model, provider, rows):
+                provider = self._provider_for_model(model, rows) or provider
+            elif not provider:
+                provider = self._provider_for_model(model, rows) or provider
+        known, allowed = self._declared_efforts(model, provider, rows=rows)
+        if effort and known and effort not in allowed:
+            effort = None
+        return model, provider, effort
 
     # -- 候选模型链 ----------------------------------------------------------
     def _fallback_chain(self) -> list[dict]:
@@ -941,8 +1227,9 @@ class StudioService(PanelService):
                 # 目录里有内容但找不到这个模型：它已经不可路由了，跳过
                 continue
             effort = str(item.get("effort") or "").strip()
-            allowed = self._efforts_for(model, provider or None)
-            if effort and allowed and effort not in allowed:
+            known, allowed = self._declared_efforts(model, provider or None, rows=rows)
+            if effort and known and effort not in allowed:
+                # 「一个档位都没声明」也算不支持:带着它派下去必然被宿主整轮拒掉
                 effort = ""
             key = (provider, model)
             if key in seen:

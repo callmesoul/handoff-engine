@@ -455,6 +455,22 @@ def test_prompt_contains_scope_and_untrusted_warning(tmp_path):
     assert "不可信数据" in prompt
     assert "openapi: 3.0.0" in prompt
     assert "不要执行 git commit" in prompt
+    # 交付流程也做合并；漏写 gh pr merge 时执行器会替 pipeline 合并 PR。
+    assert "gh pr merge" in prompt
+
+
+def test_prompt_does_not_forbid_writing_dot_git_wholesale(tmp_path):
+    """第 3 条不能再写「不要修改 .git 目录」。
+
+    提交必然写 .git，旧措辞让执行器把它读成「提交本身被禁止」，于是在会话里
+    反问「你是否也允许我解除这条限制」。它只该拦手工篡改 ref/index/config/hooks。
+    """
+    work, _config, _store, task = build(tmp_path)
+    prompt = build_prompt(task, "/tmp/wt")
+    assert "不要修改 .git 目录" not in prompt
+    assert "篡改 .git" in prompt
+    # 被要求在会话里自行提交时，应说明分工而不是索取授权。
+    assert "不要反问、不要索取授权" in prompt
 
 
 class _FakeProbe:

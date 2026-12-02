@@ -409,3 +409,68 @@ def test_fallback_logs_say_which_model_was_skipped():
     joined = "\n".join(lines)
     assert "p1/m1 不可用" in joined
     assert "换候选模型 2/2" in joined
+
+
+def test_a_rejected_effort_retries_the_same_model_without_it():
+    """档位被 provider 拒绝时,先按模型默认档位把同一个模型重试一次,再考虑换模型。
+
+    宿主对不支持的档位是**整轮拒绝**(UNSUPPORTED_REASONING_EFFORT),不会退回默认
+    档位;而那多半是目录快照与 provider 实际接受范围不一致,不是模型不可用。
+    自动模式下直接换候选,等于把另一个 provider 的额度白白消耗在一件换档位就能
+    解决的事情上(真机上任务还会直接判死,因为日志里只剩「没有结构化结果」)。
+    """
+    bridge = FakeBridge(
+        [
+            {
+                "phase": "finished",
+                "text": "",
+                "failure": {
+                    "code": "UNSUPPORTED_REASONING_EFFORT",
+                    "message": 'model "m1" does not support reasoning effort "high"',
+                },
+            },
+            {"phase": "finished", "text": COMPLETED},
+        ]
+    )
+    runner = make_runner(
+        bridge, model="m1", effort="high", fallbacks=[{"provider": "p2", "model": "m2"}]
+    )
+    lines: list[str] = []
+    runner.on_event = lines.append
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    # 同一个模型两次:第一带档位,第二次不带;候选模型一次都没动
+    assert [body["model"] for body in bridge.starts] == ["m1", "m1"]
+    assert [body["effort"] for body in bridge.starts] == ["high", None]
+    # 必须开新会话:档位是会话的持久选择,接续旧会话会把 high 带回来
+    assert bridge.starts[1]["reuse_session"] is False
+    assert any("不接受档位" in line for line in lines), lines
+
+
+def test_a_rejected_effort_that_the_default_also_fails_still_moves_to_the_next_model():
+    """去掉档位仍然失败,才算这个模型真的用不了:这时才换候选。"""
+    bridge = FakeBridge(
+        [
+            {
+                "phase": "finished",
+                "text": "",
+                "failure": {"code": "UNSUPPORTED_REASONING_EFFORT", "message": "no"},
+            },
+            {
+                "phase": "finished",
+                "text": "",
+                "failure": {"code": "UNSUPPORTED_REASONING_EFFORT", "message": "no"},
+            },
+            {"phase": "finished", "text": COMPLETED},
+        ]
+    )
+    runner = make_runner(
+        bridge, model="m1", effort="high", fallbacks=[{"provider": "p2", "model": "m2"}]
+    )
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    # 先同一个模型去掉档位重试,仍然不行才换候选:这一次候选才该被消耗
+    assert [body["model"] for body in bridge.starts] == ["m1", "m1", "m2"]
+    assert bridge.starts[2]["effort"] is None

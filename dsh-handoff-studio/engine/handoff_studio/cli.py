@@ -65,6 +65,21 @@ def main(argv: list[str] | None = None) -> int:
     actual_host, actual_port = server.start()
     url = f"http://{actual_host}:{actual_port}"
     print(f"studio 引擎已启动: {url}（root={root}）", file=sys.stderr, flush=True)
+    # 横幅之后、进入空转之前：按落盘的 mode 补起自动循环与唤醒监听。
+    # 放在 banner 之后是因为插件靠这行 stderr 判定引擎就绪；放这里的另一个好处是
+    # 恢复失败（8788 被旧 worker 占着）只影响自动模式，不影响引擎本身可用——
+    # 原因会写进 /api/state 的 wake_listener，面板照样打得开。
+    try:
+        restored = service.resume_saved_mode()
+    except Exception as exc:  # noqa: BLE001 - 恢复失败不能把引擎带崩
+        print(f"恢复自动模式失败: {exc}", file=sys.stderr, flush=True)
+    else:
+        if restored.get("mode") == "auto":
+            wake = restored.get("wake_listener") or {}
+            if wake.get("ok"):
+                print(f"已恢复全自动模式，唤醒监听 {wake.get('url')}", file=sys.stderr, flush=True)
+            else:
+                print(f"全自动模式已恢复，但唤醒监听未启动：{wake.get('reason')}", file=sys.stderr, flush=True)
     try:
         while True:
             time.sleep(3600)

@@ -73,7 +73,24 @@ const OPTIONS = {
       id: "dsh",
       label: "DSH Agent",
       note: "用 DSH 宿主里的模型跑实现",
-      models: [{ id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash", provider: "workbuddy" }],
+      models: [
+        {
+          id: "deepseek-v4.1-flash",
+          name: "DeepSeek-V4.1-Flash",
+          provider: "workbuddy",
+          provider_name: "WorkBuddy",
+          // 真实目录里每一行都带 reasoning:没有它等于「这个模型不接受思考档位」,
+          // 界面上就不再给档位下拉了(见 modelRow / effortsFor)。
+          reasoning: { efforts: [{ id: "low" }, { id: "high" }], defaultEffort: "high" },
+        },
+        {
+          id: "mimo-free",
+          name: "MiMo Free",
+          provider: "token-harbor",
+          provider_name: "Token Harbor",
+          reasoning: {},
+        },
+      ],
       selected_model: "deepseek-v4.1-flash",
       efforts: ["low", "high"],
     },
@@ -641,6 +658,50 @@ test("effortsFor keys on provider so duplicate model ids resolve correctly", () 
 });
 
 /**
+ * 模型不接受思考档位时,界面不能留着上一个模型的档位。
+ *
+ * 实机 bug:换成 token-harbor 的免费模型后,档位控件退回「自由输入」,却带着上一个
+ * 模型留下的 high;提交时照样把 high 发下去,宿主的适配器整轮拒绝
+ * (UNSUPPORTED_REASONING_EFFORT),任务第一条 turn 就判死——而面板上看起来
+ * 是「默认思考」。这里钉住:不渲染任何档位候选,也不把旧值渲染成当前值。
+ */
+test("a model that declares no efforts does not inherit the previous thinking depth", () => {
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "high"],
+        models: [{ id: "mimo-free", name: "MiMo Free", provider: "token-harbor", reasoning: {} }],
+      },
+    ],
+  };
+  const html = renderTestComponent("AutoConfigModal", {
+    options,
+    auto: { executor: "dsh", model: "mimo-free", effort: "high" },
+    mode: "auto",
+    onClose: () => {},
+    onDone: () => {},
+  });
+  assert.ok(html.includes("该模型不支持思考档位"), "the field must say why there is nothing to pick");
+  assert.ok(!html.includes('value="high"'), "a stale effort must not be rendered as the value");
+  assert.ok(html.includes("disabled"), "the control must not pretend to accept an effort");
+});
+
+test("modelRow tells a declared-empty model apart from an unknown one", () => {
+  const { modelRow } = loadModule().__test;
+  const dsh = {
+    models: [
+      { id: "mimo-free", provider: "token-harbor", reasoning: {} },
+      { id: "flash", provider: "workbuddy", reasoning: { efforts: [{ id: "high" }] } },
+    ],
+  };
+  assert.ok(modelRow(dsh, "token-harbor", "mimo-free"), "a known model resolves even with no efforts");
+  assert.equal(modelRow(dsh, null, "nope"), null);
+  assert.equal(modelRow(dsh, "trae", "flash"), null, "provider must match exactly");
+});
+
+/**
  * 完成通知的可见性回归。
  *
  * 实机 bug：面板点「恢复推进」，任务确实被推进到 verified，但前端会话收不到
@@ -737,5 +798,36 @@ test("the notify-status endpoint is polled alongside the task detail", () => {
   assert.ok(
     source.includes("/notify-status"),
     "the drawer's notification section needs /api/tasks/:id/notify-status",
+  );
+});
+
+test("the auto config offers a parallel-task count", () => {
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  // 并行必须能在界面上选，且会真的发出去（引擎侧字段名是 auto.max_parallel）
+  assert.ok(source.includes("max_parallel"), "the config must submit auto.max_parallel");
+  assert.ok(source.includes("并行任务数"), "the config must label the control");
+  // 指定目录模式必须夹回 1：引擎会拒绝并行，界面不该让人以为能配
+  assert.ok(
+    source.includes('isolation === "custom" ? 1 :'),
+    "custom-directory mode must pin parallelism to 1",
+  );
+});
+
+test("the toolbar reports multi-run concurrency", () => {
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  // state.runs 是全部在跑的单；active 只是最近一单
+  assert.ok(source.includes("state.runs"), "the panel must read the full running set");
+  assert.ok(source.includes("并行 "), "the toolbar must show the busy/limit pair");
+});
+
+test("stopping a run names the task so concurrent runs stop independently", () => {
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  assert.ok(
+    source.includes("cancelRun(run.task_id)"),
+    "the banner stop button must pass the task id",
+  );
+  assert.ok(
+    source.includes("cancelRun(item.task_id)"),
+    "the per-run stop button must pass its own task id",
   );
 });

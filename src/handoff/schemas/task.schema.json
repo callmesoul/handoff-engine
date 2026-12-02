@@ -831,6 +831,16 @@
           ],
           "maxLength": 100
         },
+        "conflict_resolution_pending": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["old_head", "new_head", "base_sha"],
+          "properties": {
+            "old_head": { "$ref": "#/$defs/sha" },
+            "new_head": { "$ref": "#/$defs/sha" },
+            "base_sha": { "$ref": "#/$defs/sha" }
+          }
+        },
         "diff_summary": {
           "type": [
             "string",

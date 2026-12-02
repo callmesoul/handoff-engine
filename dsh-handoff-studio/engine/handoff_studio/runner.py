@@ -362,7 +362,7 @@ class DshAgentRunner:
                 line = f"▶ 换候选模型 {index}/{len(chain)}：{self._label(target)}"
                 history.append(line)
                 self._emit(line)
-            outcome, failure, logs = self._run_once(
+            outcome, failure, logs = self._attempt_target(
                 worktree,
                 prompt,
                 task_id=task_id,
@@ -453,6 +453,64 @@ class DshAgentRunner:
         if last_failure and not outcome.ok:
             outcome.failure = last_failure
         return self._finish(outcome, task_id=task_id, attempt=attempt, logs=history)
+
+    def _attempt_target(
+        self,
+        worktree: Path,
+        prompt: str,
+        *,
+        task_id: str,
+        attempt: int,
+        cancel_event,
+        target: dict,
+        deadline: float,
+        allow_resume: bool,
+    ) -> tuple[CodexOutcome, dict | None, list[str]]:
+        """用同一个模型跑一轮;档位不被 provider 接受时丢掉档位再试一次。
+
+        宿主对不支持的思考档位是**整轮拒绝**(UNSUPPORTED_REASONING_EFFORT),
+        不会退回模型默认档位。可这多半不是「模型不可用」,而是「目录里写的档位
+        provider 不认」——目录只是一份快照,provider 的接受范围才是事实。换模型
+        是最后手段,不该为一次档位错配白白消耗一格候选(自动模式下那一格就是
+        另一个 provider 的额度)。
+
+        重试必须开新会话:档位是会话的持久选择,接续旧会话会把它带回来,重试就
+        变成把同一个失败再跑一遍。反正失败的那一轮连一条 assistant 消息都没产出,
+        换新会话不丢任何成果。
+        """
+        outcome, failure, logs = self._run_once(
+            worktree,
+            prompt,
+            task_id=task_id,
+            attempt=attempt,
+            cancel_event=cancel_event,
+            target=target,
+            deadline=deadline,
+            allow_resume=allow_resume,
+        )
+        if not (
+            failure
+            and str(failure.get("code") or "") == "UNSUPPORTED_REASONING_EFFORT"
+            and target.get("effort")
+        ):
+            return outcome, failure, logs
+        line = (
+            f"⚠ {self._label(target)} 不接受档位 {target.get('effort')},"
+            "改用模型默认档位重试同一模型"
+        )
+        logs.append(line)
+        self._emit(line)
+        retry_outcome, retry_failure, retry_logs = self._run_once(
+            worktree,
+            prompt,
+            task_id=task_id,
+            attempt=attempt,
+            cancel_event=cancel_event,
+            target={**target, "effort": None},
+            deadline=deadline,
+            allow_resume=False,
+        )
+        return retry_outcome, retry_failure, logs + retry_logs
 
     def _run_once(
         self,

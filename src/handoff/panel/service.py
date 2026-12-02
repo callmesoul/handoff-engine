@@ -6,8 +6,12 @@
     - 全自动模式：局域网唤醒 + 兜底轮询，按默认执行器端到端跑新任务；
     - 辅助操作：重试、释放租约、触发验收。
 
-单并发：同一时刻只跑一个任务（与原 worker 一致）。面板状态持久化在
-.handoff-run/panel-state.json，不进 Git。
+默认单并发：同一时刻只跑一个任务（与原 worker 一致）。并发能力由子类通过
+`_max_concurrent_runs()` / `_running_runs()` 两个钩子打开（Handoff Studio 在
+隔离 worktree 模式下会打开它）；基类只提供槽位与容量判定，默认容量恒为 1，
+所以原面板的时序与语义一行没变。
+
+面板状态持久化在 .handoff-run/panel-state.json，不进 Git。
 """
 
 from __future__ import annotations
@@ -169,6 +173,10 @@ class ActiveRun:
 
 
 class PanelService:
+    #: 等验收锁的最长时间。并发执行时几单几乎同时交付，后交付的那单要能等到前一单
+    #: 的验收（含部署对齐）结束，而不是被直接跳过、永远停在 deployed。
+    _VERIFY_WAIT_SECONDS = 1800.0
+
     def __init__(
         self,
         root: str | Path,
@@ -191,7 +199,12 @@ class PanelService:
         # 两个入口（验收/恢复推进）并发跑时，后写者拿旧 revision 直接写 verified，
         # 会撞「deployed→verified」非法跳转。面板内所有验收入口共用这把非阻塞互斥锁。
         self._verify_mutex = threading.Lock()
+        # 最近一次执行（面板横幅、打断/续话都按它来）。并发执行时这里只是
+        # 「最近开始的那一单」，全部在跑的 run 另见 _runs。
         self._active: ActiveRun | None = None
+        # 本轮进程内所有执行记录（含已结束的，供面板列「谁在跑」）。容量判定见
+        # _max_concurrent_runs()：基类恒为 1，子类可以放宽。
+        self._runs: list[ActiveRun] = []
         self._deliver: dict | None = None
         self._advance: dict | None = None
         self._auto_stop = threading.Event()
@@ -233,6 +246,36 @@ class PanelService:
         """
         if self.role != "backend":
             raise HandoffError(f"前端面板不支持后端操作: {operation}")
+
+    # -- 并发槽位（子类可放宽） ----------------------------------------------
+    def _max_concurrent_runs(self) -> int:
+        """同一时刻允许跑几个任务。基类恒为 1（与原 worker 一致）。
+
+        只有「每个任务都有自己的工作区」时放宽才是安全的：两个执行器写同一个
+        目录会用后写者的 `git add -A` 把对方的改动一起提交，gate 也就查不出谁改的
+        什么。所以这个判断留给子类（Studio 在隔离 worktree 模式下给 >1，目录模式
+        仍然是 1）。
+        """
+        return 1
+
+    def _running_runs(self) -> list[ActiveRun]:
+        """当前真的在跑的 run（phase == running），按开始顺序。
+
+        `_active` 也算在内：它是「最近一单」，可能由外部直接赋值（测试、旧调用
+        路径），不进 `_runs` 表。漏掉它就会在它还在跑的时候放行第二单。
+        """
+        with self._lock:
+            seen = set()
+            out: list[ActiveRun] = []
+            for run in [*self._runs, self._active]:
+                if run is None or run.phase != "running":
+                    continue
+                key = id(run)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(run)
+            return out
 
     # -- 状态持久化 ----------------------------------------------------------
     def _default_state(self) -> dict:
@@ -304,10 +347,14 @@ class PanelService:
             mode = self._panel_state["mode"]
             auto_cfg = dict(self._panel_state["auto"])
             active = self._active.snapshot() if self._active else None
+            running = [run.snapshot() for run in self._running_runs()]
+            active_task_id = self._active.task_id if self._active is not None else None
         if active is not None:
             active["codex_sandbox_effective"] = (
                 active.get("codex_sandbox") or self.config.codex.sandbox
             )
+        for row in running:
+            row["codex_sandbox_effective"] = row.get("codex_sandbox") or self.config.codex.sandbox
         return {
             "mode": mode,
             "auto": auto_cfg,
@@ -315,6 +362,11 @@ class PanelService:
             "codex_sandbox_default": self.config.codex.sandbox,
             "worker_id": self.config.panel.worker_id,
             "active": active,
+            # 并发执行时的全部在跑记录。单并发下它只有一项（与 active 同一单），
+            # 面板可以只读这一项，不必再判断有没有并发。
+            "runs": running,
+            "active_task_id": active_task_id,
+            "max_concurrent_runs": max(1, int(self._max_concurrent_runs())),
             "deliver": self._deliver,
             "advance": dict(self._advance) if self._advance else None,
             "executors": {name: self._executor_health(name) for name in EXECUTORS},
@@ -476,6 +528,13 @@ class PanelService:
             effort=effort,
             sandbox=sandbox,
         )
+
+    def _conflict_resolver_for(self, runner):
+        """Only specialized panels may supply a tool-free conflict resolver."""
+        return None
+
+    def _conflict_runner_for_advance(self, task):
+        return None
 
     def list_tasks(self, *, status: str | list[str] | None = None) -> list[dict]:
         # 只读快照：轮询不走 git sync（一次 fetch 6 秒，会把面板拖成"点不动"）
@@ -707,9 +766,26 @@ class PanelService:
             )
             extra_instruction = f"{extra_instruction}\n\n{note}" if extra_instruction else note
         with self._lock:
-            if self._active and self._active.phase == "running":
+            capacity = max(1, int(self._max_concurrent_runs()))
+            running = self._running_runs()
+            # 同一个任务不在两份工作区里同时跑：那等于有两个 agent 各改一份，
+            # 后交付的那份会把前一份的结论覆盖掉。
+            for busy in running:
+                if busy.task_id == task_id:
+                    raise ConflictError(
+                        f"已有任务在执行: {task_id}（{busy.executor}），"
+                        "同一任务不会同时跑两份；等它结束或先取消"
+                    )
+            if len(running) >= capacity:
+                first = running[0]
                 raise ConflictError(
-                    f"已有任务在执行: {self._active.task_id}（{self._active.executor}），等它结束或先取消"
+                    f"已有任务在执行: {first.task_id}（{first.executor}），等它结束或先取消"
+                    if capacity == 1
+                    else (
+                        f"已达并发上限 {capacity}：正在执行 "
+                        + "、".join(run.task_id for run in running)
+                        + "，等其中一单结束或先取消"
+                    )
                 )
             cancel = threading.Event()
             # failed 的任务通常还挂着上次的 claim，不清掉一 claim 就撞 lease_lost
@@ -810,8 +886,12 @@ class PanelService:
                 logger=log_fn,
                 cancel_event=cancel,
                 prompt_note=extra_instruction,
+                conflict_sandbox_runner=self._conflict_resolver_for(runner),
             )
             self._active = run
+            # 表里只留在跑的：结束的记录长期堆着没有意义，_active 保留最后一单给横幅用。
+            self._runs[:] = [item for item in self._runs if item.phase == "running"]
+            self._runs.append(run)
             run.thread = threading.Thread(
                 target=self._execute, args=(worker, run), name=f"panel-run-{task_id}", daemon=True
             )
@@ -942,10 +1022,14 @@ class PanelService:
             return
         from ..cli import cmd_deliver
 
-        # 与手动验收/恢复推进共用互斥锁：拿不到说明已有验收在跑，本轮不重复推进
+        # 与手动验收/恢复推进共用互斥锁：拿不到说明已有验收在跑。单并发时本轮
+        # 直接放弃就够（下一轮自动验收会重来）；多单并发时放弃等于让这一单永远
+        # 停在 deployed，所以改成排队等一下——验收锁释放后立刻接手。
         if not self._verify_mutex.acquire(blocking=False):
-            run.logs.append(f"[{_stamp()}] 已有验收在进行，跳过自动验收（避免状态并发跳转）")
-            return
+            run.logs.append(f"[{_stamp()}] 已有验收在进行，排队等它结束…")
+            if not self._verify_mutex.acquire(timeout=self._VERIFY_WAIT_SECONDS):
+                run.logs.append(f"[{_stamp()}] 等验收锁超时，跳过自动验收（避免状态并发跳转）")
+                return
         run.logs.append(f"[{_stamp()}] 交付完成（{status}），自动验收中…")
         args = SimpleNamespace(task_id=task_id, no_push=False)
         buffer = io.StringIO()
@@ -1012,24 +1096,39 @@ class PanelService:
                     return None
         return None
 
-    def cancel(self) -> dict:
+    def cancel(self, task_id: str | None = None) -> dict:
+        """取消执行。给了 task_id 就只取消那一单，否则取消最近的一单。
+
+        并发执行时「停止」必须能指到具体的某一单：一律取消 _active 会把同批里
+        别人那单也一起打断。
+        """
         self._require_backend("cancel")
         with self._lock:
-            run = self._active
+            run = self._pick_run(task_id)
         if run is None or run.phase != "running":
             raise ConflictError("没有正在执行的任务")
         run.cancel_event.set()
         run.logs.append(f"[{_stamp()}] 已请求取消，正在终止执行器进程树…")
         return {"cancelling": run.task_id}
 
-    def steer(self, text: str) -> dict:
+    def _pick_run(self, task_id: str | None) -> ActiveRun | None:
+        """按 task_id 找 run；没给就返回最近一单（与旧行为一致）。"""
+        wanted = (task_id or "").strip()
+        if wanted:
+            for run in reversed(self._runs):
+                if run.task_id == wanted:
+                    return run
+            return None
+        return self._active
+
+    def steer(self, text: str, task_id: str | None = None) -> dict:
         """会话里说话驱动执行：执行中=打断并带话续跑；已结束=直接带话续跑同一会话。"""
         self._require_backend("steer")
         text = (text or "").strip()
         if not text:
             raise SchemaError("干预指令不能为空")
         with self._lock:
-            run = self._active
+            run = self._pick_run(task_id)
             if run is None:
                 raise ConflictError("没有可续跑的会话（先跑一单）")
             if run.phase == "running":
@@ -1446,12 +1545,14 @@ class PanelService:
                 except Exception:  # noqa: BLE001 - 清扫绝不能把自动循环带崩
                     pass
             if mode == "auto":
-                # 串行闸 1：本面板的执行线程还没收尾，等它跑完，本轮绝不挑新任务
-                with self._lock:
-                    active = self._active
-                if active is not None and active.phase == "running":
-                    if active.thread is not None:
-                        active.thread.join()
+                # 串行闸 1：本面板在跑的单子已经占满容量时等一单收尾，本轮绝不超发
+                running = self._running_runs()
+                capacity = max(1, int(self._max_concurrent_runs()))
+                if len(running) >= capacity:
+                    if capacity == 1 and running[0].thread is not None:
+                        running[0].thread.join()
+                    else:
+                        self._wake.wait(timeout=poll)
                     continue
                 # 串行闸 2：仓库里还有别的任务在处理（含常驻 worker 的活），不抢下一单
                 if self._auto_busy_task() is not None:
@@ -1476,11 +1577,14 @@ class PanelService:
                             sandbox=auto_cfg.get("sandbox"),
                             trigger="auto",
                         )
-                        # 单并发：等这一单彻底跑完再取下一单
-                        with self._lock:
-                            active = self._active
-                        if active is not None and active.thread is not None:
-                            active.thread.join()
+                        if capacity == 1:
+                            # 单并发：等这一单彻底跑完再取下一单（旧行为）
+                            with self._lock:
+                                active = self._active
+                            if active is not None and active.thread is not None:
+                                active.thread.join()
+                        # 有多余容量时直接回到循环顶部再挑一单：交付线程不等收尾，
+                        # 下一单可以立刻开工。
                         continue
                     except HandoffError:
                         time.sleep(max(panel.poll_interval_seconds, 2))
@@ -1783,12 +1887,14 @@ class PanelService:
     def auto_advance_sweep(self) -> list[dict]:
         """扫一遍交付链，把能自动推进的任务交给 advance()（后台线程跑）。
 
-        安全阀：执行器运行中不碰（运行收尾自己会验收）；_verify_mutex 被手动
+        安全阀：执行器运行中不碰（运行收尾自己会验收；并发时任意一单在跑都算，
+        否则同一批次里本单收尾的验收会和别的单抢状态）；_verify_mutex 被手动
         验收占用时本轮直接放弃（advance() 内部会抛 Conflict，这里顺势停扫，
         不跟人抢）；每个任务带冷却，失败不会变成重试轰炸。
         """
-        active = self._active
-        if active is not None and active.phase == "running":
+        with self._lock:
+            busy = bool(self._running_runs())
+        if busy:
             return []
         try:
             tasks = self._shared_store.peek_tasks(
@@ -1971,12 +2077,20 @@ class PanelService:
                     status = "merged"
                 else:
                     # 目录模式：改动已直接提交在目标分支（没有 PR / 合并环节）。
+                    # 无改动交付（只读验证类任务）没有自己的提交，交付目标就是基线，
+                    # 已经写在 deployment.target_sha 里；它没有东西可推，也不能因为
+                    # head_sha 为空就判死，否则这类任务永远推进不下去。
+                    no_change_target = (task.get("deployment") or {}).get("target_sha")
                     if not (task.get("result") or {}).get("head_sha"):
-                        raise ExecutionError(
-                            "任务缺少 head_sha（改动尚未提交），无法部署验收；请先在工作目录提交改动"
+                        if not no_change_target:
+                            raise ExecutionError(
+                                "任务缺少 head_sha（改动尚未提交），无法部署验收；请先在工作目录提交改动"
+                            )
+                        steps.append(
+                            f"无改动交付：无 head_sha，跳过推送，按基线 {no_change_target[:12]} 对齐部署"
                         )
                     # delivered 时先补推未推上去的提交；已推送则是 no-op。
-                    if status == "delivered":
+                    elif status == "delivered":
                         self._advance_push(task, steps)
                     args = SimpleNamespace(task_id=task_id, no_push=False)
                     with contextlib.redirect_stderr(io.StringIO()):
@@ -2024,13 +2138,16 @@ class PanelService:
             wait_deployment=False,  # 部署对齐 + 验收统一交给 cmd_deliver
             merge_timeout_seconds=300,
         )
+        repair_runner = self._conflict_runner_for_advance(task)
         worker = Worker(
             self.root,
             self.config,
             options,
             store=self._shared_store,
+            codex=repair_runner,
             host=self._host,
             logger=lambda msg: steps.append(str(msg)[:200]),
+            conflict_sandbox_runner=self._conflict_resolver_for(repair_runner),
         )
         worker._try_auto_merge(task_id, repo)
         return self._store(push=True).get(task_id)["status"] == "merged"

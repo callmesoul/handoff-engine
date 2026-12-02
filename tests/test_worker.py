@@ -68,13 +68,24 @@ def build(tmp_path, *, checks=None, migration=None, host="github"):
     return work, config, backend, store, task
 
 
-def make_worker(work, config, store, backend, *, codex=None, host=None, auto_merge=False):
+def make_worker(
+    work,
+    config,
+    store,
+    backend,
+    *,
+    codex=None,
+    host=None,
+    auto_merge=False,
+    merge_timeout=1800,
+):
     options = WorkerOptions(
         worker_id="w1",
         lease_seconds=900,
         auto_merge=auto_merge,
         heartbeat_interval_seconds=9999,
         poll_interval_seconds=0,
+        merge_timeout_seconds=merge_timeout,
     )
     return Worker(
         work,
@@ -224,14 +235,35 @@ def test_worker_rejects_path_outside_scope(tmp_path):
     assert not any("attempt-1" in b for b in remote_branches.splitlines())
 
 
-def test_worker_rejects_no_changes(tmp_path):
+def test_worker_delivers_no_change_as_noop(tmp_path):
+    """执行器报告完成但无改动：按「无改动交付」走到 delivered，而不是 gate 失败。
+
+    只读验证类任务（冒烟、行为确认、契约核对）本来就不产生改动；
+    判 gate 失败会让这类任务永远进不到 deployed，deliver 连入口都没有。
+    """
     work, config, backend, store, task = build(tmp_path)
     worker = make_worker(work, config, store, backend, codex=FakeCodex(files={}))
     worker.run_once()
     current = store.get(task["id"])
-    assert current["status"] == "failed"
-    assert current["failure"]["stage"] == "gate"
-    assert "没有产生任何改动" in current["failure"]["message"]
+
+    assert current["status"] == "delivered"
+    assert current["failure"] is None
+    # 不造空提交、不推分支、不建 PR
+    assert current["result"]["head_sha"] is None
+    assert current["result"]["pr_number"] is None
+    assert current["result"]["changed_paths"] == []
+    assert current["result"]["branch"] is None
+    # 交付目标取基线，供 deliver 做部署对齐
+    base_sha = current["target"]["base_sha"]
+    assert current["deployment"]["target_sha"] == base_sha
+    # 无改动没有合并提交，不能拿基线冒充 merge_sha
+    assert current["result"]["merge_sha"] is None
+    # 未写 verified：验收仍要 deliver 实跑 checks
+    assert current["status"] != "verified"
+
+    # 分支没有被推上去，远端保持干净
+    remote_branches = git(backend, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    assert not any("attempt-1" in b for b in remote_branches.splitlines())
 
 
 def test_worker_marks_codex_failure(tmp_path):
@@ -287,6 +319,44 @@ def test_auto_merge_records_merge_sha(tmp_path):
     assert current["result"]["merge_sha"] == "b" * 40
     assert current["deployment"]["target_sha"] == "b" * 40
     assert schema.errors_for("task", current) == []
+
+
+def test_a_failing_merge_does_not_kill_a_delivered_task(tmp_path):
+    """合并这一步失败不能把已经交付的任务判死。
+
+    代码推上去了、PR 也建好了，只是合并出错（平台不支持 auto-merge、权限不足、
+    网络抖动）。判死会让人以为「这单没交上去」而重跑一遍，白烧一轮额度；
+    正确的结果是留在 awaiting_merge，等人「恢复推进」。
+    """
+    from handoff.errors import ExecutionError
+
+    work, config, backend, store, task = build(tmp_path)
+
+    class BrokenMergeHost(FakeHost):
+        def enable_auto_merge(self, repo, number, *, method="squash"):
+            raise ExecutionError("Auto-merge is not allowed for this repository")
+
+    host = BrokenMergeHost(merged=True, remotes={"org/api": backend})
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=True)
+
+    worker.run_once()
+    current = store.get(task["id"])
+    # 交付没被撤销，也没有被写成 failed
+    assert current["status"] == "awaiting_merge", current.get("failure")
+    assert current["result"]["pr_number"]
+    assert schema.errors_for("task", current) == []
+
+
+def test_a_merge_that_never_lands_leaves_the_pr_open(tmp_path):
+    """gate 没过 / 平台拒绝时任务停在 awaiting_merge，不写 merged。"""
+    work, config, backend, store, task = build(tmp_path)
+    host = FakeHost(merged=False, remotes={"org/api": backend})
+    worker = make_worker(work, config, store, backend, host=host, auto_merge=True, merge_timeout=0)
+
+    worker.run_once()
+    current = store.get(task["id"])
+    assert current["status"] == "awaiting_merge"
+    assert current["result"]["merge_sha"] is None
 
 
 def test_worker_uses_local_host_from_repo_config(tmp_path):

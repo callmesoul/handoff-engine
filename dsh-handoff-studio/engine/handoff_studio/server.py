@@ -160,7 +160,10 @@ class StudioServer:
                         self._send_json({"ok": True, **owner.service.create_task(payload)})
                         return
                     if path == "/api/runs/cancel":
-                        self._send_json({"ok": True, **owner.service.cancel()})
+                        # 并发执行时面板会带 task_id 指到具体一单；不带就沿用旧语义
+                        # （取消最近开始的那一单）。
+                        task_id = str(payload.get("task_id") or "").strip() or None
+                        self._send_json({"ok": True, **owner.service.cancel(task_id)})
                         return
                     if path == "/api/notify/flush":
                         # 手动把 outbox 里到期的完成通知发一轮；面板在「恢复推进」
@@ -168,7 +171,15 @@ class StudioServer:
                         self._send_json({"ok": True, "flush": owner.service.flush_notifications()})
                         return
                     if path == "/api/runs/steer":
-                        self._send_json({"ok": True, **owner.service.steer(str(payload.get("text") or ""))})
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.steer(
+                                    str(payload.get("text") or ""),
+                                    str(payload.get("task_id") or "").strip() or None,
+                                ),
+                            }
+                        )
                         return
                     if path == "/api/runs/security":
                         self._send_json(

@@ -218,6 +218,25 @@ def test_mode_route_round_trips(live_server):
     assert body["mode"] == "manual"
 
 
+def test_cancel_accepts_a_task_id(live_server):
+    """并行执行时面板要能只停一单：带了 task_id 就必须按它找，找不到要明确报错。"""
+    status, body = call(live_server["port"], "POST", "/api/runs/cancel", {"task_id": "ho-not-running"})
+    # 没有那一单在跑：409 而不是 500，也不是「什么都没发生」
+    assert status == 409
+    assert "没有正在执行的任务" in (body.get("message") or body.get("error") or "")
+
+
+def test_state_exposes_the_concurrency_contract(live_server):
+    status, body = call(live_server["port"], "GET", "/api/state")
+    assert status == 200
+    concurrency = body["concurrency"]
+    assert concurrency["effective"] == 1
+    assert concurrency["limit"] >= 1
+    # 并行执行时这里是全部在跑的单；单并发下就是空表
+    assert isinstance(body["runs"], list)
+    assert body["max_concurrent_runs"] == concurrency["effective"]
+
+
 def test_mode_route_rejects_unknown(live_server):
     status, body = call(live_server["port"], "POST", "/api/mode", {"mode": "turbo"})
     assert status == 400

@@ -10,9 +10,11 @@ import json
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import pytest
+
 
 def _repo_root() -> Path:
     """交接仓根：优先 HANDOFF_ROOT，否则往上找 config/repositories.yaml。"""
@@ -35,6 +37,7 @@ for extra in (str(ENGINE_SRC), str(ENGINE_DIR)):
 
 from handoff.config import Config  # noqa: E402
 from handoff.notification import load_secret  # noqa: E402
+from handoff import notification  # noqa: E402
 from handoff.panel import service as panel_service  # noqa: E402
 import handoff_studio.service as studio  # noqa: E402
 from handoff_studio import secrets_bridge  # noqa: E402
@@ -350,6 +353,126 @@ def test_fallback_chain_clears_an_effort_the_model_does_not_declare(service):
     assert service._fallback_chain()[0]["effort"] is None
 
 
+#: 免费模型常常**一个档位都不声明**（token-harbor 的 `xxx:free` 就是这样）：
+#: 它不是「档位未知」，而是「不接受思考档位」——宿主会以
+#: UNSUPPORTED_REASONING_EFFORT 整轮拒绝。这条链必须能表达这种模型。
+CATALOG_WITH_FREE = {
+    "groups": [
+        {
+            "id": "p1",
+            "name": "Provider One",
+            "models": [{"id": "m1", "reasoning": {"efforts": [{"id": "low"}, {"id": "high"}]}}],
+        },
+        {
+            "id": "harbor",
+            "name": "Harbor",
+            "models": [{"id": "m-free"}],
+        },
+    ]
+}
+
+
+def test_select_model_clears_a_stale_effort_when_the_model_declares_none(service):
+    """换到不声明档位的模型时，上一个模型的档位不能跟着换过去。"""
+    service.remember_catalog(CATALOG_WITH_FREE)
+    service.select_model({"provider": "p1", "model": "m1", "effort": "high"})
+    picked = service.select_model({"provider": "harbor", "model": "m-free"})
+    assert picked["model"] == "m-free"
+    assert picked["effort"] is None
+
+
+def test_select_model_rejects_an_explicit_effort_on_a_model_that_declares_none(service):
+    """显式给了档位就必须说「不支持」：静默改成别的值会让人以为设置生效了。"""
+    service.remember_catalog(CATALOG_WITH_FREE)
+    with pytest.raises(Exception) as exc:
+        service.select_model({"provider": "harbor", "model": "m-free", "effort": "high"})
+    assert "不支持思考程度" in str(exc.value)
+
+
+def test_remember_catalog_drops_an_effort_the_model_no_longer_declares(service):
+    """目录更新后旧档位可能已经不适用：留着，下一轮就会被 provider 整轮拒掉。"""
+    service.remember_catalog(
+        {
+            "groups": [
+                {
+                    "id": "p1",
+                    "name": "P1",
+                    "models": [
+                        {"id": "m1", "reasoning": {"efforts": [{"id": "low"}, {"id": "max"}]}}
+                    ],
+                }
+            ]
+        }
+    )
+    service.select_model({"provider": "p1", "model": "m1", "effort": "max"})
+    assert service.studio_models()["effort"] == "max"
+
+    service.remember_catalog(
+        {
+            "groups": [
+                {
+                    "id": "p1",
+                    "name": "P1",
+                    "models": [{"id": "m1", "reasoning": {"efforts": [{"id": "low"}]}}],
+                }
+            ]
+        }
+    )
+    assert service.studio_models()["effort"] is None
+
+
+def test_remember_catalog_drops_an_effort_when_the_model_stops_declaring_any(service):
+    service.remember_catalog(
+        {
+            "groups": [
+                {"id": "p1", "name": "P1", "models": [{"id": "m1", "reasoning": {"efforts": [{"id": "high"}]}}]}
+            ]
+        }
+    )
+    service.select_model({"provider": "p1", "model": "m1", "effort": "high"})
+    service.remember_catalog({"groups": [{"id": "p1", "name": "P1", "models": [{"id": "m1"}]}]})
+    assert service.studio_models()["effort"] is None
+
+
+def test_fallback_chain_clears_an_effort_for_a_model_that_declares_none(service):
+    service.remember_catalog(CATALOG_WITH_FREE)
+    service.set_mode(
+        {
+            "mode": "manual",
+            "auto": {"fallback_models": [{"provider": "harbor", "model": "m-free", "effort": "high"}]},
+        }
+    )
+    assert service._fallback_chain()[0]["effort"] is None
+
+
+def test_the_runner_never_gets_an_effort_the_model_does_not_declare(service):
+    """真机 bug 的复现：面板上换成不声明档位的免费模型，旧档位 high 仍被派下去，
+    宿主第一条 turn 就 UNSUPPORTED_REASONING_EFFORT，一单任务直接判死。
+    执行器构造是手动执行与自动模式的唯一汇合点，所以这条规则钉在这里。
+    """
+    service.remember_catalog(CATALOG_WITH_FREE)
+    service._pending.provider = "harbor"
+    runner = service._build_runner("dsh", model="m-free", effort="high")
+    assert runner.model == "m-free"
+    assert runner.effort is None
+    assert runner.model_chain()[0]["effort"] is None
+
+
+def test_the_runner_gets_the_provider_the_model_actually_belongs_to(service):
+    """provider 与 model 对不上时按目录纠正：别把对的模型派到错的 provider 上。"""
+    service.remember_catalog(CATALOG_WITH_FREE)
+    runner = service._build_runner("dsh", model="m-free", effort=None)
+    assert runner.provider == "harbor"
+
+
+def test_an_unknown_model_keeps_the_effort(service):
+    """目录里查不到 ≠ 不支持：拿不到元数据时不能改动用户的选择。"""
+    service.remember_catalog(CATALOG_WITH_FREE)
+    service._pending.provider = "p9"
+    runner = service._build_runner("dsh", model="not-in-catalog", effort="high")
+    assert runner.effort == "high"
+
+
 def test_fallback_chain_is_deduped(service):
     service.remember_catalog(CATALOG)
     service.set_mode(
@@ -439,7 +562,7 @@ def test_the_runner_is_built_with_the_fallback_chain(service, monkeypatch):
             },
         }
     )
-    service._pending_provider = "p1"
+    service._pending.provider = "p1"
     # 自动模式会把这些作为 run_task 参数传下来（父类 _auto_loop 就是这么做的）
     runner = service._build_runner("dsh", model="m1", effort=None)
     assert runner.model == "m1"
@@ -565,10 +688,10 @@ def test_endpoint_with_wrong_version_falls_back(monkeypatch, tmp_path):
 
 
 # -- 通知密钥发现 ------------------------------------------------------------
+# -- 通知密钥发现 ----------------------------------------------------------
 # 实机 bug：studio 引擎是 DSH 插件 spawn 的，不继承 run-panel.ps1 注入的
 # HANDOFF_NOTIFY_SECRET，于是每次用到通知都报「密钥缺失或少于 32 字节」——
 # 密钥其实好好躺在 secrets/notify-secret.txt 里。这组测试锁住按文件发现这条路。
-
 LONG_SECRET = "a1" * 32  # 64 个十六进制字符 = 32 字节随机值的十六进制编码
 
 
@@ -673,3 +796,319 @@ def test_second_engine_cannot_bind_the_same_port(store_root: Path, monkeypatch):
             second.start()
     finally:
         first.stop()
+
+
+# -- 重启后恢复自动模式 ------------------------------------------------------
+# 实机 bug：引擎是插件 spawn 的，命令行没有 `--mode`，构造时也不调 set_mode；
+# 而父类**只有** set_mode 会调 _ensure_auto_loop()。于是重启后状态文件里写着
+# `mode: auto`，自动线程和 8788 唤醒监听却都不存在，面板上「全自动」亮着、
+# 端口是黑的，人必须手动切走再切回才把它拽起来。
+
+def _auto_service(store_root: Path, monkeypatch, *, port: int = 0):
+    """构造一个服务，并把唤醒监听指到临时端口（不碰真实 8788）。
+
+    唤醒监听启动第一件事就是读通知密钥（`WakeServer.__post_init__`），所以先按本机
+    布局在 store 的上一级放一份 secrets/notify-secret.txt；否则测试只会测到
+    「密钥缺失，测不到端口有没有绑上」。
+    """
+    _clear_secret_env(monkeypatch)
+    secrets = store_root.parent / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "notify-secret.txt").write_text(LONG_SECRET, encoding="utf-8")
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    config = Config.load(store_root)
+    # NotificationConfig 是 frozen dataclass：测试不想占真实 8788，改 0 = 系统分配
+    object.__setattr__(config.notifications, "listen_port", port)
+    object.__setattr__(config.notifications, "listen_host", "127.0.0.1")
+    return studio.StudioService(store_root, config)
+
+
+def _save_auto_mode(store_root: Path, monkeypatch) -> None:
+    first = _auto_service(store_root, monkeypatch)
+    try:
+        first.set_mode({"mode": "auto"})
+    finally:
+        first.shutdown()
+
+
+def test_restart_does_not_start_the_auto_loop_by_itself(store_root, monkeypatch):
+    """先钉住故障本身：光有落盘的 auto，构造完是没有自动线程、没有监听的。"""
+    _save_auto_mode(store_root, monkeypatch)
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        assert service.state()["mode"] == "auto"
+        assert service._auto_thread is None
+        assert service.state()["wake_listener"]["ok"] is False
+    finally:
+        service.shutdown()
+
+
+def test_resume_saved_mode_starts_the_auto_loop_and_the_wake_listener(store_root, monkeypatch):
+    """恢复后自动线程在跑，8788 那类监听真的 bind 上了。"""
+    _save_auto_mode(store_root, monkeypatch)
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        state = service.resume_saved_mode()
+        assert state["mode"] == "auto"
+        assert service._auto_thread is not None and service._auto_thread.is_alive()
+        wake = state["wake_listener"]
+        assert wake["ok"] is True, wake
+        assert wake["url"].endswith(notification.WAKE_PATH)
+        # 端口是真的绑上了，不是只改了个状态字段
+        assert service._wake_server is not None
+    finally:
+        service.shutdown()
+    assert service._wake_server is None
+
+
+def test_resume_keeps_the_stored_auto_config(store_root, monkeypatch):
+    """恢复不能顺手把自动配置改回默认值。"""
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    first = _auto_service(store_root, monkeypatch)
+    try:
+        first.set_mode(
+            {
+                "mode": "auto",
+                "auto": {"model": "m1", "effort": "high", "auto_merge": False},
+            }
+        )
+    finally:
+        first.shutdown()
+
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        auto = service.resume_saved_mode()["auto"]
+        assert auto["model"] == "m1"
+        assert auto["effort"] == "high"
+        assert auto["auto_merge"] is False
+    finally:
+        service.shutdown()
+
+
+def test_resume_is_idempotent(store_root, monkeypatch):
+    """重复恢复不能起第二条自动线程（两条会同时认领任务）。"""
+    _save_auto_mode(store_root, monkeypatch)
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        service.resume_saved_mode()
+        first_thread = service._auto_thread
+        first_server = service._wake_server
+        service.resume_saved_mode()
+        assert service._auto_thread is first_thread
+        assert service._wake_server is first_server
+    finally:
+        service.shutdown()
+
+
+def test_resume_does_nothing_in_manual_mode(store_root, monkeypatch):
+    """手动模式保持原样：不起自动线程，也不占端口。"""
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        assert service.state()["mode"] == "manual"
+        state = service.resume_saved_mode()
+        assert state["mode"] == "manual"
+        assert service._auto_thread is None
+        assert service._wake_server is None
+        assert "手动模式" in state["wake_listener"]["reason"]
+    finally:
+        service.shutdown()
+
+
+def test_pending_auto_mode_does_not_claim_manual_mode(store_root, monkeypatch):
+    """重启后还没恢复的那一小段，不要谎报「未启动（手动模式）」。"""
+    _save_auto_mode(store_root, monkeypatch)
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        reason = service.state()["wake_listener"]["reason"]
+        assert "手动模式" not in reason
+        assert "重启后尚未启动" in reason
+    finally:
+        service.shutdown()
+
+
+# -- 并行执行 ----------------------------------------------------------------
+def test_parallel_defaults_to_one(service):
+    """默认单并发：旧行为一行没变，并行要人显式打开。"""
+    assert service._parallel_requested() == 1
+    assert service._max_concurrent_runs() == 1
+    assert service.state()["concurrency"]["effective"] == 1
+
+
+def test_parallel_is_enabled_only_for_isolated_worktrees(service):
+    """隔离 worktree 才能并行；指定目录模式必须串行。
+
+    两个执行器写同一个目录时，后交付的那个 `git add -A` 会把对方的改动一起提交，
+    路径 gate 也就查不出谁改了什么——所以「配了 3 并行」在目录模式下必须夹回 1。
+    """
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 3}})
+    # 默认（work_dir 为空）= 隔离 worktree → 并行真的生效
+    assert service._max_concurrent_runs() == 3
+
+    service.set_mode({"mode": "manual", "auto": {"work_dir": "D:/project/api"}})
+    assert service._max_concurrent_runs() == 1
+    note = service.state()["concurrency"]["note"]
+    assert "串行" in note
+
+
+def test_parallel_is_capped(service):
+    """再大的配置也夹到硬顶，不能靠一个数字把本机拖死。"""
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 99}})
+    assert service._parallel_requested() == service.MAX_PARALLEL_LIMIT
+
+
+def test_a_task_running_in_a_direct_directory_blocks_parallelism(service):
+    """手动执行可以单独指定目录：那种单在跑时不能再派并行任务。
+
+    判据看运行记录里的 work_dir，不看配置——手动执行带 work_dir 时配置里
+    仍然是「隔离 worktree」，这时放行第二单会让两单写同一个目录。
+    """
+    from handoff.panel.service import ActiveRun
+    from handoff.timeutil import iso
+
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 4}})
+    assert service._max_concurrent_runs() == 4
+
+    run = ActiveRun(
+        task_id="ho-direct",
+        executor="dsh",
+        trigger="manual",
+        started_at=iso(),
+        cancel_event=threading.Event(),
+        work_dir="D:/project/api",
+    )
+    service._runs.append(run)
+    try:
+        assert service._max_concurrent_runs() == 1
+        assert "指定目录" in service.state()["concurrency"]["note"]
+    finally:
+        service._runs.remove(run)
+
+
+def test_an_isolated_run_does_not_block_parallelism(service):
+    """隔离 worktree 的单不占用「共享目录」这条限制。"""
+    from handoff.panel.service import ActiveRun
+    from handoff.timeutil import iso
+
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 3}})
+    run = ActiveRun(
+        task_id="ho-isolated",
+        executor="dsh",
+        trigger="auto",
+        started_at=iso(),
+        cancel_event=threading.Event(),
+    )
+    service._runs.append(run)
+    try:
+        assert service._max_concurrent_runs() == 3
+    finally:
+        service._runs.remove(run)
+
+
+def test_own_running_task_does_not_block_the_auto_busy_gate(service, monkeypatch):
+    """并发关键回归：本面板自己正在跑的单不能再把自动派单闸死。
+
+    capacity 明明是 3，但父类的 `_auto_busy_task()` 把所有新鲜心跳的 in_progress
+    都当作「有人在处理」。并发模式下第一单刚认领就带心跳，第二单会被那个闸拦下，
+    于是永远只跑 1 个。studio 覆盖后必须排除自己 `_runs` 里的单。
+    """
+    from handoff.panel.service import ActiveRun
+    from handoff.timeutil import iso
+
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 3}})
+    run = ActiveRun(
+        task_id="ho-own",
+        executor="dsh",
+        trigger="auto",
+        started_at=iso(),
+        cancel_event=threading.Event(),
+    )
+    service._runs.append(run)
+
+    class FakeStore:
+        def __init__(self, tasks):
+            self.tasks = tasks
+
+        def peek_tasks(self, status=None):
+            return self.tasks
+
+    try:
+        # 只有自己这一单在跑：不能阻塞
+        monkeypatch.setattr(
+            service,
+            "_store",
+            lambda: FakeStore([{
+                "id": "ho-own",
+                "status": "in_progress",
+                "claim": {"worker_id": service.config.panel.worker_id, "heartbeat_at": iso()},
+            }]),
+        )
+        assert service._auto_busy_task() is None
+
+        # 外面常驻 worker 还占着一单：仍然要阻塞（不能把这套保护一起丢掉）
+        monkeypatch.setattr(
+            service,
+            "_store",
+            lambda: FakeStore([
+                {"id": "ho-own", "status": "in_progress",
+                 "claim": {"worker_id": service.config.panel.worker_id, "heartbeat_at": iso()}},
+                {"id": "ho-external", "status": "in_progress",
+                 "claim": {"worker_id": "another-worker", "heartbeat_at": iso()}},
+            ]),
+        )
+        assert service._auto_busy_task() == "ho-external"
+    finally:
+        service._runs.remove(run)
+
+
+def test_set_mode_rejects_a_bad_parallel_value(service):
+    """0 / 负数 / 非整数是写错了：明确拒绝，别静默当成 1。"""
+    for bad in (0, -1, "many"):
+        with pytest.raises(Exception) as exc:
+            service.set_mode({"mode": "manual", "auto": {"max_parallel": bad}})
+        assert "max_parallel" in str(exc.value)
+
+
+def test_parallel_survives_a_restart(store_root, monkeypatch):
+    """父类只合并它认识的 auto 键，不补回来重启后就退回 1 了。"""
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    config = Config.load(store_root)
+    first = studio.StudioService(store_root, config)
+    try:
+        first.set_mode({"mode": "manual", "auto": {"max_parallel": 4}})
+    finally:
+        first.shutdown()
+
+    second = studio.StudioService(store_root, config)
+    try:
+        assert second.state()["auto"]["max_parallel"] == 4
+        assert second._max_concurrent_runs() == 4
+    finally:
+        second.shutdown()
+
+
+def test_state_reports_the_concurrency_contract(service):
+    """面板顶栏据此显示「几并发 / 为什么不是更多」。"""
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 2}})
+    concurrency = service.state()["concurrency"]
+    assert concurrency["requested"] == 2
+    assert concurrency["effective"] == 2
+    assert concurrency["limit"] == service.MAX_PARALLEL_LIMIT
+    assert concurrency["note"]
+
+
+def test_a_bad_parallel_value_on_disk_does_not_break_startup(store_root, monkeypatch):
+    """手改坏的 max_parallel 不能让服务起不来：退回 1。"""
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    state_path = store_root / ".handoff-run" / "studio-state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps({"mode": "manual", "auto": {"executor": "dsh", "max_parallel": "lots"}}),
+        encoding="utf-8",
+    )
+    service = studio.StudioService(store_root, Config.load(store_root))
+    try:
+        assert service.state()["auto"]["max_parallel"] == 1
+        assert service._max_concurrent_runs() == 1
+    finally:
+        service.shutdown()
+
