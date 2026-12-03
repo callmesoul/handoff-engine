@@ -16,8 +16,18 @@ from handoff.config import Config
 from handoff.deploy import wait_for_deployment
 from handoff.errors import TransportError
 from handoff.http_client import HttpClient
+from handoff.secrets import write_task_secret
 from handoff.store import TaskStore
-from handoff.verifier import Verifier, _display_url, _schema_props, _substitute, diff_specs, jsonpath_get
+from handoff.verifier import (
+    Verifier,
+    _display_url,
+    _redact_required_secrets,
+    _resolve_env,
+    _schema_props,
+    _substitute,
+    diff_specs,
+    jsonpath_get,
+)
 from helpers import git, make_bare_remote, make_store_repo, make_task, repo_entry, write_config
 
 OPENAPI_EXPECTED = {
@@ -452,6 +462,34 @@ def test_suite_gets_only_declared_secret_and_redacts_output(tmp_path, http_base,
     assert "[REDACTED_SECRET]" in results[0].output
     assert "parent-absent" in results[0].output
     assert "must-not-reach-suite" not in results[0].output
+
+
+def test_verifier_resolves_and_redacts_secret_for_current_task(tmp_path, monkeypatch):
+    work, config, _store, task_a = build(tmp_path)
+    task_a["required_secrets"] = [{
+        "ref": "shared-token",
+        "env": "SUITE_TOKEN",
+        "same_value": True,
+    }]
+    task_b = json.loads(json.dumps(task_a))
+    task_b["id"] = ids.task_id()
+    monkeypatch.delenv("SUITE_TOKEN", raising=False)
+    write_task_secret(config, task_a["id"], "shared-token", "task-a-secret")
+    write_task_secret(config, task_b["id"], "shared-token", "task-b-secret")
+
+    assert _resolve_env("SUITE_TOKEN", config, task_a) == "task-a-secret"
+    assert _resolve_env("SUITE_TOKEN", config, task_b) == "task-b-secret"
+    assert _substitute("Bearer {env:SUITE_TOKEN}", "", config, task_a) == (
+        "Bearer task-a-secret"
+    )
+    redacted_a = _redact_required_secrets(
+        "task-a-secret / task-b-secret", config, task_a
+    )
+    redacted_b = _redact_required_secrets(
+        "task-a-secret / task-b-secret", config, task_b
+    )
+    assert redacted_a == "[REDACTED_SECRET] / task-b-secret"
+    assert redacted_b == "task-a-secret / [REDACTED_SECRET]"
 
 
 def test_secret_redaction_happens_before_truncation_and_escaping(tmp_path):

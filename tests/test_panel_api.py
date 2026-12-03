@@ -20,6 +20,7 @@ from handoff.errors import ExecutionError, HandoffError, SchemaError
 from handoff.deploy import CommitAncestry
 from handoff.panel.server import PanelServer
 from handoff.panel.service import PanelService
+from handoff.secrets import task_secret_path
 from handoff.store import Actor, TaskStore
 from helpers import FakeHost, git, make_bare_remote, make_store_repo, make_task, repo_entry, write_config
 
@@ -199,10 +200,10 @@ def _post(url, payload=None):
 
 def _create_secret_task(env, *, ref="panel-task-token", env_name="PANEL_TASK_TOKEN"):
     """Create a schema-valid task whose HTTP acceptance consumes one declared secret."""
-    secret_path = env.work / ".handoff-run" / "panel-secrets" / ref
+    template_path = env.work / ".handoff-run" / "panel-secrets" / ref
     env.config.secrets = replace(
         env.config.secrets,
-        refs={**env.config.secrets.refs, ref: str(secret_path)},
+        refs={**env.config.secrets.refs, ref: str(template_path)},
         bindings={**env.config.secrets.bindings, env_name: ref},
         provision_push=True,
     )
@@ -220,7 +221,7 @@ def _create_secret_task(env, *, ref="panel-task-token", env_name="PANEL_TASK_TOK
     )
     task["required_secrets"] = [{"ref": ref, "env": env_name, "same_value": True}]
     env.store.create(task)
-    return task, secret_path
+    return task, task_secret_path(env.config, task["id"], ref)
 
 
 def _wait_run_done(service, timeout=60):
@@ -440,13 +441,15 @@ def test_update_task_secrets_writes_both_sides_then_confirms(
     secret_path.write_text("old-value", encoding="utf-8")
     calls = []
 
-    def provision(root, config, requirements):
-        calls.append(("provision", requirements))
+    def provision(root, config, requirements, *, task_id):
+        calls.append(("provision", requirements, task_id))
+        assert task_id == task["id"]
         assert secret_path.read_text(encoding="utf-8") == "new-super-secret"
         return {"status": "written", "request_id": "provision-1", "written": ["panel-task-token"]}
 
-    def preflight(root, config, requirements):
-        calls.append(("preflight", requirements))
+    def preflight(root, config, requirements, *, task_id):
+        calls.append(("preflight", requirements, task_id))
+        assert task_id == task["id"]
         assert secret_path.read_text(encoding="utf-8") == "new-super-secret"
         return {"status": "passed", "request_id": "preflight-1", "checked": requirements}
 
@@ -461,7 +464,10 @@ def test_update_task_secrets_writes_both_sides_then_confirms(
         }]
     })
 
-    assert [name for name, _requirements in calls] == ["provision", "preflight"]
+    assert [name for name, _requirements, _task_id in calls] == [
+        "provision",
+        "preflight",
+    ]
     assert secret_path.read_text(encoding="utf-8") == "new-super-secret"
     assert result["status"] == "updated"
     assert result["frontend"] == {"status": "written"}
@@ -469,6 +475,51 @@ def test_update_task_secrets_writes_both_sides_then_confirms(
     rendered = json.dumps(result, ensure_ascii=False)
     assert "new-super-secret" not in rendered
     assert str(secret_path) not in rendered
+
+
+def test_update_task_secrets_isolates_same_reference_between_tasks(
+    frontend_env, env, monkeypatch
+):
+    monkeypatch.delenv("PANEL_TASK_TOKEN", raising=False)
+    task_a, path_a = _create_secret_task(env)
+    task_b, path_b = _create_secret_task(env)
+    seen_task_ids = []
+
+    def provision(root, config, requirements, *, task_id):
+        seen_task_ids.append(("provision", task_id))
+        return {"status": "written", "written": ["panel-task-token"]}
+
+    def preflight(root, config, requirements, *, task_id):
+        seen_task_ids.append(("preflight", task_id))
+        return {"status": "passed", "checked": requirements}
+
+    monkeypatch.setattr("handoff.panel.service.notification.provision_secrets", provision)
+    monkeypatch.setattr("handoff.panel.service.notification.preflight_secrets", preflight)
+
+    frontend_env.service.update_task_secrets(task_a["id"], {
+        "secrets": [{
+            "ref": "panel-task-token",
+            "env": "PANEL_TASK_TOKEN",
+            "value": "task-a-value",
+        }]
+    })
+    frontend_env.service.update_task_secrets(task_b["id"], {
+        "secrets": [{
+            "ref": "panel-task-token",
+            "env": "PANEL_TASK_TOKEN",
+            "value": "task-b-value",
+        }]
+    })
+
+    assert path_a != path_b
+    assert path_a.read_text(encoding="utf-8") == "task-a-value"
+    assert path_b.read_text(encoding="utf-8") == "task-b-value"
+    assert seen_task_ids == [
+        ("provision", task_a["id"]),
+        ("preflight", task_a["id"]),
+        ("provision", task_b["id"]),
+        ("preflight", task_b["id"]),
+    ]
 
 
 def test_update_task_secrets_rolls_back_frontend_when_provision_fails(
@@ -479,7 +530,8 @@ def test_update_task_secrets_rolls_back_frontend_when_provision_fails(
     secret_path.parent.mkdir(parents=True, exist_ok=True)
     secret_path.write_text("old-value", encoding="utf-8")
 
-    def fail_provision(root, config, requirements):
+    def fail_provision(root, config, requirements, *, task_id):
+        assert task_id == task["id"]
         assert secret_path.read_text(encoding="utf-8") == "rejected-value"
         raise ExecutionError("后端明确拒绝")
 
@@ -506,12 +558,15 @@ def test_update_task_secrets_never_reports_success_when_final_preflight_fails(
     secret_path.write_text("old-value", encoding="utf-8")
     monkeypatch.setattr(
         "handoff.panel.service.notification.provision_secrets",
-        lambda root, config, requirements: {
-            "status": "written", "request_id": "provision-1", "written": ["panel-task-token"]
+        lambda root, config, requirements, *, task_id: {
+            "status": "written",
+            "request_id": "provision-1",
+            "written": ["panel-task-token"],
         },
     )
 
-    def fail_preflight(root, config, requirements):
+    def fail_preflight(root, config, requirements, *, task_id):
+        assert task_id == task["id"]
         raise ExecutionError("后端同值确认失败")
 
     monkeypatch.setattr("handoff.panel.service.notification.preflight_secrets", fail_preflight)
@@ -557,7 +612,7 @@ def test_update_task_secrets_rejects_non_file_target(frontend_env, env):
         })
 
 
-def test_update_task_secrets_requires_declared_tuple_and_effective_file_value(
+def test_update_task_secrets_requires_declared_tuple_and_task_value_wins_over_env(
     frontend_env, env, monkeypatch
 ):
     monkeypatch.delenv("PANEL_TASK_TOKEN", raising=False)
@@ -574,16 +629,29 @@ def test_update_task_secrets_requires_declared_tuple_and_effective_file_value(
         })
     assert not secret_path.exists()
 
-    monkeypatch.setenv("PANEL_TASK_TOKEN", "environment-wins")
-    with pytest.raises(ExecutionError, match="环境变量覆盖"):
-        frontend_env.service.update_task_secrets(task["id"], {
-            "secrets": [{
-                "ref": "panel-task-token",
-                "env": "PANEL_TASK_TOKEN",
-                "value": "file-value",
-            }]
-        })
-    assert not secret_path.exists()
+    monkeypatch.setenv("PANEL_TASK_TOKEN", "environment-value")
+    monkeypatch.setattr(
+        "handoff.panel.service.notification.provision_secrets",
+        lambda root, config, requirements, *, task_id: {
+            "status": "written",
+            "written": ["panel-task-token"],
+        },
+    )
+    monkeypatch.setattr(
+        "handoff.panel.service.notification.preflight_secrets",
+        lambda root, config, requirements, *, task_id: {
+            "status": "passed",
+            "checked": requirements,
+        },
+    )
+    frontend_env.service.update_task_secrets(task["id"], {
+        "secrets": [{
+            "ref": "panel-task-token",
+            "env": "PANEL_TASK_TOKEN",
+            "value": "file-value",
+        }]
+    })
+    assert secret_path.read_text(encoding="utf-8") == "file-value"
 
 
 # -- 手动执行 ---------------------------------------------------------------

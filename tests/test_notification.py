@@ -13,9 +13,13 @@ import pytest
 from handoff import notification
 from handoff.config import NotificationConfig, SecretsConfig
 from handoff.errors import ConfigError, ExecutionError, SchemaError
+from handoff.secrets import task_secret_path
+from handoff.verifier import _substitute, _validate_secret_sink
 
 
 SECRET = "test-secret-that-is-at-least-32-bytes-long"
+TASK_A = "ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0S"
+TASK_B = "ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0T"
 
 
 def config(tmp_path, **overrides):
@@ -110,13 +114,24 @@ def test_secret_preflight_checks_both_sides_and_same_value(tmp_path, monkeypatch
         requirement = [{
             "ref": "saas-session", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True
         }]
-        result = notification.preflight_secrets(frontend_root, sender, requirement)
+        result = notification.preflight_secrets(
+            frontend_root, sender, requirement, task_id=TASK_A
+        )
 
         assert result["status"] == "passed"
         assert result["checked"] == requirement
         assert isinstance(result["request_id"], str)
         assert not wake.is_set()
         assert server.inbox.count() == 0
+
+        frontend_secret.write_text("new-template", encoding="utf-8")
+        backend_secret.write_text("new-template", encoding="utf-8")
+        assert notification.preflight_secrets(
+            frontend_root, sender, requirement, task_id=TASK_B
+        )["status"] == "passed"
+        for cfg in (sender._app_config, receiver._app_config):
+            assert task_secret_path(cfg, TASK_A, "saas-session").read_text() == "shared-cookie"
+            assert task_secret_path(cfg, TASK_B, "saas-session").read_text() == "new-template"
     finally:
         server.stop()
 
@@ -141,9 +156,12 @@ def test_secret_preflight_rejects_secret_missing_on_backend(tmp_path, monkeypatc
         sender = replace(config(frontend_root), url=f"http://{host}:{port}{notification.WAKE_PATH}")
         _bind_secret_refs(sender, frontend_root, {"ref": frontend_secret}, {"SAAS_TEST_SESSION_COOKIE": "ref"})
         with pytest.raises(ExecutionError, match="后端缺少"):
-            notification.preflight_secrets(frontend_root, sender, [
-                {"ref": "ref", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True}
-            ])
+            notification.preflight_secrets(
+                frontend_root,
+                sender,
+                [{"ref": "ref", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True}],
+                task_id=TASK_A,
+            )
     finally:
         server.stop()
 
@@ -170,9 +188,12 @@ def test_secret_preflight_rejects_remote_mismatch_without_leaking_values(tmp_pat
         sender = replace(config(frontend_root), url=f"http://{host}:{port}{notification.WAKE_PATH}")
         _bind_secret_refs(sender, frontend_root, {"ref": frontend_secret}, {"SAAS_TEST_SESSION_COOKIE": "ref"})
         with pytest.raises(ExecutionError) as excinfo:
-            notification.preflight_secrets(frontend_root, sender, [
-                {"ref": "ref", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True}
-            ])
+            notification.preflight_secrets(
+                frontend_root,
+                sender,
+                [{"ref": "ref", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True}],
+                task_id=TASK_A,
+            )
         message = str(excinfo.value)
         assert "值不一致" in message
         assert "frontend-canary" not in message
@@ -221,23 +242,119 @@ def test_secret_provision_writes_backend_file_then_preflight_passes(tmp_path, mo
         }]
 
         # 后端此刻没有该 secret：provision 把它经签名通道加密推送过去。
-        result = notification.provision_secrets(frontend_root, sender, requirement)
+        result = notification.provision_secrets(
+            frontend_root, sender, requirement, task_id=TASK_A
+        )
         assert result["status"] == "written"
         assert result["written"] == ["saas-session"]
         assert not wake.is_set()
         assert server.inbox.count() == 0
 
-        written = backend_root / ".handoff-run" / "secrets" / "saas-session"
+        written = task_secret_path(receiver._app_config, TASK_A, "saas-session")
         assert written.is_file()
         # resolver 读取时会去掉末尾换行，写入的是规范化后的值。
         assert written.read_text(encoding="utf-8") == "shared-cookie"
-        assert (backend_root / ".handoff-run" / "secrets" / "refs.json").is_file()
+        assert not (backend_root / ".handoff-run" / "secrets" / "refs.json").exists()
 
-        # 后端 resolver 已即时看到新 ref/binding，随后的 preflight 直接通过。
-        pre = notification.preflight_secrets(frontend_root, sender, requirement)
+        # 后端只读取本任务快照，随后的 preflight 直接通过。
+        pre = notification.preflight_secrets(
+            frontend_root, sender, requirement, task_id=TASK_A
+        )
         assert pre["status"] == "passed"
     finally:
         server.stop()
+
+
+def test_secret_provision_isolates_same_reference_by_task_and_survives_restart(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HANDOFF_TEST_NOTIFY_SECRET", SECRET)
+    monkeypatch.delenv("SAAS_TEST_SESSION_COOKIE", raising=False)
+    frontend_root = tmp_path / "frontend"
+    backend_root = tmp_path / "backend"
+    frontend_root.mkdir()
+    backend_root.mkdir()
+    frontend_secret = frontend_root / "session.cookie"
+
+    receiver = config(backend_root)
+    _bind_provision_backend(receiver, backend_root, refs=("saas-session",))
+    server = notification.WakeServer(backend_root, receiver, threading.Event())
+    host, port = server.start()
+    sender = replace(
+        config(frontend_root), url=f"http://{host}:{port}{notification.WAKE_PATH}"
+    )
+    _bind_secret_refs(
+        sender,
+        frontend_root,
+        {"saas-session": frontend_secret},
+        {"SAAS_TEST_SESSION_COOKIE": "saas-session", "OTHER_COOKIE": "saas-session"},
+    )
+    requirement = [{
+        "ref": "saas-session",
+        "env": "SAAS_TEST_SESSION_COOKIE",
+        "same_value": True,
+    }]
+    try:
+        frontend_secret.write_text("cookie-a", encoding="utf-8")
+        notification.provision_secrets(
+            frontend_root, sender, requirement, task_id=TASK_A
+        )
+        with pytest.raises(ExecutionError, match="未在后端本机授权"):
+            notification.preflight_secrets(
+                frontend_root, sender, [{**requirement[0], "env": "OTHER_COOKIE"}],
+                task_id=TASK_A,
+            )
+        frontend_secret.write_text("cookie-b", encoding="utf-8")
+        notification.provision_secrets(
+            frontend_root, sender, requirement, task_id=TASK_B
+        )
+    finally:
+        server.stop()
+
+    assert task_secret_path(receiver._app_config, TASK_A, "saas-session").read_text(
+        encoding="utf-8"
+    ) == "cookie-a"
+    assert task_secret_path(receiver._app_config, TASK_B, "saas-session").read_text(
+        encoding="utf-8"
+    ) == "cookie-b"
+
+    # 新进程配置不依赖 refs.json；任务路径本身即可恢复隔离后的值。
+    restarted = config(backend_root)
+    _bind_provision_backend(restarted, backend_root, refs=("saas-session",))
+    restarted_server = notification.WakeServer(
+        backend_root, restarted, threading.Event()
+    )
+    host, port = restarted_server.start()
+    try:
+        restarted_sender = replace(
+            sender, url=f"http://{host}:{port}{notification.WAKE_PATH}"
+        )
+        _bind_secret_refs(
+            restarted_sender,
+            frontend_root,
+            {"saas-session": frontend_secret},
+            {"SAAS_TEST_SESSION_COOKIE": "saas-session"},
+        )
+        assert notification.preflight_secrets(
+            frontend_root, restarted_sender, requirement, task_id=TASK_A
+        )["status"] == "passed"
+        assert notification.preflight_secrets(
+            frontend_root, restarted_sender, requirement, task_id=TASK_B
+        )["status"] == "passed"
+
+        app = restarted._app_config
+        base_url = "https://acceptance.example"
+        header = "{env:SAAS_TEST_SESSION_COOKIE}"
+        check = {"type": "http", "url": "{base_url}/test", "headers": {"Cookie": header}}
+        for task_id, expected in [(TASK_A, "cookie-a"), (TASK_B, "cookie-b")]:
+            task = {"id": task_id, "required_secrets": requirement}
+            assert _validate_secret_sink(check, "url", base_url, app, task)
+            assert _substitute(header, base_url, app, task) == expected
+        unprovisioned = {"id": notification.ids.task_id(), "required_secrets": requirement}
+        with pytest.raises(SchemaError, match="未在本机"):
+            _validate_secret_sink(check, "url", base_url, app, unprovisioned)
+    finally:
+        restarted_server.stop()
 
 
 def test_secret_provision_rejected_when_backend_disabled(tmp_path, monkeypatch):
@@ -258,9 +375,16 @@ def test_secret_provision_rejected_when_backend_disabled(tmp_path, monkeypatch):
         sender = replace(config(frontend_root), url=f"http://{host}:{port}{notification.WAKE_PATH}")
         _bind_secret_refs(sender, frontend_root, {"saas-session": frontend_secret}, {"SAAS_TEST_SESSION_COOKIE": "saas-session"})
         with pytest.raises(ExecutionError, match="未开启密钥自动写入"):
-            notification.provision_secrets(frontend_root, sender, [{
-                "ref": "saas-session", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True
-            }])
+            notification.provision_secrets(
+                frontend_root,
+                sender,
+                [{
+                    "ref": "saas-session",
+                    "env": "SAAS_TEST_SESSION_COOKIE",
+                    "same_value": True,
+                }],
+                task_id=TASK_A,
+            )
     finally:
         server.stop()
 
@@ -283,9 +407,16 @@ def test_secret_provision_rejects_unauthorized_ref(tmp_path, monkeypatch):
         sender = replace(config(frontend_root), url=f"http://{host}:{port}{notification.WAKE_PATH}")
         _bind_secret_refs(sender, frontend_root, {"saas-session": frontend_secret}, {"SAAS_TEST_SESSION_COOKIE": "saas-session"})
         with pytest.raises(ExecutionError, match="不在后端"):
-            notification.provision_secrets(frontend_root, sender, [{
-                "ref": "saas-session", "env": "SAAS_TEST_SESSION_COOKIE", "same_value": True
-            }])
+            notification.provision_secrets(
+                frontend_root,
+                sender,
+                [{
+                    "ref": "saas-session",
+                    "env": "SAAS_TEST_SESSION_COOKIE",
+                    "same_value": True,
+                }],
+                task_id=TASK_A,
+            )
     finally:
         server.stop()
 

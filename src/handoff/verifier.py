@@ -277,7 +277,12 @@ class Verifier:
             argv = _interpreter_for(target) + [str(target)]
 
         timeout = float(check.get("timeout_seconds") or spec.timeout_seconds)
-        required_env = secret_files.secret_env(self.config, list(spec.required_secrets))
+        required_env = secret_files.secret_env(
+            self.config,
+            list(spec.required_secrets),
+            task_id=task["id"],
+            materialize=True,
+        )
         result = run(
             argv,
             cwd=workdir / spec.cwd,
@@ -386,15 +391,18 @@ def _validate_secret_sink(
     )
     if suffix is None or (suffix and suffix[0] not in "/?#"):
         raise SchemaError("含密钥占位的 HTTP/OpenAPI URL 必须使用 {base_url} 同源 URL")
-    actual_url = _substitute(raw_url, base_url, config, task)
-    if _url_origin(actual_url) != _url_origin(base_url):
-        raise SchemaError("含密钥占位的 HTTP/OpenAPI URL 必须与 environment base_url 同源")
     for env_name in sorted(placeholder_names):
         ref = _requirement_ref(task, env_name)
-        if not secret_files.binding_allowed(config, ref, env_name):
+        secret_files.normalize_requirement_for_config(
+            {"ref": ref, "env": env_name}, config, where="HTTP/OpenAPI 密钥绑定"
+        )
+        if not secret_files.binding_allowed(config, ref, env_name, task_id=task.get("id")):
             raise SchemaError(
                 f"HTTP/OpenAPI 密钥绑定 {env_name} → {ref} 未在本机 secrets.bindings 授权"
             )
+    actual_url = _substitute(raw_url, base_url, config, task)
+    if _url_origin(actual_url) != _url_origin(base_url):
+        raise SchemaError("含密钥占位的 HTTP/OpenAPI URL 必须与 environment base_url 同源")
     return True
 
 
@@ -454,7 +462,14 @@ def _requirement_ref(task: dict | None, env_name: str) -> str:
 def _resolve_env(name: str, config: "Config | None" = None, task: dict | None = None) -> str:
     """使用与 create preflight 相同的 resolver；保留旧目录回退兼容独立调用。"""
     if config is not None:
-        configured = secret_files.resolve_secret(config, name, ref=_requirement_ref(task, name))
+        ref = _requirement_ref(task, name)
+        task_id = (task or {}).get("id")
+        if task_id:
+            if secret_files.provisioned_binding_allowed(config, task_id, ref, name):
+                return secret_files.task_secret(config, task_id, ref)
+            configured = secret_files.snapshot_task_secret(config, task_id, ref, name)
+        else:
+            configured = secret_files.resolve_secret(config, name, ref=ref)
         if configured:
             return configured
     else:
@@ -498,8 +513,13 @@ def _redact_required_secrets(text: str, config: Config, task: dict) -> str:
         if not isinstance(item, dict):
             continue
         try:
-            value = secret_files.resolve_secret(config, item["env"], ref=item["ref"])
-        except (KeyError, TypeError):
+            value = secret_files.resolve_secret(
+                config,
+                item["env"],
+                ref=item["ref"],
+                task_id=task.get("id"),
+            )
+        except (ExecutionError, SchemaError, KeyError, TypeError):
             continue
         if not value:
             continue

@@ -335,9 +335,11 @@ def cmd_create(args, config: Config) -> dict:
     secret_provision = {"status": "disabled"}
     if required_secrets and (getattr(args, "provision_secrets", False) or getattr(config.secrets, "provision_push", False)):
         secret_provision = notification.provision_secrets(
-            root, config.notifications, required_secrets
+            root, config.notifications, required_secrets, task_id=task_id
         )
-    secret_preflight = notification.preflight_secrets(root, config.notifications, required_secrets)
+    secret_preflight = notification.preflight_secrets(
+        root, config.notifications, required_secrets, task_id=task_id
+    )
 
     # 契约附件：复制进交接仓，记录相对路径与摘要
     if contract_src is not None:
@@ -705,7 +707,10 @@ def cmd_amend(args, config: Config) -> dict:
     try:
         schema.validate_task_full(candidate, config, config.root)
         secret_preflight = notification.preflight_secrets(
-            config.root, config.notifications, candidate.get("required_secrets") or []
+            config.root,
+            config.notifications,
+            candidate.get("required_secrets") or [],
+            task_id=candidate["id"],
         )
 
         def mutate(task: dict) -> None:
@@ -769,7 +774,9 @@ def cmd_reverify(args, config: Config) -> dict:
     else:
         candidate.pop("required_secrets", None)
     schema.validate_task_full(candidate, config, config.root)
-    secret_preflight = notification.preflight_secrets(config.root, config.notifications, requirements)
+    secret_preflight = notification.preflight_secrets(
+        config.root, config.notifications, requirements, task_id=task["id"]
+    )
     updated = store.request_reverify(
         args.task_id,
         expected_revision=expected,

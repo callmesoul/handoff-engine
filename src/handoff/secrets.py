@@ -11,8 +11,10 @@ import hashlib
 import hmac
 import os
 import re
+import secrets as token_secrets
 from pathlib import Path
 
+from . import ids
 from .errors import ConfigError, ExecutionError, SchemaError
 
 #: 兼容旧配置。键 = 环境变量名；值 = config.secrets 下的 *_FILE 配置项。
@@ -28,7 +30,7 @@ SECRET_ALIASES: dict[str, str] = {"DOCS_API_KEY": "OPENAPI_API_KEY"}
 _ENV_TOKEN_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_PROOF_DOMAIN = b"handoff-secret-preflight-v1\0"
+_PROOF_DOMAIN = b"handoff-secret-preflight-v2\0"
 _RESERVED_ENV_NAMES = {
     "PATH", "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
     "BASH_ENV", "ENV", "SHELLOPTS", "COMSPEC", "PATHEXT", "GIT_CONFIG",
@@ -76,8 +78,118 @@ def config_secret(config, env_name: str, *, ref: str | None = None) -> str:
     )
 
 
-def resolve_secret(config, env_name: str, *, ref: str | None = None) -> str:
-    """取值优先级：目标环境变量 → 规范别名变量 → reference 文件 → 旧文件配置。"""
+def _task_secret_root(config) -> Path:
+    """返回任务级密钥根目录；前后端都使用同一配置键但各自在本机落盘。"""
+    root = Path(getattr(config, "root", "."))
+    configured = getattr(getattr(config, "secrets", None), "provision_dir", ".handoff-run/secrets")
+    candidate = Path(configured or ".handoff-run/secrets").expanduser()
+    return candidate if candidate.is_absolute() else root / candidate
+
+
+def task_secret_path(config, task_id: str, ref: str) -> Path:
+    """计算任务独占密钥文件路径，不把可含分隔符的 public ref 直接作为路径。"""
+    if not ids.is_task_id(task_id):
+        raise SchemaError("任务密钥 task_id 非法")
+    if not isinstance(ref, str) or not _SECRET_REF_RE.fullmatch(ref):
+        raise SchemaError("任务密钥 reference 非法")
+    filename = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+    return _task_secret_root(config) / "tasks" / task_id / filename
+
+
+def _write_task_file(target: Path, value: str, *, replace: bool) -> None:
+    try:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp-{token_secrets.token_hex(8)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+                stream.write(value)
+            if replace:
+                os.replace(tmp, target)
+            else:
+                # 初始化不能覆盖另一进程先落盘的快照或面板刚更新的值。
+                try:
+                    os.link(tmp, target)
+                except FileExistsError:
+                    pass
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ExecutionError("无法写入任务密钥文件") from exc
+
+
+def write_task_secret(config, task_id: str, ref: str, value: str) -> Path:
+    """原子替换某个任务独占的密钥值。"""
+    if not isinstance(value, str) or not value.rstrip("\r\n"):
+        raise ExecutionError("任务密钥值不能为空")
+    target = task_secret_path(config, task_id, ref)
+    _write_task_file(target, value, replace=True)
+    return target
+
+
+def task_secret(config, task_id: str, ref: str) -> str:
+    """只读取任务独占文件；损坏或不可读不应被共享值悄悄替代。"""
+    target = task_secret_path(config, task_id, ref)
+    try:
+        if target.is_symlink():
+            raise ExecutionError(f"任务密钥 {ref} 不能是符号链接")
+        with target.open(encoding="utf-8", newline="") as stream:
+            value = stream.read().rstrip("\r\n")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as exc:
+        raise ExecutionError(f"任务密钥 {ref} 无法读取") from exc
+    if not value:
+        raise ExecutionError(f"任务密钥 {ref} 为空")
+    return value
+
+
+def snapshot_task_secret(config, task_id: str, ref: str, env: str) -> str:
+    """只在任务还没有自己的值时，从经调用方授权的共享来源初始化。"""
+    value = task_secret(config, task_id, ref)
+    if value:
+        return value
+    source = resolve_secret(config, env, ref=ref).rstrip("\r\n")
+    if not source:
+        return ""
+    _write_task_file(task_secret_path(config, task_id, ref), source, replace=False)
+    return task_secret(config, task_id, ref)
+
+
+def _provision_binding_path(config, task_id: str, ref: str, env: str) -> Path:
+    target = task_secret_path(config, task_id, ref)
+    digest = hashlib.sha256(env.encode("utf-8")).hexdigest()
+    return target.with_name(f"{target.name}.{digest}.binding")
+
+
+def record_provisioned_binding(config, task_id: str, ref: str, env: str) -> None:
+    """把签名推送授予的绑定限制在该任务和 ref/env 对内。"""
+    _write_task_file(_provision_binding_path(config, task_id, ref, env), "1", replace=False)
+
+
+def provisioned_binding_allowed(config, task_id: str | None, ref: str, env: str) -> bool:
+    settings = getattr(config, "secrets", None)
+    allowed = getattr(settings, "provision_refs", ()) or ()
+    return bool(
+        task_id
+        and getattr(settings, "provision_enabled", False)
+        and (not allowed or ref in allowed)
+        and _provision_binding_path(config, task_id, ref, env).is_file()
+    )
+
+
+def resolve_secret(
+    config,
+    env_name: str,
+    *,
+    ref: str | None = None,
+    task_id: str | None = None,
+) -> str:
+    """任务文件优先；未物化时兼容回退到环境变量和共享 reference 文件。"""
+    if task_id and ref:
+        value = task_secret(config, task_id, ref)
+        if value:
+            return value
     value = os.environ.get(env_name, "")
     if value:
         return value
@@ -109,8 +221,10 @@ def normalize_requirement(item: object, *, where: str) -> dict:
     return {"ref": ref, "env": env, "same_value": same_value}
 
 
-def binding_allowed(config, ref: str, env: str) -> bool:
-    """HTTP/OpenAPI 动态占位只能使用本机明确批准的 env→ref 绑定。"""
+def binding_allowed(config, ref: str, env: str, *, task_id: str | None = None) -> bool:
+    """HTTP/OpenAPI 绑定来自本机配置或当前任务的授权推送。"""
+    if provisioned_binding_allowed(config, task_id, ref, env):
+        return True
     secrets = getattr(config, "secrets", None)
     if secrets is None:
         return False
@@ -197,8 +311,8 @@ def collect_requirements(task_or_draft: dict, config) -> list[dict]:
     """物化一项任务需要的全部 secret reference。
 
     来源按优先级合并：任务显式声明、registered check 声明、验收字段中的
-    ``{env:NAME}`` 占位。占位的自定义 reference 必须由本机 secrets.bindings
-    明确授权；没有显式绑定时 reference 使用规范环境变量名。
+    ``{env:NAME}`` 占位。自定义绑定须经本机配置或该任务的推送授权；
+    没有显式绑定时 reference 使用规范环境变量名。
     """
     explicit = task_or_draft.get("required_secrets") or []
     if not isinstance(explicit, list):
@@ -206,6 +320,8 @@ def collect_requirements(task_or_draft: dict, config) -> list[dict]:
     if len(explicit) > 50:
         raise SchemaError("required_secrets 最多允许 50 项")
 
+    raw_task_id = task_or_draft.get("id")
+    task_id = raw_task_id if ids.is_task_id(raw_task_id) else None
     placeholder_names, registered_keys = requirement_usage(task_or_draft, config)
     for index, check in enumerate((task_or_draft.get("acceptance") or {}).get("checks") or []):
         if not isinstance(check, dict) or check.get("type") not in ("http", "openapi_diff"):
@@ -251,7 +367,7 @@ def collect_requirements(task_or_draft: dict, config) -> list[dict]:
         )
         key = (normalized["ref"], normalized["env"])
         if normalized["env"] in placeholder_names:
-            if not binding_allowed(config, normalized["ref"], normalized["env"]):
+            if not binding_allowed(config, normalized["ref"], normalized["env"], task_id=task_id):
                 raise SchemaError(
                     f"required_secrets[{index}]: HTTP/OpenAPI 占位绑定 "
                     f"{normalized['env']} → {normalized['ref']} 未在本机 secrets.bindings 授权"
@@ -283,7 +399,7 @@ def collect_requirements(task_or_draft: dict, config) -> list[dict]:
         if name in env_refs:
             continue
         ref = canonical_name(name)
-        if not binding_allowed(config, ref, name):
+        if not binding_allowed(config, ref, name, task_id=task_id):
             raise SchemaError(
                 f"acceptance 占位 {{env:{name}}}: {name} → {ref} 未在本机 "
                 "secrets.refs/bindings 授权"
@@ -296,8 +412,16 @@ def collect_requirements(task_or_draft: dict, config) -> list[dict]:
     return [merged[key] for key in sorted(merged)]
 
 
-def secret_env(config, requirements: list[dict] | tuple[dict, ...]) -> dict[str, str]:
-    """解析一组需求为 verifier 子进程环境；缺失时一次列全并阻断。"""
+def secret_env(
+    config,
+    requirements: list[dict] | tuple[dict, ...],
+    *,
+    task_id: str | None = None,
+    materialize: bool = False,
+) -> dict[str, str]:
+    """解析一组需求为 verifier 子进程环境；可先固化为任务独占快照。"""
+    if materialize and not task_id:
+        raise SchemaError("物化任务密钥时必须提供 task_id")
     out: dict[str, str] = {}
     missing: list[str] = []
     env_refs: dict[str, str] = {}
@@ -314,7 +438,10 @@ def secret_env(config, requirements: list[dict] | tuple[dict, ...]) -> dict[str,
                 f"{previous_ref!r} / {item['ref']!r}"
             )
         env_refs[item["env"]] = item["ref"]
-        value = resolve_secret(config, item["env"], ref=item["ref"])
+        if materialize and task_id:
+            value = snapshot_task_secret(config, task_id, item["ref"], item["env"])
+        else:
+            value = resolve_secret(config, item["env"], ref=item["ref"], task_id=task_id)
         if not value:
             missing.append(f"{item['ref']} → {item['env']}")
         else:
@@ -330,16 +457,17 @@ def proof(
     control_secret: bytes,
     request_id: str,
     challenge: str,
+    task_id: str,
     ref: str,
     env: str,
 ) -> str:
-    """会话绑定的同值证明；监听者缺少控制面密钥时不能离线猜业务密钥。"""
+    """任务和会话绑定的同值证明；监听者无法跨任务复用 proof。"""
     derived_key = hmac.new(
         control_secret,
         _PROOF_DOMAIN + value.encode("utf-8"),
         hashlib.sha256,
     ).digest()
-    message = "\0".join((request_id, challenge, ref, env)).encode("utf-8")
+    message = "\0".join((request_id, challenge, task_id, ref, env)).encode("utf-8")
     digest = hmac.new(derived_key, message, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 

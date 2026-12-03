@@ -780,14 +780,9 @@ class PanelService:
 
         targets: dict[Path, str] = {}
         for requirement in updates:
-            path = self.config.secrets.path(
-                self.root, requirement["env"], ref=requirement["ref"]
+            path = secret_files.task_secret_path(
+                self.config, task_id, requirement["ref"]
             )
-            if path is None:
-                raise ConfigError(
-                    f"密钥 {requirement['ref']} 未配置本机文件路径；"
-                    "请先在 config/local.yaml 的 secrets.refs 中配置"
-                )
             if path.is_symlink():
                 raise ConfigError(f"密钥 {requirement['ref']} 的本机文件不能是符号链接")
             path = path.resolve(strict=False)
@@ -813,14 +808,16 @@ class PanelService:
             try:
                 for path, value in targets.items():
                     _atomic_write_secret(path, value.encode("utf-8"))
-                effective = secret_files.secret_env(self.config, updates)
+                effective = secret_files.secret_env(
+                    self.config, updates, task_id=task_id
+                )
                 if any(
                     effective.get(item["env"])
                     != values[(item["ref"], item["env"])]
                     for item in updates
                 ):
                     raise ExecutionError(
-                        "前端本机密钥文件已写入，但进程环境变量覆盖了新值"
+                        "前端本机任务密钥读回的值与提交值不一致"
                     )
             except Exception as exc:
                 try:
@@ -837,7 +834,10 @@ class PanelService:
 
             try:
                 provisioned = notification.provision_secrets(
-                    self.root, self.config.notifications, updates
+                    self.root,
+                    self.config.notifications,
+                    updates,
+                    task_id=task_id,
                 )
             except Exception as exc:
                 try:
@@ -858,7 +858,10 @@ class PanelService:
             # 就向 UI 报成功。预检失败时保留新值，便于用户重试确认且避免把已确认写入
             # 的后端与前端主动改成不同版本。
             confirmed = notification.preflight_secrets(
-                self.root, self.config.notifications, updates
+                self.root,
+                self.config.notifications,
+                updates,
+                task_id=task_id,
             )
 
         return {

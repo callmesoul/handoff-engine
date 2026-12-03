@@ -16,6 +16,8 @@ from handoff.secrets import (
     proof,
     resolve_secret,
     secret_env,
+    task_secret_path,
+    write_task_secret,
     binding_allowed,
 )
 from helpers import make_bare_remote, make_store_repo, repo_entry, write_config
@@ -171,6 +173,33 @@ def test_generic_reference_resolves_file_and_env_override(tmp_path, monkeypatch)
     assert resolve_secret(config, "SAAS_TEST_SESSION_COOKIE", ref="saas-session") == "from-process-env"
 
 
+def test_task_scoped_secret_values_are_isolated_for_same_reference(tmp_path, monkeypatch):
+    work = build(tmp_path)
+    (work / "session.cookie").write_text("global-seed\n", encoding="utf-8")
+    _write_local(work, {"refs": {"saas/session": "session.cookie"}})
+    config = Config.load(work)
+    monkeypatch.delenv("SAAS_TEST_SESSION_COOKIE", raising=False)
+    task_a = "ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0S"
+    task_b = "ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0T"
+
+    path_a = write_task_secret(config, task_a, "saas/session", "value-a")
+    path_b = write_task_secret(config, task_b, "saas/session", "value-b")
+
+    assert path_a == task_secret_path(config, task_a, "saas/session")
+    assert path_a != path_b
+    assert resolve_secret(
+        config, "SAAS_TEST_SESSION_COOKIE", ref="saas/session", task_id=task_a
+    ) == "value-a"
+    assert resolve_secret(
+        config, "SAAS_TEST_SESSION_COOKIE", ref="saas/session", task_id=task_b
+    ) == "value-b"
+    assert secret_env(
+        config,
+        [{"ref": "saas/session", "env": "SAAS_TEST_SESSION_COOKIE"}],
+        task_id=task_a,
+    ) == {"SAAS_TEST_SESSION_COOKIE": "value-a"}
+
+
 def test_collect_requirements_binds_placeholder_to_explicit_reference(tmp_path):
     work = build(tmp_path)
     _write_local(work, {"bindings": {"SAAS_TEST_SESSION_COOKIE": "saas-session"}})
@@ -247,6 +276,7 @@ def test_custom_notification_control_env_cannot_be_requested(tmp_path):
 def test_one_time_proof_is_bound_to_challenge_reference_and_control_secret():
     common = dict(
         request_id="01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        task_id="ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0S",
         ref="saas-session",
         env="COOKIE",
         control_secret=b"control-key",
@@ -255,6 +285,11 @@ def test_one_time_proof_is_bound_to_challenge_reference_and_control_secret():
     assert first == proof("secret-value", challenge="a" * 64, **common)
     assert first != proof("secret-value", challenge="b" * 64, **common)
     assert first != proof("secret-value", challenge="a" * 64, **{**common, "ref": "other"})
+    assert first != proof(
+        "secret-value",
+        challenge="a" * 64,
+        **{**common, "task_id": "ho-20261105-01M6N7G5YSV1FK8AQ7BSX19Y0T"},
+    )
     assert first != proof("secret-value", challenge="a" * 64, **{**common, "control_secret": b"another-control-key"})
 
 

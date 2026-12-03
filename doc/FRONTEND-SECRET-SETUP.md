@@ -11,7 +11,7 @@
 1. **public reference 名**：两端必须用**完全相同**的引用名（区分大小写）。后端此前收到的通知里示例用的是 `saas-test-session`；请先确认后端实际配的是这个名字，若不同，下面所有 `saas-test-session` 替换为后端的名字。
 2. **环境变量名与同值要求**：确认是 `SAAS_TEST_SESSION_COOKIE`，且 `same_value: true`（两端值必须完全相同）。若后端用的是别的变量名或 `same_value: false`，也要同步调整。
 
-> **后端不想手工抄 cookie？** 新版本支持“create 时安全推送”：后端在 local.yaml 打开 `secrets.provision_enabled`（并可选 `provision_refs: [saas-test-session]` 限制白名单），前端在 local.yaml 打开 `secrets.provision_push: true`（或 create 时加 `--provision-secrets`）。create 时前端会用通知共享密钥把 cookie 加密推给后端 listener，后端自动写入 `provision_dir/<ref>` 并更新 `refs.json`，随后立即可用于预检。任务单/Git/回报仍只有 ref、不存明文。后端需要拉取新代码并重启 listener 才支持此端点。
+> **后端不想手工抄 cookie？** 后端可开启 `secrets.provision_enabled`（并用 `provision_refs: [saas-test-session]` 限制白名单），前端可开启 `secrets.provision_push: true`（或在 create 时加 `--provision-secrets`）。前端会加密推送该任务的 cookie，后端写入 `provision_dir/tasks/<task_id>/<sha256(ref)>` 再预检。同一个 ref 可以被多个任务复用，但每个任务都单独存储；任务单、Git 和回报只存引用。使用前请升级两端并重启后端 listener。
 
 ---
 
@@ -25,7 +25,7 @@ printf '%s' '<cookie 值>' > /home/callmesoul/.config/handoff/saas-test-session-
 chmod 600 /home/callmesoul/.config/handoff/saas-test-session-cookie
 ```
 
-> 注意：`<cookie 值>` 由你本地填入，不要粘贴到聊天、草稿或任何会进入 Git 的文件。
+> 注意：`<cookie 值>` 由你本地填入，不要粘贴到聊天、草稿或任何会进入 Git 的文件。这个文件是新任务的初始来源；更换其中的值不会改变已初始化的任务。更新已有任务请在面板打开该任务的「任务密钥」。
 
 ---
 

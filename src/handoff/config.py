@@ -40,11 +40,9 @@ def _load_auto_provisioned(
     explicit_refs: dict[str, str],
     explicit_bindings: dict[str, str],
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """读取后端自动写入的 refs / bindings；local.yaml 显式配置优先。
+    """兼容旧版自动写入的共享 refs.json；local.yaml 显式配置优先。
 
-    自动写入的密钥值落在 provision_dir，映射落在 provision_dir/refs.json：
-    ``{"version":1,"refs":{ref:path},"bindings":{env:ref}}``。这样后端只需在
-    local.yaml 打开 provision_enabled，其余 ref/binding 都无需手工抄写。
+    旧版文件只作为尚未初始化任务的来源，新版推送不再更新共享映射。
     """
     candidate = Path(provision_dir).expanduser()
     if not candidate.is_absolute():
@@ -882,8 +880,7 @@ class Config:
         self.panel: PanelConfig = panel or PanelConfig()
         self.notifications: NotificationConfig = notifications or NotificationConfig()
         self.secrets: SecretsConfig = secrets or SecretsConfig()
-        # 后端打开自动写入时，把 provision_dir/refs.json 中的引用并入 resolver，
-        # 使自动写入的密钥在重启后立即可用（local.yaml 显式配置优先）。
+        # 兼容旧版后端推送留下的共享来源；新版快照按任务路径直接读取。
         if self.secrets.provision_enabled:
             merged_refs, merged_bindings = _load_auto_provisioned(
                 self.secrets.provision_dir,

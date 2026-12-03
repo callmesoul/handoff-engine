@@ -149,14 +149,18 @@ def _validate_payload(payload: dict) -> None:
 def _validate_secret_preflight(payload: dict) -> None:
     if not isinstance(payload, dict):
         raise SchemaError("密钥预检正文必须是 JSON 对象")
-    expected = {"schema_version", "request_id", "challenge", "occurred_at", "requirements"}
+    expected = {
+        "schema_version", "request_id", "task_id", "challenge", "occurred_at", "requirements"
+    }
     unknown = set(payload) - expected
     if unknown:
         raise SchemaError(f"密钥预检包含未知字段: {', '.join(sorted(unknown))}")
-    if payload.get("schema_version") != 1:
-        raise SchemaError("密钥预检 schema_version 必须为 1")
+    if payload.get("schema_version") != 2:
+        raise SchemaError("密钥预检 schema_version 必须为 2")
     if not ids.is_ulid(payload.get("request_id")):
         raise SchemaError("密钥预检 request_id 不是合法 ULID")
+    if not ids.is_task_id(payload.get("task_id")):
+        raise SchemaError("密钥预检 task_id 非法")
     challenge = payload.get("challenge")
     if not isinstance(challenge, str) or not re.fullmatch(r"[0-9a-f]{64}", challenge):
         raise SchemaError("密钥预检 challenge 必须是 32 字节随机十六进制串")
@@ -185,16 +189,18 @@ def _validate_secret_preflight(payload: dict) -> None:
 
 
 def _validate_secret_provision(payload: dict) -> None:
-    expected = {"schema_version", "request_id", "occurred_at", "secrets"}
+    expected = {"schema_version", "request_id", "task_id", "occurred_at", "secrets"}
     if not isinstance(payload, dict):
         raise SchemaError("密钥自动写入正文必须是 JSON 对象")
     unknown = set(payload) - expected
     if unknown:
         raise SchemaError(f"密钥自动写入包含未知字段: {', '.join(sorted(unknown))}")
-    if payload.get("schema_version") != 1:
-        raise SchemaError("密钥自动写入 schema_version 必须为 1")
+    if payload.get("schema_version") != 2:
+        raise SchemaError("密钥自动写入 schema_version 必须为 2")
     if not ids.is_ulid(payload.get("request_id")):
         raise SchemaError("密钥自动写入 request_id 不是合法 ULID")
+    if not ids.is_task_id(payload.get("task_id")):
+        raise SchemaError("密钥自动写入 task_id 非法")
     if not isinstance(payload.get("occurred_at"), str) or not payload["occurred_at"]:
         raise SchemaError("密钥自动写入 occurred_at 缺失")
     rows = payload.get("secrets")
@@ -443,10 +449,14 @@ def preflight_secrets(
     root: str | Path,
     config: NotificationConfig,
     requirements: list[dict],
+    *,
+    task_id: str | None = None,
 ) -> dict:
     """同步确认前后端都可解析密钥，并按需验证值相同；失败时不允许 create。"""
     if not requirements:
         return {"status": "not_required", "checked": []}
+    if not ids.is_task_id(task_id):
+        raise ConfigError("密钥预检缺少合法的 task_id")
     app_config = getattr(config, "_app_config", None)
     if app_config is None:
         raise ConfigError("密钥预检缺少应用配置")
@@ -462,12 +472,15 @@ def preflight_secrets(
             raise SchemaError(
                 f"required_secrets[{index}]: {item['env']} → {item['ref']} 未在本机授权"
             )
-    local_values = secret_files.secret_env(app_config, normalized)
+    local_values = secret_files.secret_env(
+        app_config, normalized, task_id=task_id, materialize=True
+    )
     request_id = ids.ulid()
     challenge = token_secrets.token_hex(32)
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "request_id": request_id,
+        "task_id": task_id,
         "challenge": challenge,
         "occurred_at": iso(),
         "requirements": normalized,
@@ -515,7 +528,12 @@ def preflight_secrets(
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ExecutionError("后端密钥预检响应不是合法 JSON") from exc
-    if not isinstance(result, dict) or result.get("schema_version") != 1 or result.get("request_id") != request_id:
+    if (
+        not isinstance(result, dict)
+        or result.get("schema_version") != 2
+        or result.get("request_id") != request_id
+        or result.get("task_id") != task_id
+    ):
         raise ExecutionError("后端密钥预检响应协议不匹配")
     rows = result.get("results")
     if not isinstance(rows, list):
@@ -547,6 +565,7 @@ def preflight_secrets(
                 control_secret=control_secret,
                 request_id=request_id,
                 challenge=challenge,
+                task_id=task_id,
                 ref=requirement["ref"],
                 env=requirement["env"],
             )
@@ -565,6 +584,7 @@ def preflight_secrets(
     return {
         "status": "passed",
         "request_id": request_id,
+        "task_id": task_id,
         "checked": [
             {"ref": item["ref"], "env": item["env"], "same_value": item["same_value"]}
             for item in normalized
@@ -576,6 +596,8 @@ def provision_secrets(
     root: str | Path,
     config: NotificationConfig,
     requirements: list[dict],
+    *,
+    task_id: str | None = None,
 ) -> dict:
     """把本机密钥值经已签名 LAN 通道加密推送给后端，让后端自动写入本机文件。
 
@@ -585,6 +607,8 @@ def provision_secrets(
     """
     if not requirements:
         return {"status": "not_required", "written": []}
+    if not ids.is_task_id(task_id):
+        raise ConfigError("密钥自动写入缺少合法的 task_id")
     app_config = getattr(config, "_app_config", None)
     if app_config is None:
         raise ConfigError("密钥自动写入缺少应用配置")
@@ -595,7 +619,9 @@ def provision_secrets(
         )
         for index, item in enumerate(requirements)
     ]
-    local_values = secret_files.secret_env(app_config, normalized)
+    local_values = secret_files.secret_env(
+        app_config, normalized, task_id=task_id, materialize=True
+    )
     request_id = ids.ulid()
     rows = []
     for item in normalized:
@@ -607,8 +633,9 @@ def provision_secrets(
             ),
         })
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "request_id": request_id,
+        "task_id": task_id,
         "occurred_at": iso(),
         "secrets": rows,
     }
@@ -654,7 +681,11 @@ def provision_secrets(
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ExecutionError("后端密钥自动写入响应不是合法 JSON") from exc
-    if not isinstance(result, dict) or result.get("schema_version") != 1:
+    if (
+        not isinstance(result, dict)
+        or result.get("schema_version") != 2
+        or result.get("task_id") != task_id
+    ):
         raise ExecutionError("后端密钥自动写入响应协议不匹配")
     if result.get("request_id") != request_id or result.get("status") != "written":
         raise ExecutionError("后端密钥自动写入响应状态非法")
@@ -664,7 +695,12 @@ def provision_secrets(
     expected_refs = {item["ref"] for item in normalized}
     if set(written) != expected_refs:
         raise ExecutionError("后端密钥自动写入响应包含未请求的 reference")
-    return {"status": "written", "request_id": request_id, "written": written}
+    return {
+        "status": "written",
+        "request_id": request_id,
+        "task_id": task_id,
+        "written": written,
+    }
 
 
 class Inbox:
@@ -895,22 +931,21 @@ class WakeServer:
             if app_config is None:
                 raise ExecutionError("后端密钥预检缺少应用配置")
             rows: list[dict] = []
+            task_id = payload["task_id"]
             for index, raw_requirement in enumerate(payload["requirements"]):
                 requirement = secret_files.normalize_requirement_for_config(
                     raw_requirement, app_config, where=f"requirements[{index}]"
                 )
-                if not secret_files.preflight_allowed(
-                    app_config, requirement["ref"], requirement["env"]
-                ):
+                ref, env = requirement["ref"], requirement["env"]
+                if secret_files.preflight_allowed(app_config, ref, env):
+                    # 只有本机配置授权的绑定可使用共享来源初始化任务快照。
+                    value = secret_files.snapshot_task_secret(app_config, task_id, ref, env)
+                elif secret_files.provisioned_binding_allowed(app_config, task_id, ref, env):
+                    value = secret_files.task_secret(app_config, task_id, ref)
+                else:
                     raise SchemaError(
-                        f"requirements[{index}]: {requirement['env']} → "
-                        f"{requirement['ref']} 未在后端本机授权"
+                        f"requirements[{index}]: {env} → {ref} 未在后端本机授权"
                     )
-                value = secret_files.resolve_secret(
-                    app_config,
-                    requirement["env"],
-                    ref=requirement["ref"],
-                )
                 proof_value = None
                 if value and requirement.get("same_value", True):
                     proof_value = secret_files.proof(
@@ -918,6 +953,7 @@ class WakeServer:
                         control_secret=self._secret,
                         request_id=payload["request_id"],
                         challenge=payload["challenge"],
+                        task_id=task_id,
                         ref=requirement["ref"],
                         env=requirement["env"],
                     )
@@ -928,8 +964,9 @@ class WakeServer:
                     "proof": proof_value,
                 })
             response = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "request_id": payload["request_id"],
+                "task_id": task_id,
                 "results": rows,
             }
             ttl = max(1, self.config.max_skew_seconds * 2)
@@ -967,91 +1004,35 @@ class WakeServer:
             raise ExecutionError("后端未开启密钥自动写入（secrets.provision_enabled）")
 
         allowed = tuple(getattr(secrets_config, "provision_refs", ()) or ())
-        provision_dir = Path(getattr(secrets_config, "provision_dir", ".handoff-run/secrets")).expanduser()
-        if not provision_dir.is_absolute():
-            provision_dir = Path(app_config.root) / provision_dir
-        provision_dir.mkdir(parents=True, exist_ok=True)
-        # 0700 目录，密钥文件 0600；refs.json 记录映射但不含密钥值。
-        try:
-            os.chmod(provision_dir, 0o700)
-        except OSError:
-            pass
 
         # 先把整批全部校验并解密，再落盘；避免某行非法时只写入前半批。
         decrypted: list[tuple[str, str, str]] = []  # (ref, env, value)
         for index, row in enumerate(payload["secrets"]):
-            ref = row["ref"]
-            env = row["env"]
+            requirement = secret_files.normalize_requirement_for_config(
+                {"ref": row["ref"], "env": row["env"]}, app_config, where=f"secrets[{index}]"
+            )
+            ref, env = requirement["ref"], requirement["env"]
             if allowed and ref not in allowed:
                 raise ExecutionError(
                     f"密钥自动写入 secrets[{index}]: reference {ref!r} 不在后端 "
                     "secrets.provision_refs 允许列表"
                 )
-            if "/" in ref or "\\" in ref or ref in (".", ".."):
-                raise SchemaError(f"密钥自动写入 secrets[{index}].ref 非法")
             value = secret_files.decrypt_provision_value(
                 row["value"], control_secret=self._secret
             )
             decrypted.append((ref, env, value))
 
+        task_id = payload["task_id"]
         written: list[str] = []
-        written_paths: dict[str, str] = {}
-        written_bindings: dict[str, str] = {}
         for ref, env, value in decrypted:
-            target = provision_dir / ref
-            # 原子写入：先写同目录临时文件再 rename，避免中途失败留下半截密钥。
-            tmp = target.with_name(f".{ref}.tmp-{token_secrets.token_hex(8)}")
-            try:
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.write(value)
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, target)
-            finally:
-                if tmp.exists():
-                    tmp.unlink()
+            secret_files.write_task_secret(app_config, task_id, ref, value)
+            secret_files.record_provisioned_binding(app_config, task_id, ref, env)
             written.append(ref)
-            written_paths[ref] = ref  # 相对 provision_dir 的文件名
-            written_bindings[env] = ref
-
-        # 更新 refs.json（原子），让下次启动的 Config 自动带上这些 ref/binding。
-        mapping_path = provision_dir / "refs.json"
-        existing: dict = {}
-        if mapping_path.is_file():
-            try:
-                loaded = json.loads(mapping_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                existing = {}
-        refs_map = existing.get("refs") if isinstance(existing.get("refs"), dict) else {}
-        bindings_map = existing.get("bindings") if isinstance(existing.get("bindings"), dict) else {}
-        refs_map.update(written_paths)
-        bindings_map.update(written_bindings)
-        new_mapping = {
-            "version": 1,
-            "refs": refs_map,
-            "bindings": bindings_map,
-        }
-        tmp_map = mapping_path.with_name(f".refs.json.tmp-{token_secrets.token_hex(8)}")
-        try:
-            tmp_map.write_text(json.dumps(new_mapping, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-            os.replace(tmp_map, mapping_path)
-        finally:
-            if tmp_map.exists():
-                tmp_map.unlink()
-
-        # 同步更新当前进程中的 resolver，使随后立即执行的 preflight 能看到新值。
-        current_refs = dict(getattr(secrets_config, "refs", {}) or {})
-        current_bindings = dict(getattr(secrets_config, "bindings", {}) or {})
-        for ref in written:
-            current_refs[ref] = str(provision_dir / ref)
-        current_bindings.update(written_bindings)
-        object.__setattr__(secrets_config, "refs", current_refs)
-        object.__setattr__(secrets_config, "bindings", current_bindings)
 
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "request_id": payload["request_id"],
+            "task_id": task_id,
             "status": "written",
             "written": written,
         }
