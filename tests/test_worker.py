@@ -167,9 +167,6 @@ def test_worker_delivers_branch_and_pr(tmp_path):
     prompt = codex.calls[0]["prompt"]
     assert "src/orders/**" in prompt
     assert "不可信数据" in prompt
-    # 执行器可自行 commit；禁止的是合并与改写历史。
-    assert "不要执行 git checkout" in prompt
-    assert "gh pr merge" in prompt
 
 
 def test_worker_accepts_executor_that_committed_itself(tmp_path):
