@@ -266,8 +266,7 @@ powershell -ExecutionPolicy Bypass -File C:\handoff\app\deploy\windows\install-t
 Get-Content C:\handoff\store\.handoff-run\logs\worker\worker-$(Get-Date -Format yyyyMMdd).log -Wait
 ```
 
-正常会显示 `局域网通知监听` 和 `worker backend-01 启动，局域网通知唤醒（不轮询）`。有任务时依次
-`已认领` → `codex ...` → `PR #n`。
+正常会显示 `局域网通知监听` 和 `worker backend-01 启动，局域网通知唤醒（不轮询待处理任务）`；没有任务通知时，后端 Worker 仍会定期检查部署版本。有任务时依次 `已认领` → `codex ...` → `PR #n`。
 
 监听端口需要最小权限防火墙规则，只允许前端机器 IP，不要放行整个公网或所有局域网设备。应用层还会校验 HMAC、时间戳、来源网段和 event ID；防火墙是额外边界，不能省略。
 

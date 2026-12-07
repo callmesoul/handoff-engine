@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
 
 import pytest
 
@@ -27,7 +26,8 @@ from helpers import (
 def test_notification_arriving_during_empty_sync_is_not_lost():
     """无轮询模式下，sync 之后到达的信号必须触发下一轮，不能永久睡死。"""
     worker = Worker.__new__(Worker)
-    worker.options = SimpleNamespace(worker_id="w1", poll_interval_seconds=0)
+    worker.options = WorkerOptions(worker_id="w1", poll_interval_seconds=0)
+    worker._evidence_interval = lambda: 1.0
     worker.log = lambda _message: None
     worker.wake_event = threading.Event()
     calls = []
@@ -43,6 +43,27 @@ def test_notification_arriving_during_empty_sync_is_not_lost():
     with pytest.raises(KeyboardInterrupt):
         worker.run_forever()
     assert calls == [1, 2]
+
+
+def test_listen_only_timeout_refreshes_deployment_without_claiming_tasks(monkeypatch):
+    worker = Worker.__new__(Worker)
+    worker.options = WorkerOptions(worker_id="w1", poll_interval_seconds=0)
+    worker._evidence_interval = lambda: 1.0
+    worker.log = lambda _: None
+    worker.wake_event = threading.Event()
+    calls = []
+    monkeypatch.setattr(worker.wake_event, "wait", lambda timeout: len(calls) > 1)
+
+    def run_once():
+        calls.append("claim")
+        if len(calls) > 1:
+            raise KeyboardInterrupt
+
+    worker.run_once = run_once
+    worker._refresh_deployment_evidence = lambda *, sync: calls.append(("deployment", sync))
+    with pytest.raises(KeyboardInterrupt):
+        worker.run_forever()
+    assert calls == ["claim", ("deployment", True), "claim"]
 
 
 def build(tmp_path, *, checks=None, migration=None, host="github"):

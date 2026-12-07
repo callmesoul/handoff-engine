@@ -352,6 +352,13 @@ class TaskStore:
                 other.get("from_status"),
                 other.get("to_status"),
             ) == key:
+                # 同一任务版本可观察到多个部署 SHA；不能把另一份证明当成重复事件。
+                if local_event.get("type") == "deployment.completed" and (
+                    other.get("metadata") != local_event.get("metadata")
+                    or other.get("attempt") != local_event.get("attempt")
+                    or (other.get("actor") or {}).get("kind") != (local_event.get("actor") or {}).get("kind")
+                ):
+                    continue
                 return Path(name).name
         return None
 
@@ -697,6 +704,63 @@ class TaskStore:
         if path.exists():
             raise ConflictError(f"事件已存在，禁止覆盖: {path.name}")
         self._atomic_write(path, event)
+
+    @_serialized
+    def has_observation(self, task: dict, event_type: str, metadata: dict, *, actor_kind: str) -> bool:
+        """Match an observation against the selected task attempt and revision."""
+        for path in self.event_dir(task["id"]).glob("*.json"):
+            try:
+                event = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("schema_version") == 1
+                and event.get("type") == event_type
+                and event.get("task_id") == task["id"]
+                and event.get("attempt") == task["attempt"]
+                and type(event.get("task_revision")) is int
+                and 1 <= event["task_revision"] <= task["revision"]
+                and event.get("metadata") == metadata
+                and isinstance(event.get("actor"), dict)
+                and event["actor"].get("kind") == actor_kind
+            ):
+                return True
+        return False
+
+    @_serialized
+    def record_observation(
+        self, task_id: str, *, event_type: str, summary: str, actor: Actor,
+        metadata: dict, current: Callable[[dict], bool],
+    ) -> bool:
+        """Append an audit event for the current snapshot, without rewriting it.
+
+        Observations cannot invalidate an in-flight verifier's optimistic lock or
+        conflict with its task file during a rebase. Multiple observers may race
+        to record the same fact; they never overwrite one another's events.
+        """
+        written = False
+        for attempt in range(self.max_retries):
+            try:
+                self.sync()
+                if not written:
+                    task = self._read(task_id)
+                    if not current(task) or self.has_observation(task, event_type, metadata, actor_kind=actor.kind):
+                        return False
+                    event = self._build_event(
+                        task, event_type=event_type, actor=actor, summary=summary,
+                        from_status=None, to_status=None, metadata=metadata,
+                    )
+                    event["occurred_at"] = iso()
+                    self._write_event(event)
+                    self._commit(f"handoff({task_id}): {summary}")
+                    written = True
+                self._push()
+                return True
+            except ConflictError:
+                if attempt + 1 >= self.max_retries:
+                    raise
+        return False
 
     def _only_heartbeats_between(self, task: dict, from_revision: int) -> bool:
         """revision 从 `from_revision` 到当前之间，是不是只有心跳在写？

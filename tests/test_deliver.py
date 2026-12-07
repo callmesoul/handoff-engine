@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 from handoff import ids, schema
-from handoff.cli import main as cli_main
+from handoff.cli import cmd_deliver, main as cli_main
 from handoff.config import Config
 from handoff.deploy import CommitAncestry, VersionProbe
+from handoff.deployment_evidence import EVENT_TYPE, evidence_fields, has_deployment_evidence, refresh_deployment_evidence
 from handoff.store import Actor, TaskStore
 from handoff.verifier import CheckFailure, CheckResult, Verifier
 from handoff.worker import Worker, WorkerOptions
@@ -28,7 +31,7 @@ MERGE_SHA = "b" * 40
 DEPLOYED_SHA = "c" * 40
 
 
-def _make_deployed_task(tmp_path, checks):
+def _make_deployed_task(tmp_path, checks, *, with_proof=True):
     work, _bare = make_store_repo(tmp_path)
     backend = make_bare_remote(tmp_path, "acceptance-api", {"src/orders/Order.java": "class Order {}\n"})
     write_config(
@@ -63,6 +66,11 @@ def _make_deployed_task(tmp_path, checks):
         }
     )
     store.create(task)
+    if with_proof:
+        assert store.record_observation(
+            task["id"], event_type=EVENT_TYPE, summary="测试部署证据", actor=Actor("worker", "test"),
+            metadata=evidence_fields(task, config.env("dev"), DEPLOYED_SHA), current=lambda _task: True,
+        )
     return work, config, store, task
 
 
@@ -328,6 +336,13 @@ def test_sha_drift_during_verification_returns_to_deployed(tmp_path, monkeypatch
     assert final["failure"]["category"] == "environment"
     assert final["failure"]["expected"] == DEPLOYED_SHA
     assert final["failure"]["actual"] == "d" * 40
+    assert final["deployment"]["observed_sha"] == DEPLOYED_SHA
+
+    monkeypatch.setattr(VersionProbe, "fetch", lambda *_: ("d" * 40, None))
+    monkeypatch.setattr(CommitAncestry, "contains", lambda *_: (False, "private repo not readable"))
+    result = cmd_deliver(SimpleNamespace(task_id=task["id"], no_push=False), _config)
+    assert result["result"] == "environment_drift"
+    assert store.get(task["id"])["deployment"]["observed_sha"] == DEPLOYED_SHA
 
 
 def test_final_probe_failure_preserves_last_proven_deployment_sha(tmp_path, monkeypatch):
@@ -343,6 +358,107 @@ def test_final_probe_failure_preserves_last_proven_deployment_sha(tmp_path, monk
     assert final["failure"]["category"] == "environment"
     assert "version endpoint timeout" in final["failure"]["actual"]
     assert schema.errors_for("task", final) == []
+
+
+def test_deployment_snapshot_alone_is_not_ancestry_evidence(tmp_path, monkeypatch):
+    _work, config, store, task = _make_deployed_task(tmp_path, [], with_proof=False)
+    monkeypatch.setattr(VersionProbe, "fetch", lambda *_: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(CommitAncestry, "contains", lambda *_: (False, "private repo not readable"))
+
+    result = cmd_deliver(SimpleNamespace(task_id=task["id"], no_push=False), config)
+    assert result["result"] == "environment_drift"
+    assert store.get(task["id"])["status"] == "deployed"
+
+
+def test_deployment_proof_is_bound_to_attempt_target_repo_and_version_endpoint(tmp_path):
+    _work, config, store, task = _make_deployed_task(tmp_path, [])
+    env = config.env("dev")
+    assert has_deployment_evidence(store, task, env, DEPLOYED_SHA)
+    assert not has_deployment_evidence(store, task, env, "d" * 40)
+    assert not has_deployment_evidence(store, task, replace(env, version_path="/other/version"), DEPLOYED_SHA)
+    assert not has_deployment_evidence(store, task, replace(env, name="other"), DEPLOYED_SHA)
+    assert not has_deployment_evidence(store, {**task, "attempt": 1}, env, DEPLOYED_SHA)
+    assert not has_deployment_evidence(store, {**task, "target": {**task["target"], "repo": "org/other"}}, env, DEPLOYED_SHA)
+    changed_target = {**task, "result": {**task["result"], "merge_sha": "a" * 40}}
+    assert not has_deployment_evidence(store, changed_target, env, DEPLOYED_SHA)
+
+
+def test_backend_publishes_evidence_for_frontend_without_git_access(tmp_path, monkeypatch):
+    work, shared = make_store_repo(tmp_path)
+    frontend = tmp_path / "frontend"
+    git(tmp_path, "clone", str(shared), str(frontend))
+    backend = make_bare_remote(tmp_path, "private-api", {"src/orders/Order.java": "class Order {}\n"})
+    seed = tmp_path / "private-api-seed"
+    base = git(seed, "rev-parse", "HEAD")
+    git(seed, "commit", "--allow-empty", "-m", "target task change")
+    target = git(seed, "rev-parse", "HEAD")
+    git(seed, "commit", "--allow-empty", "-m", "newer dev deployment")
+    deployed = git(seed, "rev-parse", "HEAD")
+    git(seed, "push", "origin", "dev")
+
+    web = repo_entry("org/web", "frontend", tmp_path / "web")
+    write_config(work, repos=[repo_entry("org/api", "backend", backend), web])
+    write_config(frontend, repos=[repo_entry("org/api", "backend", tmp_path / "no-repo-access"), web])
+    backend_config, frontend_config = Config.load(work), Config.load(frontend)
+    actor = Actor("worker", "backend")
+    store = TaskStore(work, backend_config, actor=actor)
+    task = make_task(ids.task_id(), base_sha=base, checks=[])
+    task["status"] = "merged"
+    task["result"]["merge_sha"] = target
+    store.create(task)
+    unmerged = make_task(ids.task_id(), base_sha=base, checks=[])
+    unmerged["status"] = "awaiting_merge"
+    unmerged["result"].update(head_sha=target, branch="pr", pr_number=42)
+    store.create(unmerged)
+
+    worker = Worker(work, backend_config, WorkerOptions(worker_id="backend"), store=store, logger=lambda _: None)
+    live_sha = deployed
+    probes = []
+
+    def fetch(_self, env):
+        probes.append(env.name)
+        return live_sha, None
+
+    monkeypatch.setattr(VersionProbe, "fetch", fetch)
+    monkeypatch.setattr(Verifier, "run", lambda *_args, **_kwargs: [])
+    before = store.get(task["id"])
+    assert worker.run_once() is None  # 无 open 任务，也没开 --wait-deployment
+    assert probes == ["dev"]
+    assert store.get(task["id"]) == before  # 证据单独提交，不推进任务 revision
+    assert not has_deployment_evidence(store, unmerged, backend_config.env("dev"), deployed)
+    head = git(work, "rev-parse", "HEAD")
+    assert refresh_deployment_evidence(store, backend_config, actor=actor, log=lambda _: None) == []
+    assert git(work, "rev-parse", "HEAD") == head
+
+    real_contains = CommitAncestry.contains
+
+    def backend_only(self, *args):
+        assert self.root == work, "前端拿到匹配证据时不应尝试读后端 Git"
+        return real_contains(self, *args)
+
+    monkeypatch.setattr(CommitAncestry, "contains", backend_only)
+    deliver = SimpleNamespace(task_id=task["id"], no_push=False)
+    result = cmd_deliver(deliver, frontend_config)
+    assert (result["result"], result["observed_sha"]) == ("verified", deployed)
+
+    # 未重验的新版本不能复用旧证明；后端自动复查后，已 verified 也可判断当前版本。
+    git(seed, "commit", "--allow-empty", "-m", "another dev deployment")
+    live_sha = git(seed, "rev-parse", "HEAD")
+    git(seed, "push", "origin", "dev")
+    monkeypatch.setattr(CommitAncestry, "contains", lambda self, *args: (
+        real_contains(self, *args) if self.root == work else (False, "private repo not readable")
+    ))
+    verified = store.get(task["id"])
+    assert cmd_deliver(deliver, frontend_config)["result"] == "environment_drift"
+    assert refresh_deployment_evidence(store, backend_config, actor=actor, log=lambda _: None) == [task["id"]]
+    monkeypatch.setattr(CommitAncestry, "contains", backend_only)
+    result = cmd_deliver(deliver, frontend_config)
+    assert (result["result"], result["observed_sha"]) == ("already_verified", live_sha)
+    assert store.get(task["id"]) == verified  # 历史验收和 SHA 未被改写，更没有 accept
+
+    live_sha = base  # 回滚到目标之前，后端不能为它发布正面证明。
+    assert refresh_deployment_evidence(store, backend_config, actor=actor, log=lambda _: None) == []
+    assert not has_deployment_evidence(store, verified, backend_config.env("dev"), base)
 
 
 def test_record_result_unblocks_a_manually_committed_direct_delivery(tmp_path):

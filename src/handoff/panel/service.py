@@ -38,9 +38,11 @@ from ..codex_runner import (
     validate_sandbox,
 )
 from ..config import Config
+from ..deployment_evidence import refresh_deployment_evidence
 from ..errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from ..frontend_session import FrontendSessions
 from ..gitcmd import git, git_out
+from ..sanitize import clean
 from ..scope import profile_options, resolve_scope
 from ..store import Actor, TaskStore
 from ..timeutil import iso, now, parse
@@ -1800,6 +1802,8 @@ class PanelService:
         self._start_wake_server()
         panel = self.config.panel
         poll = max(panel.poll_interval_seconds, 1.0)
+        evidence_interval = max(self.config.deploy_poll.interval_seconds, 1.0)
+        next_evidence_sweep = 0.0
         while not self._auto_stop.is_set():
             self._wake.clear()
             with self._lock:
@@ -1819,6 +1823,22 @@ class PanelService:
                     print(f"[panel] 回收过期租约，重新入队：{expired}", flush=True)
             except Exception:  # noqa: BLE001 - 清扫绝不能把自动循环带崩
                 pass
+            if (
+                self.role == "backend" and mode == "auto" and time.monotonic() >= next_evidence_sweep
+                and self._verify_mutex.acquire(blocking=False)
+            ):
+                try:
+                    store = self._store()
+                    store.sync()
+                    refresh_deployment_evidence(
+                        store, self.config, actor=Actor("worker", panel.worker_id),
+                        log=lambda message: print(f"[panel] {message}", flush=True),
+                    )
+                except HandoffError as exc:
+                    print(f"[panel] 本轮部署证据检查跳过：{clean(exc.message, 500)}", flush=True)
+                finally:
+                    self._verify_mutex.release()
+                    next_evidence_sweep = time.monotonic() + evidence_interval
             # 交付链自动推进：任务最容易停在 delivered/merged/deployed/verifying
             # 等人点「恢复推进/验收」；自动模式下每轮扫一遍能推的就推。
             if mode == "auto":

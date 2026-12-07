@@ -97,6 +97,14 @@ git -C "$HANDOFF_ROOT" pull --ff-only
 
 升级引擎不会改写交接仓；任务状态变化仍只能通过 `handoffctl` 产生。
 
+## 前端无后端源码权限时的部署对齐
+
+- 后端和前端使用同一交接仓、相同的任务仓库 ID 和环境版本 URL。版本接口须返回当前已部署的完整 Git SHA（例如 `{"sha":"..."}`）。后端 Worker 保留读后端 Git 的权限；前端判断是否对齐只需读取交接仓并访问后端 dev API；正常执行 `deliver`、`accept` 仍需要原有的交接仓写入权限。
+- 后端常驻 `handoffctl worker --role backend` 会定期检查待交付和未由前端确认的已验收任务，后端面板/Studio 的自动模式也会检查。不需要 `--wait-deployment` 或为每个任务手动跑命令。只有线上 SHA 与交付 SHA 相同，或 Git 提交图证明线上 SHA 包含交付 SHA 时，才向交接仓追加 `deployment.completed` 证据；不改任务状态、历史检查或前端验收结果。
+- 前端运行 `handoffctl deliver <任务ID> --json` 时实时读取版本，只复用同一任务尝试、仓库、环境、版本接口、交付 SHA 与当前线上 SHA 均匹配的证据。旧快照不算证据。线上换版或找不到匹配证据时，等后端下一轮检查后重试；没有证明就不会放行。已 `verified` 的任务会检查当前版本，但不会假装在新版本上重跑过结构化检查。
+- 证据依赖交接仓的写入权限作为信任边界，不单独签名，不包含后端凭据。`deliver` 不会自动做前端确认；实际在 dev API 上联调通过后，再运行 `handoffctl accept <任务ID>`。
+- 启用时升级两端引擎，并重启实际负责交付的后端 Worker 或自动模式面板/Studio；不需要启动前端 dev 服务。
+
 ## 自检
 
 ```bash

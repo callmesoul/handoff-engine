@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .config import EnvConfig, PollConfig, RepoConfig
+from .config import Config, EnvConfig, PollConfig, RepoConfig
 from .errors import ExecutionError, GitError
 from .gitcmd import git
 from .http_client import HttpClient
@@ -20,6 +20,18 @@ from .sanitize import clean
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _SHA_KEYS = ("sha", "commit", "commit_sha", "git_sha", "revision", "version")
+
+
+def is_full_sha(value: object) -> bool:
+    return isinstance(value, str) and _SHA_RE.fullmatch(value) is not None
+
+
+def configured_probe_client(config: Config) -> HttpClient:
+    return HttpClient(
+        timeout=config.deploy_poll.request_timeout_seconds,
+        deny_cidrs=config.checks.verifier.deny_cidrs,
+        allow_private=getattr(config, "allow_private_http", False),
+    )
 
 
 @dataclass
@@ -130,7 +142,7 @@ class VersionProbe:
             return None, f"{url} 返回的 JSON 不是对象"
         for key in _SHA_KEYS:
             value = payload.get(key)
-            if isinstance(value, str) and _SHA_RE.match(value.strip()):
+            if isinstance(value, str) and is_full_sha(value.strip()):
                 return value.strip(), None
         return None, f"{url} 未返回可识别的完整 SHA（接受字段：{', '.join(_SHA_KEYS)}）"
 

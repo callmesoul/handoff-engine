@@ -16,7 +16,11 @@ from typing import Callable
 from . import merge_gate, secrets as secret_files, state
 from .codex_runner import CodexRunner, build_prompt
 from .config import Config
-from .deploy import CommitAncestry, wait_for_deployment
+from .deploy import CommitAncestry, VersionProbe, configured_probe_client, wait_for_deployment
+from .deployment_evidence import (
+    EVENT_TYPE, PENDING_DEPLOYMENT, deployment_target, evidence_fields, refresh_deployment_evidence,
+    require_snapshot, set_aligned_deployment, unmerged_pr,
+)
 from .errors import ConflictError, GateError, HandoffError, LeaseError, SchemaError, TaskNotFound
 from .git_host import get_host
 from .gitcmd import resolve_remote_ref
@@ -117,6 +121,7 @@ class Worker:
         )
         self.host = host  # None 时按仓库配置的 host 现场构造
         self._invalid_tasks: dict[str, str] = {}
+        self._next_evidence_sweep = 0.0
 
     @property
     def executor_name(self) -> str:
@@ -125,21 +130,29 @@ class Worker:
 
     # -- 主循环 ------------------------------------------------------------
     def run_forever(self) -> None:
-        if self.wake_event is not None and self.options.poll_interval_seconds <= 0:
-            mode = "局域网通知唤醒（不轮询）"
+        listen_only = self.wake_event is not None and self.options.poll_interval_seconds <= 0
+        probe_on_timeout = listen_only and self.options.target_role == "backend"
+        if listen_only:
+            mode = "局域网通知唤醒（不轮询待处理任务）"
+            if probe_on_timeout:
+                mode += f" + {self._evidence_interval()}s 部署检查"
         elif self.wake_event is not None:
             mode = f"局域网通知唤醒 + {self.options.poll_interval_seconds}s 兜底轮询"
         else:
             mode = f"轮询间隔 {self.options.poll_interval_seconds}s"
         self.log(f"worker {self.options.worker_id} 启动，{mode}")
+        evidence_only = False
         while True:
             # 先清旧信号再同步任务仓。同步期间到达的新信号会保持 set，避免在
             # run_once 返回空之后、进入 wait 之前被清掉而永久丢失。
-            if self.wake_event is not None:
+            if self.wake_event is not None and not evidence_only:
                 self.wake_event.clear()
             processed = None
             try:
-                processed = self.run_once()
+                if evidence_only:
+                    self._refresh_deployment_evidence(sync=True)
+                else:
+                    processed = self.run_once()
             except HandoffError as exc:
                 self.log(f"本轮出错：{exc.code}: {exc.message}")
             except Exception as exc:  # noqa: BLE001 - 常驻进程不能因为单次异常退出
@@ -147,9 +160,30 @@ class Worker:
             if processed is None:
                 if self.wake_event is not None:
                     timeout = self.options.poll_interval_seconds if self.options.poll_interval_seconds > 0 else None
-                    self.wake_event.wait(timeout=timeout)
+                    if probe_on_timeout:
+                        # 没有新任务通知也可能换版；只重验部署，不轮询待处理任务。
+                        timeout = self._evidence_interval()
+                    woke = self.wake_event.wait(timeout=timeout)
+                    evidence_only = probe_on_timeout and not woke
                 else:
                     self.sleeper(self.options.poll_interval_seconds)
+
+    def _evidence_interval(self) -> float:
+        return max(1.0, self.config.deploy_poll.interval_seconds)
+
+    def _refresh_deployment_evidence(self, *, sync: bool = False) -> None:
+        if self.options.target_role != "backend" or time.monotonic() < self._next_evidence_sweep:
+            return
+        try:
+            if sync:
+                self.store.sync()
+            refresh_deployment_evidence(
+                self.store, self.config, actor=Actor("worker", self.options.worker_id), log=self.log,
+            )
+        except HandoffError as exc:
+            self.log(f"本轮部署证据检查跳过：{clean(exc.message, 500)}")
+        finally:
+            self._next_evidence_sweep = time.monotonic() + self._evidence_interval()
 
     def run_once(self) -> str | None:
         self.store.sync()
@@ -157,6 +191,7 @@ class Worker:
         expired = self.store.expire_stale(actor=Actor("system", f"{self.options.worker_id}-sweep"))
         if expired:
             self.log(f"回收过期租约：{', '.join(expired)}")
+        self._refresh_deployment_evidence()
         candidates = [
             t
             for t in self.store.list_tasks(status="open", sync=False)
@@ -960,39 +995,46 @@ class Worker:
 
     def _wait_deployment(self, task_id: str, merge_sha: str) -> None:
         task = self.store.get(task_id)
-        env_name = task["deployment"]["environment"] or task["acceptance"]["environment"]
-        env = self.config.env(env_name)
+        if task["status"] not in PENDING_DEPLOYMENT or unmerged_pr(task) or deployment_target(task) != merge_sha:
+            return
+        env = self.config.env(task["acceptance"]["environment"])
         repo = self.config.repo(task["target"]["repo"])
         ancestry = CommitAncestry(self.root, repo)
         outcome = wait_for_deployment(
             env,
             merge_sha,
             self.config.deploy_poll,
+            probe=VersionProbe(configured_probe_client(self.config)),
             logger=self.log,
             contains=ancestry.contains,
         )
-        if outcome.status != "deployed":
-            task = self.store.get(task_id)
-            self.store.update(
-                task_id,
-                expected_revision=task["revision"],
-                mutate=lambda t: _set_deployment(t, "timeout" if outcome.status == "timeout" else "failed", outcome, merge_sha),
-                event_type="deployment.failed",
-                summary=f"部署未对齐（{outcome.status}）：{clean(outcome.error or '', 120)}",
-                actor=Actor("worker", self.options.worker_id),
-                metadata={"observed_sha": outcome.observed_sha, "target_sha": merge_sha},
+        actor = Actor("worker", self.options.worker_id)
+        try:
+            if outcome.status != "deployed":
+                def mark_pending(current: dict) -> None:
+                    require_snapshot(current, task)
+                    _set_deployment(current, outcome.status, outcome, merge_sha)
+
+                self.store.update(
+                    task_id, expected_revision=task["revision"], mutate=mark_pending,
+                    event_type="deployment.failed",
+                    summary=f"部署未对齐（{outcome.status}）：{clean(outcome.error or '', 120)}",
+                    actor=actor, metadata={"observed_sha": outcome.observed_sha, "target_sha": merge_sha},
+                )
+                return
+
+            def mark_deployed(current: dict) -> None:
+                require_snapshot(current, task)
+                set_aligned_deployment(current, env, merge_sha, outcome.observed_sha)
+
+            self.store.transition(
+                task_id, "deployed", expected_revision=task["revision"],
+                summary=f"环境已包含目标 {merge_sha[:12]}（当前 {outcome.observed_sha[:12]}）",
+                actor=actor, mutate=mark_deployed, event_type=EVENT_TYPE,
+                metadata=evidence_fields(task, env, outcome.observed_sha),
             )
-            return
-        task = self.store.get(task_id)
-        self.store.transition(
-            task_id,
-            "deployed",
-            expected_revision=task["revision"],
-            summary=f"环境已包含目标 {merge_sha[:12]}（当前 {outcome.observed_sha[:12]}）",
-            actor=Actor("worker", self.options.worker_id),
-            mutate=lambda t: _set_deployment(t, "deployed", outcome, merge_sha),
-            metadata={"target_sha": merge_sha, "observed_sha": outcome.observed_sha},
-        )
+        except ConflictError:
+            self.log(f"{task_id}: 等待部署时任务已更新，跳过本次部署记录")
 
     def _deliver_direct(self, task: dict, workspace, paths: list[str], worktree, outcome) -> None:
         """直接目录模式：代码已经在用户的项目里，默认不提交、不推送、不建 PR。

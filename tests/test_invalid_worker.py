@@ -2,20 +2,24 @@
 
 from types import SimpleNamespace
 
+from handoff.config import PollConfig
 from handoff.errors import SchemaError
 from handoff.worker import Worker, WorkerOptions
 
 
 def make_worker(tmp_path):
-    task = {"id": "invalid", "created_at": "2026-01-01", "revision": 1, "target": {"base_sha": "a" * 40}}
+    task = {"id": "invalid", "created_at": "2026-01-01", "revision": 1,
+            "target": {"repo": "org/api", "base_sha": "a" * 40}}
     claims, logs = [], []
     def claim(task_id, **kwargs):
         claims.append(task_id)
         return {"id": task_id, "attempt": 1}
     store = SimpleNamespace(sync=lambda: None, expire_stale=lambda **kw: [],
-                            list_tasks=lambda **kw: [task], claim=claim)
-    worker = Worker(tmp_path, SimpleNamespace(), WorkerOptions(worker_id="test"),
+                            list_tasks=lambda **kw: [task] if kw.get("status") == "open" else [], claim=claim)
+    config = SimpleNamespace(deploy_poll=PollConfig(), repo=lambda _id: object())
+    worker = Worker(tmp_path, config, WorkerOptions(worker_id="test"),
                     store=store, codex=object(), logger=logs.append)
+    worker._resolve_base = lambda t, _repo: t["target"]["base_sha"]
     if hasattr(worker.options, "auto_claim"):
         worker.options.auto_claim = True
     worker._is_for_me = lambda task: True
@@ -39,7 +43,8 @@ def test_invalid_task_waits_and_reports_details_once(tmp_path):
 
 def test_invalid_task_does_not_block_valid_task(tmp_path):
     worker, task, claims, logs = make_worker(tmp_path)
-    worker.store.list_tasks = lambda **kw: [task, {"id": "valid", "created_at": "2026-01-02", "target": {"base_sha": "a" * 40}}]
+    valid = {**task, "id": "valid", "created_at": "2026-01-02"}
+    worker.store.list_tasks = lambda **kw: [task, valid] if kw.get("status") == "open" else []
     assert worker.run_once() == "valid"
     assert claims == ["valid"]
     # 修正后的同一任务可被再次领取，不会被永久隔离。

@@ -21,7 +21,11 @@ from . import doctor, executil, ids, notification, schema, state
 from . import secrets as _secret_files
 from .codex_runner import CodexRunner
 from .config import Config, find_root
-from .deploy import CommitAncestry, VersionProbe, wait_for_deployment
+from .deploy import CommitAncestry, VersionProbe, configured_probe_client, is_full_sha, wait_for_deployment
+from .deployment_evidence import (
+    PENDING_DEPLOYMENT, delivery_identity, deployment_target, has_deployment_evidence,
+    require_snapshot, set_aligned_deployment, unmerged_pr,
+)
 from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from .frontend_session import FrontendDispatcher, FrontendSessions
 from .gitcmd import git, resolve_remote_ref, run
@@ -841,16 +845,14 @@ def cmd_deliver(args, config: Config) -> dict:
     task = store.get(args.task_id)
     task_id = task["id"]
 
-    if task["status"] in ("verified",):
-        return {"id": task_id, "result": "already_verified", "checks": task["result"]["checks"]}
-    if task["status"] not in ("merged", "deployed", "verifying", "delivered", "awaiting_merge"):
+    if task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
         return {
             "id": task_id,
             "result": "not_ready",
             "status": task["status"],
             "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
         }
-    if task["status"] in ("delivered", "awaiting_merge") and (task.get("result") or {}).get("pr_number"):
+    if unmerged_pr(task):
         return {
             "id": task_id,
             "result": "not_ready",
@@ -860,29 +862,37 @@ def cmd_deliver(args, config: Config) -> dict:
 
     env_name = task["acceptance"]["environment"]
     env = config.env(env_name)
-    probe = VersionProbe(_probe_client(config))
-    ancestry = CommitAncestry(root, config.repo(task["target"]["repo"]))
+    probe = VersionProbe(configured_probe_client(config))
+    target_sha = deployment_target(task)
+    if not is_full_sha(target_sha):
+        raise HandoffError("任务缺少 merge_sha/head_sha，无法对齐部署")
+    ancestry = None
 
-    if task["status"] in ("merged", "delivered", "awaiting_merge"):
-        # merged：PR 已合并，等环境部署；delivered/awaiting_merge：目录模式没有合并环节，
-        # 改动已直接提交在目标分支（head_sha 即目标），同样先对齐部署
-        target = (
-            task["deployment"].get("target_sha")
-            or task["result"].get("merge_sha")
-            or task["result"].get("head_sha")
-        )
-        if not target:
-            raise HandoffError("任务缺少 merge_sha/head_sha，无法对齐部署")
+    def contains(target: str, observed: str) -> tuple[bool, str | None]:
+        nonlocal ancestry
+        if target == observed:
+            return True, None
+        # 等部署期间，后端可能刚推送证据；同步后只查同一份交付的数据。
+        current = store.get(task_id)
+        if delivery_identity(current) != delivery_identity(task) or unmerged_pr(current):
+            raise ConflictError(f"{task_id}: 等待部署期间交付目标已更新，请重试")
+        if has_deployment_evidence(store, current, env, observed):
+            return True, None
+        if ancestry is None:
+            ancestry = CommitAncestry(root, config.repo(task["target"]["repo"]))
+        return ancestry.contains(target, observed)
+
+    proven_observed = None
+    if task["status"] in PENDING_DEPLOYMENT:
         outcome = wait_for_deployment(
             env,
-            target,
+            target_sha,
             config.deploy_poll,
             probe=probe,
             sleep=_sleep,
             logger=_log,
-            contains=ancestry.contains,
+            contains=contains,
         )
-        task = store.get(task_id)
         if outcome.status != "deployed":
             failure = _failure_record(
                 stage="deploy",
@@ -894,7 +904,8 @@ def cmd_deliver(args, config: Config) -> dict:
             )
 
             def mark_deployment_pending(t: dict) -> None:
-                _deployment(t, "timeout" if outcome.status == "timeout" else "failed", outcome, target)
+                require_snapshot(t, task)
+                _deployment(t, "timeout" if outcome.status == "timeout" else "failed", outcome, target_sha)
                 t["failure"] = failure
 
             store.update(
@@ -903,50 +914,45 @@ def cmd_deliver(args, config: Config) -> dict:
                 mutate=mark_deployment_pending,
                 event_type="deployment.failed",
                 summary=f"部署未对齐：{clean(outcome.error or '', 120)}",
-                metadata={"target_sha": target, "observed_sha": outcome.observed_sha},
+                metadata={"target_sha": target_sha, "observed_sha": outcome.observed_sha},
             )
             return {
                 "id": task_id,
                 "result": "deployment_not_ready",
-                "target_sha": target,
+                "target_sha": target_sha,
                 "observed_sha": outcome.observed_sha,
                 "error": outcome.error,
                 "failure": failure,
-                "message": "部署没完成；已保留为环境异常，不判定任务失败",
+                "message": "部署尚未对齐或缺少部署证据；等后端自动重验后再试",
             }
-        task = store.get(task_id)
+        proven_observed = outcome.observed_sha
 
         def mark_deployed(t: dict) -> None:
-            _deployment(t, "deployed", outcome, target)
+            require_snapshot(t, task)
+            set_aligned_deployment(t, env, target_sha, proven_observed)
             t["failure"] = None
 
-        store.transition(
+        task = store.transition(
             task_id,
             "deployed",
             expected_revision=task["revision"],
-            summary=f"环境已包含目标 {target[:12]}（当前 {outcome.observed_sha[:12]}）",
+            summary=f"环境已包含目标 {target_sha[:12]}（当前 {proven_observed[:12]}）",
             mutate=mark_deployed,
-            metadata={"target_sha": target, "observed_sha": outcome.observed_sha},
+            metadata={"target_sha": target_sha, "observed_sha": proven_observed},
         )
-        task = store.get(task_id)
 
-    target_sha = (
-        task["deployment"].get("target_sha")
-        or task["result"].get("merge_sha")
-        or task["result"].get("head_sha")
-    )
     observed, error = probe.fetch(env)
-    previously_proven = (
-        task["deployment"].get("status") == "deployed"
-        and observed == task["deployment"].get("observed_sha")
-    )
-    contains_target, relation_error = (False, None)
-    if observed:
-        contains_target = previously_proven or observed == target_sha
-        if not contains_target:
-            contains_target, relation_error = ancestry.contains(target_sha, observed)
+    contains_target, relation_error = False, None
+    if not error and is_full_sha(observed):
+        contains_target, relation_error = (True, None) if observed == proven_observed else contains(target_sha, observed)
+    if contains_target and task["status"] == "verified":
+        require_snapshot(store.get(task_id), task)
+        return {
+            "id": task_id, "result": "already_verified", "checks": task["result"]["checks"],
+            "target_sha": target_sha, "observed_sha": observed,
+            "message": "当前环境已包含交付提交；结构化检查是历史结果，前端联调通过后再 accept",
+        }
     if not contains_target:
-        task = store.get(task_id)
         detail = error or relation_error or "环境提交不包含目标提交"
         failure = _failure_record(
             stage="deploy",
@@ -955,28 +961,27 @@ def cmd_deliver(args, config: Config) -> dict:
             category="environment",
             expected=f"环境提交包含目标 {target_sha}",
             actual=observed or "无法读取环境提交",
-            remediation="检查部署状态、版本接口和验收机仓库读取权限后重试 deliver",
+            remediation="检查版本接口和部署状态，等后端 Worker 发布当前版本的部署证据后重试 deliver",
             retryable=True,
         )
 
         def record_environment_drift(t: dict) -> None:
-            # 已证明部署过的任务不能因一次探测异常退化成 task.failed；保留 deployed
-            # 状态，下一次 deliver 会重新探测。尚在 merged 时则记录独立部署失败。
-            if t["status"] not in ("deployed", "verifying"):
-                _deployment(t, "failed", _Outcome(observed, detail), target_sha)
-            elif t["status"] == "verifying":
+            require_snapshot(t, task)
+            # 不用未证明的 SHA 覆盖历史部署，也不把环境问题当成任务失败。
+            if t["status"] == "verifying":
                 state.assert_transition("verifying", "deployed", task_id)
                 t["status"] = "deployed"
             t["failure"] = failure
 
-        store.update(
-            task_id,
-            expected_revision=task["revision"],
-            mutate=record_environment_drift,
-            event_type="verification.deferred" if task["status"] in ("deployed", "verifying") else "deployment.failed",
-            summary="环境版本未包含目标任务，验收延期",
-            metadata={"target_sha": target_sha, "observed_sha": observed},
-        )
+        if task["status"] != "verified":
+            store.update(
+                task_id,
+                expected_revision=task["revision"],
+                mutate=record_environment_drift,
+                event_type="verification.deferred",
+                summary="环境版本未证明包含目标任务，验收延期",
+                metadata={"target_sha": target_sha, "observed_sha": observed},
+            )
         return {
             "id": task_id,
             "result": "environment_drift",
@@ -987,24 +992,27 @@ def cmd_deliver(args, config: Config) -> dict:
         }
 
     if task["status"] == "deployed":
-        task = store.get(task_id)
-        store.transition(
+        def begin_verification(t: dict) -> None:
+            require_snapshot(t, task)
+            set_aligned_deployment(t, env, target_sha, observed)
+            t["failure"] = None
+
+        task = store.transition(
             task_id,
             "verifying",
             expected_revision=task["revision"],
             summary="开始验收",
-            mutate=lambda t: t.__setitem__("failure", None),
+            mutate=begin_verification,
             metadata={"observed_sha": observed},
         )
-        task = store.get(task_id)
 
-    verifier = Verifier(root, config, client=_probe_client(config))
+    verifier = Verifier(root, config, client=configured_probe_client(config))
     # 这次验收是以哪个 revision 为基准写结论的:下面所有落盘都按它做乐观锁。
     base_revision = task["revision"]
     results = verifier.run(task, observed_sha=observed)
     final_observed, final_probe_error = probe.fetch(env)
-    probe_failed = final_observed is None
-    drifted = final_observed is not None and final_observed != observed
+    probe_failed = bool(final_probe_error) or not is_full_sha(final_observed)
+    drifted = not probe_failed and final_observed != observed
 
     checks = [r.as_dict() for r in results]
     failed = [r for r in results if r.status in ("failed", "error")]
@@ -1018,11 +1026,11 @@ def cmd_deliver(args, config: Config) -> dict:
     product_failures = [r for r in blocking_failures if r not in environment_failures]
 
     def mutate(t: dict) -> None:
+        require_snapshot(t, task)
         t["result"]["checks"] = checks
-        # 探测失败时保留上一次已经证明的部署 SHA，不能破坏 deployed 的证据。
-        if final_observed is not None:
-            t["deployment"]["observed_sha"] = final_observed
-        t["deployment"]["updated_at"] = iso()
+        # 漂移只记在失败记录里，不允许把未经证明的新版本写成已对齐。
+        if not (probe_failed or drifted):
+            set_aligned_deployment(t, env, target_sha, observed)
 
     # 对端(另一台机器上的同一个交接仓)可能在我们跑检查的这段时间里已经写下了
     # 同一轮结论。再写一遍只会产生"语义重复分叉":两端各有一份 r+1 快照,rebase
@@ -1032,8 +1040,12 @@ def cmd_deliver(args, config: Config) -> dict:
         peer["status"] == "deployed"
         and (peer.get("failure") or {}).get("category") == "environment"
     )
-    if peer["revision"] > base_revision and (
-        peer["status"] in ("verified", "failed") or peer_deferred
+    if (
+        peer["revision"] > base_revision
+        and delivery_identity(peer) == delivery_identity(task)
+        and not (probe_failed or drifted)
+        and peer["deployment"].get("observed_sha") == observed
+        and (peer["status"] in ("verified", "failed") or peer_deferred)
     ):
         peer_result = {
             "verified": "verified",
@@ -1201,16 +1213,12 @@ def cmd_deliver(args, config: Config) -> dict:
         "summary": summarize(results),
         "checks": checks,
         "warning_count": len(warnings),
+        "target_sha": target_sha,
+        "observed_sha": observed,
     }
     if notification_result is not None:
         result["completion_notification"] = notification_result
     return result
-
-
-class _Outcome:
-    def __init__(self, observed, error):
-        self.observed_sha = observed
-        self.error = error
 
 
 def _failure_record(
@@ -1252,16 +1260,6 @@ def _deployment(task: dict, status: str, outcome, target_sha: str | None = None)
     deployment["observed_sha"] = outcome.observed_sha
     deployment["updated_at"] = iso()
     deployment["error"] = clean(outcome.error or "", 2000) if status != "deployed" else None
-
-
-def _probe_client(config: Config):
-    from .http_client import HttpClient
-
-    return HttpClient(
-        timeout=config.deploy_poll.request_timeout_seconds,
-        deny_cidrs=config.checks.verifier.deny_cidrs,
-        allow_private=getattr(config, "allow_private_http", False),
-    )
 
 
 def current_agent_session() -> tuple[str, str]:
@@ -1827,7 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--poll-interval",
         type=float,
         default=None,
-        help="无监听时默认 15 秒；启用 --listen 时默认 0（只由通知唤醒）",
+        help="待处理任务的轮询间隔：无监听时默认 15 秒；启用 --listen 时默认 0（只由通知唤醒）",
     )
     p.add_argument("--listen", help="监听局域网唤醒，格式 HOST:PORT；写 config 使用 local.yaml 配置")
     p.add_argument("--auto-merge", action="store_true")
