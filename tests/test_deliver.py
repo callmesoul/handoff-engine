@@ -649,6 +649,96 @@ def test_deliver_reuses_peer_deferred_conclusion(tmp_path, monkeypatch):
     assert len(deferred) == 1
 
 
+def test_force_deliver_without_target_uses_current_env_sha(tmp_path, monkeypatch):
+    """「直接进入验收」对没有任何交付物的任务：以环境当前版本为目标，直接跑检查。
+
+    回归：以前没有 merge_sha/head_sha 的任务会被 studio 层拦下，报「没有可验收的
+    交付物」。force 路径现在把环境此刻在跑的 SHA 记为 target/observed，让任务合法
+    进入 deployed → verifying → verified，检查结论仍由真实检查决定。
+    """
+    work, _bare = make_store_repo(tmp_path)
+    backend = make_bare_remote(tmp_path, "api-force", {"src/orders/Order.java": "class Order {}\n"})
+    write_config(
+        work,
+        repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)],
+        environments=[
+            {
+                "name": "dev",
+                "url": "https://force.example.invalid",
+                "version_path": "/version",
+                "shared": False,
+                "concurrency_group": "deploy-dev",
+            }
+        ],
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "w1"))
+    check = {
+        "id": "now",
+        "type": "http",
+        "method": "GET",
+        "url": "{base_url}/now",
+        "expect_status": 200,
+    }
+    task = make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev"), checks=[check])
+    # 没有任何交付物：没有 PR、没有分支、没有 head_sha/merge_sha
+    store.create(task)
+
+    # 环境当前在跑的就是这个 SHA；force 路径把它当作对齐目标
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(
+        Verifier,
+        "run",
+        lambda _self, _task, **_kwargs: [
+            CheckResult(id="now", status="passed", output="ok", started_at="2026-11-05T00:00:00Z", duration_ms=1, severity="blocking", failure=None)
+        ],
+    )
+
+    code = cli_main(["--root", str(work), "deliver", task["id"], "--force"])
+    assert code == 0
+    final = store.get(task["id"])
+    assert final["status"] == "verified"
+    assert final["deployment"]["target_sha"] == DEPLOYED_SHA
+    assert final["deployment"]["observed_sha"] == DEPLOYED_SHA
+    assert final["result"]["checks"][0]["status"] == "passed"
+    assert schema.errors_for("task", final) == []
+
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+    assert any(e["type"] == "deployment.completed" and "强制验收" in e.get("summary", "") for e in events)
+    assert any(e["type"] == "verification.completed" for e in events)
+
+
+def test_force_deliver_without_target_but_probe_fails_reports_error(tmp_path, monkeypatch):
+    """强制验收读不到环境版本时如实报错，不伪造一个 SHA 写进任务单。"""
+    work, _bare = make_store_repo(tmp_path)
+    backend = make_bare_remote(tmp_path, "api-force2", {"src/orders/Order.java": "class Order {}\n"})
+    write_config(
+        work,
+        repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)],
+        environments=[
+            {
+                "name": "dev",
+                "url": "https://force.example.invalid",
+                "version_path": "/version",
+                "shared": False,
+                "concurrency_group": "deploy-dev",
+            }
+        ],
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "w1"))
+    task = make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev"), checks=[])
+    store.create(task)
+
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (None, "版本接口不可达"))
+    code = cli_main(["--root", str(work), "deliver", task["id"], "--force"])
+    assert code == 1  # handoff_error
+    final = store.get(task["id"])
+    assert final["status"] == "open"
+    assert final["deployment"]["status"] == "pending"
+    assert not final["deployment"]["target_sha"]
+
+
 def test_record_result_rejects_a_malformed_sha(tmp_path):
     """写坏 sha 会让部署永远对不上，宁可在入口就拒绝。"""
     work, _bare = make_store_repo(tmp_path)

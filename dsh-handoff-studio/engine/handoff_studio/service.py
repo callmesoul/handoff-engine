@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 
 from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
-from handoff.errors import ConfigError, HandoffError, SchemaError
+from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
 from handoff.timeutil import now, parse
 from handoff.panel import service as panel_service
 from handoff.panel.service import PanelService, _clean_path
@@ -214,11 +214,9 @@ class StudioService(PanelService):
             logger=lambda message: self._pump_log(message),
         )
         self._notifications.start()
-        # 父类 `_wake_status` 的默认文案是「未启动（手动模式）」。落盘 mode 是 auto 时
-        # 这句话是错的（重启后、真正拉起之前），会把人往「是不是手动模式」上带偏。
-        # 先给一句准确的，`resume_saved_mode()` 起来后会覆盖成真实地址。
-        if self._panel_state.get("mode") == "auto":
-            self._wake_status = {"ok": False, "reason": "重启后尚未启动，等待恢复自动模式"}
+        # 唤醒监听现在与模式无关(半自动也要常开 8788),这句初值在任何模式下都适用,
+        # 构造完到真正 bind 之间只是一瞬,`resume_saved_mode()` 起来后会覆盖成真实地址。
+        self._wake_status = {"ok": False, "reason": "重启后尚未启动，等待恢复唤醒监听"}
 
     def _pump_log(self, message: str) -> None:
         """通知线程的日志：有执行中的 run 就并进它的实况，否则只留在泵的状态里。"""
@@ -420,6 +418,12 @@ class StudioService(PanelService):
                     self._panel_state["auto"]["max_parallel"] = patch["max_parallel"]
                     self._save_state()
                 result["auto"]["max_parallel"] = patch["max_parallel"]
+        # 半自动:父类切到手动会顺手停掉唤醒监听,但那停掉的是「自动认领」而不是
+        # 「收单」。前端推来的 task.created 由 WakeServer 自己落 inbox,只要 8788
+        # 在听就收得到,所以这里立刻把它补回来,别让端口跟着模式一起黑掉。
+        if self._panel_state.get("mode") != "auto":
+            self._ensure_wake_listener()
+            result["wake_listener"] = dict(self._wake_status)
         return result
 
     def resume_saved_mode(self) -> dict:
@@ -437,14 +441,41 @@ class StudioService(PanelService):
         显式 `set_mode` 了一次。这里把同一个动作补在引擎自己身上：存的是 auto，
         起来就恢复 auto，不需要人工再点一次。
 
-        手动模式什么都不做——那是父类构造后的原始状态，本来就对。
+        手动模式也把唤醒监听拉起来（半自动：只收单，不认领），只是不建自动线程。
         """
         if self._panel_state.get("mode") != "auto":
+            # 半自动(手动)也要把 8788 拉起来:重启后前端照样能推单,只是任务停在
+            # open 等人点执行,不会自动认领。收单与认领从此解耦。
+            self._ensure_wake_listener()
             return self.state()
         if self._auto_thread is not None and self._auto_thread.is_alive():
             return self.state()
         self._ensure_auto_loop()
         return self.state()
+
+    def _ensure_wake_listener(self) -> None:
+        """把 8788 唤醒监听拉起来(幂等)。
+
+        「半自动」= 收单与认领解耦:前端推来的 `task.created` 由 WakeServer 自己
+        落 inbox,只要端口在听就收得到;认不认领才由 `mode` 决定。手动模式下任务
+        停在 open 等人点「执行」,不会自动跑——这正是半自动与全自动的区别。
+
+        所以唤醒监听不再挂在自动线程上:切模式、重启恢复都会走到这里。
+        """
+        if self._wake_server is None:
+            self._start_wake_server()
+
+    def _start_wake_server(self) -> None:
+        """幂等版:已经起过就直接返回。
+
+        父类的 `_start_wake_server` 不判重,而半自动下手动模式已经绑过 8788,
+        切回全自动时自动线程会再调一次——第二次 bind 必然失败,反而把
+        `wake_listener` 写成失败原因,端口明明好好的。判重放在最前面,
+        真实失败(端口被旧 worker 占着)仍由父类照常记原因。
+        """
+        if self._wake_server is not None:
+            return
+        super()._start_wake_server()
 
     # -- 并发 ----------------------------------------------------------------
     #: 并行上限的硬顶。再多也没意义：每个并行任务都要独占一份模型会话、
@@ -1335,15 +1366,120 @@ class StudioService(PanelService):
         """手动把 outbox 里到期的完成通知发一轮（面板兜底按钮 / 排障用）。"""
         return self._notifications.flush()
 
-    def deliver(self, task_id: str) -> dict:
+    def deliver(self, task_id: str, force: bool = False) -> dict:
         """验收（deliver）：同样是后台线程，结束后立刻发通知。
 
         与 advance 同一个坑：cmd_deliver 把任务推到 verified 只写 outbox，
         没有常驻 notifier 就永远发不出去。
+
+        ``force=True``（面板「直接进入验收」）：跳过「到达可验收状态」的
+        状态门槛和对交付物的硬性要求，直接跑 cmd_deliver 的部署对齐 + 检查。
+        没有 merge_sha/head_sha 的任务由 cmd_deliver 以环境当前版本为目标完成
+        对齐，检查结论仍由真实检查决定，绝不伪造通过。
         """
-        result = super().deliver(task_id)
+        if force:
+            self._force_to_deliverable(task_id)
+        result = super().deliver(task_id, force=force)
         self._watch_deliver(task_id)
         return result
+
+    # cmd_deliver 接受的状态；目录模式没有合并环节，delivered/awaiting_merge
+    # 且带 PR 的任务会被它要求先合并，这里直接归一到 merged。
+    _DELIVERABLE = frozenset({"merged", "deployed", "verifying"})
+    # 可强制进入验收的状态：除终态 cancelled 外的全部状态。open / claimed /
+    # in_progress / failed 这类「还没交付」的任务也允许——人点强制就是明确要
+    # 越过交付链路直接验；但归一到哪个状态由交付证据决定（见
+    # _force_target_status），之后仍由 cmd_deliver 的部署对齐 + 检查决定成败，
+    # 不会伪造通过；没有可部署的目标时直接拒绝，而不是硬写一个 merged。
+    _FORCE_ACCEPTABLE = frozenset(
+        {
+            "open", "claimed", "in_progress", "failed",
+            "delivered", "awaiting_merge", "merged", "deployed", "verifying",
+            "verified", "frontend_accepted",
+        }
+    )
+
+    def _force_to_deliverable(self, task_id: str) -> None:
+        """把任务归一到 cmd_deliver 能直接验收的状态。
+
+        归一目标由任务手里的交付证据决定，不能一律写 merged：语义校验要求
+        merged 必须带 result.merge_sha（PR 模式专属），对一个还没交付的
+        open/failed 任务写 merged 会被 store 原地拒绝，面板只剩一句
+        「任务单校验失败（1 处）」——人既不知道缺什么，也不知道下一步点哪。
+
+        - merged / deployed / verifying：已经可验收，不动。
+        - delivered / awaiting_merge 且没有 PR：目录模式，cmd_deliver 本就接受，
+          不动（与「恢复推进」的目录模式分支一致）。
+        - 有 merge_sha：归一到 merged，cmd_deliver 用它对齐部署。
+        - 没有 merge_sha 但有可部署的 head_sha（PR 模式要 branch+head_sha，
+          目录模式要 worktree+notes，即 delivered 的证据要求）：归一到 delivered。
+        - 有未合并的 PR：拒绝，提示先走「恢复推进」（合并不是验收的职责）。
+        - 什么交付物都没有：不动状态——cmd_deliver 的 force 路径会以环境当前
+          版本为目标完成对齐并跑检查，不需要这里伪造一个交付状态。
+
+        为避免破坏状态机，走 store.update 的原地变更（与 request_reverify 同样
+        的手法），只改 status、记录一条事件；不动代码、不动 result。写入若仍被
+        校验拒绝，把校验原因原样带出来，不留给面板一句天书。
+        """
+        with self._lock:
+            if self._deliver and not self._deliver.get("done"):
+                raise HandoffError(
+                    f"已有验收在进行: {self._deliver.get('task_id')}，稍后再直接验收"
+                )
+            store = self._store(push=True)
+            task = store.peek(task_id)
+            status = task.get("status")
+            if status in self._DELIVERABLE:
+                return
+            if status not in self._FORCE_ACCEPTABLE:
+                raise HandoffError(
+                    f"任务状态 {status!r} 无法直接进入验收"
+                    f"（允许 {', '.join(sorted(self._FORCE_ACCEPTABLE))}）"
+                )
+            if status in ("delivered", "awaiting_merge") and not (task.get("result") or {}).get(
+                "pr_number"
+            ):
+                return
+            target = self._force_target_status(task)
+            if target is None:
+                # 没有可对齐的交付物：留给 cmd_deliver 的 force-no-target 分支处理。
+                return
+            try:
+                store.update(
+                    task_id,
+                    expected_revision=task["revision"],
+                    mutate=lambda t: t.update(status=target),
+                    event_type="task.status_changed",
+                    summary=f"面板：直接进入验收（强制归一到 {target}）",
+                    actor=self.PANEL_ACTOR,
+                    metadata={"force": True, "from_status": status, "to_status": target},
+                )
+            except SchemaError as exc:
+                reasons = "；".join(exc.errors or [])
+                raise ConflictError(
+                    f"任务无法归一到可验收状态（{target}）：{reasons or exc.message}"
+                ) from exc
+
+    @staticmethod
+    def _force_target_status(task: dict) -> str | None:
+        """按交付证据挑一个语义上合法、cmd_deliver 又接受的目标状态。
+
+        挑不出来返回 None：没有可部署的目标时由 cmd_deliver 的 force 路径以
+        环境当前版本为目标完成对齐，不能靠改状态硬造一个 merged 出来。
+        """
+        result = task.get("result") or {}
+        if result.get("merge_sha"):
+            return "merged"
+        pr_number = result.get("pr_number")
+        if pr_number:
+            raise ConflictError(
+                f"PR #{pr_number} 尚未合并，不能直接验收；请先点「恢复推进」完成合并"
+            )
+        if result.get("head_sha") and (
+            result.get("branch") or (result.get("worktree") and result.get("notes"))
+        ):
+            return "delivered"
+        return None
 
     def _watch_deliver(self, task_id: str) -> None:
         def wait_done() -> None:

@@ -92,6 +92,14 @@ Handoff Studio 把执行器接到 DSH 的模型目录上：你在面板顶部选
 
 - **单并发是默认值，不是硬限制。** 隔离 worktree 模式下可以并行（见上一节）；
   指定目录模式恒为串行。并行数默认 1，插件配置 `maxConcurrentRuns` 是宿主侧上限。
+- **所有任务会话共用一个左侧工作区。** DSH 的工作区成员校验要求「会话头 cwd ==
+  工作区路径」，所以以每个任务的隔离 worktree 作工作区，就等于每跑一单侧边栏多一个
+  文件夹（本机实测 `workspace.json` 里一长串 `attempt-1`）。现在会话头挂在仓库根
+  （`<root>/.handoff-run/worktrees/<task>/attempt-<n>` 反推出的那一段），真正的干活
+  目录由 `workingDirectory.set()` 挪进本轮 worktree——工作区只一个，agent 仍各自在
+  自己的目录里改文件。布局反推不出来（目录模式、或宿主没装 `workingDirectory`）时
+  退回老行为：这一轮目录自己一个工作区，保证 agent 不会改错地方。要固定成别的目录
+  用插件配置 `workspaceRoot`。
 - **执行组成固定为 `standard`。** Agent 的实现能力（shell、写文件）来自它绑定的
   preset；不绑定就会继承发起会话的组成，从分析型会话发起的任务会没有工具可用。
   插件在 Agent 发布**之前**把 `agentPreset`（默认 `standard`）挂上去，挂不上直接失败。
@@ -124,6 +132,8 @@ Handoff Studio 把执行器接到 DSH 的模型目录上：你在面板顶部选
     pythonPath: 'C:\Users\you\code\handoff-engine\.venv-win\Scripts\python.exe'
     engineRoot: 'C:\Users\you\code\handoff-store'
     runTimeoutMs: 3600000
+    # 所有任务会话共用的那一个左侧工作区；留空 = 从本轮目录按引擎布局反推仓库根
+    workspaceRoot: 'C:\Users\you\code\handoff-store'
 ```
 
 完整说明见包内 `README.md`。

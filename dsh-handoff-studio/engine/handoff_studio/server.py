@@ -195,7 +195,8 @@ class StudioServer:
                     if path == "/api/deliver":
                         task_id = str(payload.get("task_id") or "")
                         _validate_task_id(task_id)
-                        self._send_json({"ok": True, **owner.service.deliver(task_id)})
+                        force = bool(payload.get("force"))
+                        self._send_json({"ok": True, **owner.service.deliver(task_id, force=force)})
                         return
                     if path.startswith("/api/tasks/") and path.endswith("/run"):
                         task_id = _task_id(path, suffix="/run")

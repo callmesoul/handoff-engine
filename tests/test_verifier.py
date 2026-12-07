@@ -170,6 +170,32 @@ def test_http_check_fails_on_status(tmp_path, http_base):
     assert "404" in results[0].output
 
 
+def test_http_jsonpath_failure_reports_real_assertion_not_http_200(tmp_path, http_base):
+    """状态码通过、后续 JSONPath 断言失败时，失败报告不能写成 HTTP 200。"""
+    checks = [
+        {
+            "id": "required",
+            "type": "http",
+            "method": "GET",
+            "url": "{base_url}/api/orders",
+            "expect_status": 200,
+            "expect_jsonpath": [
+                {"path": "$.status", "equals": "OPEN"},
+                {"path": "$.required"},
+            ],
+        }
+    ]
+    work, config, _store, task = build(tmp_path, acceptance_checks=checks)
+    verifier = Verifier(work, config, client=HttpClient(timeout=2, allow_private=True))
+    result = verifier.run_one(checks[0], task, http_base, None)
+
+    assert result.status == "failed"
+    assert result.failure is not None
+    assert "FAIL $.required" in result.output
+    assert "FAIL $.required" in result.failure.message
+    assert "FAIL $.required" in result.failure.actual
+
+
 def test_warning_and_repairable_keep_real_status_and_structured_failure(tmp_path, http_base):
     checks = [
         {

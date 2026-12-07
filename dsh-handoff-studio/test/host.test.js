@@ -18,13 +18,17 @@ import { EventEmitter } from "node:events";
 import { apply, describeEvent, ROUTE, Config, turnFailureOf } from "../lib/index.js";
 
 /** A minimal Agent: an id plus the Session surface the host reads. */
-function makeAgent(id) {
+function makeAgent(id, headerCwd) {
   return {
     id,
     // 沙箱模式与 preset 选择都是按 session 落的（sandbox/mode、agent-preset/selected）；
     // 这里暴露一个假的 append，才能断言插件真的写进去了，而不只是塞进 agentOptions。
     session: {
       id,
+      // 会话头里的 cwd：工作区归属校验比的是它，不是当前干活目录
+      header: headerCwd === undefined ? {} : { cwd: headerCwd },
+      /** 当前干活目录（workingDirectory 服务的投影，测试里直接挂在 session 上） */
+      workdir: headerCwd,
       appended: [],
       /** 会话日志里记录的组成；resume 时非空，新建时为 null */
       recordedPreset: null,
@@ -142,7 +146,7 @@ async function withPlugin(t, options = {}) {
       optsSeen: [],
       createAgent: async (_owner, opts) => {
         ctx.agentLoop.optsSeen.push(opts);
-        const agent = makeAgent(opts.sessionId);
+        const agent = makeAgent(opts.sessionId, opts.meta?.cwd);
         // 真实宿主在 publish 之前 await setup：组成就是在这里挂上去的
         await opts.setup?.(ctx.agentLoop.agentCtxFor(agent), agent);
         ctx.agentLoop.created.push(agent);
@@ -153,7 +157,7 @@ async function withPlugin(t, options = {}) {
       },
       resume: async (_owner, opts) => {
         ctx.agentLoop.resumed.push(opts.resumeSessionId);
-        const agent = makeAgent(opts.resumeSessionId);
+        const agent = makeAgent(opts.resumeSessionId, options.resumedCwd);
         // 续跑时会话里已经记着上一轮的组成，宿主把它算回 projection
         agent.session.recordedPreset = options.resumedPreset ?? "standard";
         await opts.setup?.(ctx.agentLoop.agentCtxFor(agent), agent);
@@ -176,6 +180,21 @@ async function withPlugin(t, options = {}) {
     },
     // 宿主权限服务默认不装：老测试断言的是「只写 sandbox/mode」的退回路径
     ...(options.permissionPresets ? { permissionPresets: options.permissionPresets } : {}),
+    // 宿主的工作目录服务：默认不装（老测试断言的是「没有它也不影响执行」）。
+    // 装上时才能断言会话头是共享根、而干活目录被挪进了本轮 worktree。
+    ...(options.workingDirectory
+      ? {
+          workingDirectory: {
+            setCalls: [],
+            get: (session) => session?.workdir ?? session?.cwd,
+            set: async (agent, path) => {
+              ctx.workingDirectory.setCalls.push({ agent: agent.id, path });
+              agent.session.workdir = path;
+              return path;
+            },
+          },
+        }
+      : {}),
     agentPresets: {
       selected: [],
       // mount() 是宿主 create/resume 的真正挂载入口（见 presetSetup）
@@ -978,29 +997,36 @@ function fakeWorkspaceRegistry() {
   };
 }
 
-test("a run attaches its session to the workspace without a scope error", async (t) => {
-  const registry = fakeWorkspaceRegistry();
-  const { call, auth, ctx } = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
-
-  const cwd = process.cwd();
-  const started = await call("/agent/run", {
-    method: "POST",
-    headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({
-      cwd,
-      prompt: "implement the thing",
-      requestId: "handoff-ho-1-ws",
-    }),
-  });
-  assert.equal(started.status, 202);
-  const handle = await started.json();
-
+/** 等一次 run 跑完，返回最后一次轮询到的状态。 */
+async function waitFinished(call, auth, runId) {
   let state = null;
   for (let i = 0; i < 200; i += 1) {
-    state = await (await call(`/agent/run/${handle.runId}`, { headers: auth })).json();
+    state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
     if (state.phase === "finished") break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  return state;
+}
+
+/** 起一次 run 并等它跑完。 */
+async function runOnce(want, cwd, requestId) {
+  const started = await want.call("/agent/run", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd, prompt: "implement the thing", requestId }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+  const state = await waitFinished(want.call, want.auth, handle.runId);
+  return { handle, state };
+}
+
+test("a run attaches its session to the workspace without a scope error", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const want = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
+
+  const cwd = process.cwd();
+  const { handle, state } = await runOnce(want, cwd, "handoff-ho-1-ws");
 
   // 关键断言：以前这里会以 "pushLine is not defined" 失败
   assert.equal(state.phase, "finished");
@@ -1020,3 +1046,119 @@ test("a run attaches its session to the workspace without a scope error", async 
     `不应出现归属失败警告，实际：${JSON.stringify(logs)}`,
   );
 });
+
+/**
+ * 左侧工作区不该「一单一文件夹」。
+ *
+ * DSH 的工作区成员校验要求「会话头 cwd == 工作区路径」，所以以前每个任务的隔离
+ * worktree 各成了一个工作区（本机实测 workspace.json 里一长串 attempt-1）。修法：
+ * 会话头挂公共根，干活目录用 workingDirectory.set() 挪进本轮 worktree。
+ *
+ * 这里连跑两组不同任务的 worktree，断言：
+ *  1. 只创建了**一个**工作区，路径是仓库根而不是任何一个 attempt 目录；
+ *  2. 两个会话都登记在同一个工作区里；
+ *  3. 每轮都真的把干活目录切到了自己那个 worktree（否则 agent 会改错地方）。
+ */
+test("every task shares one workspace while working in its own worktree", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+
+  const root = "D:\\handoff\\store-github";
+  const first = `${root}\\.handoff-run\\worktrees\\ho-task-a\\attempt-1`;
+  const second = `${root}\\.handoff-run\\worktrees\\ho-task-b\\attempt-1`;
+
+  const one = await runOnce(want, first, "handoff-ho-ws-a");
+  const two = await runOnce(want, second, "handoff-ho-ws-b");
+
+  for (const state of [one.state, two.state]) {
+    assert.equal(state.phase, "finished");
+    assert.equal(state.error, null);
+  }
+
+  // 1. 只有一个工作区，且是仓库根——不是任何 attempt 目录
+  assert.equal(registry.created.length, 1, `应只有一个工作区，实际：${JSON.stringify(registry.created.map((w) => w.path))}`);
+  assert.equal(registry.created[0].path, root);
+
+  // 2. 两个会话都进同一个工作区（attach 是 prepend，先跑的排在后面）
+  assert.deepEqual(
+    [...registry.created[0].sessionIds].sort(),
+    [one.handle.sessionId, two.handle.sessionId].sort(),
+  );
+
+  // 3. 干活目录各自是自己的 worktree
+  assert.deepEqual(
+    want.ctx.workingDirectory.setCalls.map((item) => item.path),
+    [first, second],
+    "每轮都应把会话当前目录切到自己的 worktree",
+  );
+  assert.ok(
+    (one.state.logs ?? []).some((line) => line.includes("▶ 干活目录")),
+    "日志应说明干活目录已经切走",
+  );
+});
+
+/**
+ * 反推不出公共根时（目录模式、或布局被改过）必须保持老行为：
+ * 这一轮的目录自己就是工作区，不能去猜一个别的路径。
+ */
+test("a non-worktree directory still becomes its own workspace", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+
+  const cwd = "D:\\project\\dropspot-api";
+  const { state } = await runOnce(want, cwd, "handoff-ho-ws-direct");
+
+  assert.equal(state.phase, "finished");
+  assert.equal(registry.created.length, 1);
+  assert.equal(registry.created[0].path, cwd);
+  // 干活目录本来就是它，不需要再切一次（省掉一条无意义的 working-directory/change）
+  assert.deepEqual(want.ctx.workingDirectory.setCalls, []);
+});
+
+/** 显式配了 workspaceRoot 时以配置为准，不按布局反推。 */
+test("a configured workspaceRoot wins over the layout", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+  // 覆盖配置：withPlugin 已 apply，这里改的是同一份 config 对象
+  want.config.workspaceRoot = "D:\\handoff\\shared";
+
+  const cwd = "D:\\handoff\\store-github\\.handoff-run\\worktrees\\ho-x\\attempt-1";
+  const { state } = await runOnce(want, cwd, "handoff-ho-ws-config");
+
+  assert.equal(state.phase, "finished");
+  assert.equal(registry.created.length, 1);
+  assert.equal(registry.created[0].path, "D:\\handoff\\shared");
+  assert.deepEqual(
+    want.ctx.workingDirectory.setCalls.map((item) => item.path),
+    [cwd],
+  );
+});
+
+/** 没有 workingDirectory 服务的宿主照旧能跑：只是会话头与干活目录同为 cwd。 */
+test("a host without workingDirectory keeps the old single-directory behaviour", async (t) => {
+  const registry = fakeWorkspaceRegistry();
+  const want = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
+
+  const cwd = "D:\\handoff\\store-github\\.handoff-run\\worktrees\\ho-y\\attempt-1";
+  const { state } = await runOnce(want, cwd, "handoff-ho-ws-nowd");
+
+  assert.equal(state.phase, "finished");
+  assert.equal(state.error, null);
+  // 没有服务就没法把当前目录挪走，这一轮的目录自己就是工作区
+  assert.equal(registry.created.length, 1);
+  assert.equal(registry.created[0].path, cwd);
+  assert.ok(!(state.logs ?? []).some((line) => line.includes("会话未能登记到工作区")));
+});
+

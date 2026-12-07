@@ -224,6 +224,72 @@ test("the panel renders its chrome without throwing", async () => {
   }
 });
 
+/**
+ * 递归找出组件树里文案等于 label 的最外层元素节点（跳过函数组件本身）。
+ * React 垫片把事件处理器原样留在 props 上，所以拿到节点就能直接驱动 onClick。
+ */
+function findButton(node, label, found = []) {
+  if (node === null || node === undefined || typeof node === "boolean") return found;
+  if (Array.isArray(node)) {
+    node.forEach((child) => findButton(child, label, found));
+    return found;
+  }
+  if (typeof node !== "object") return found;
+  // ActionButton 是一个函数组件，按钮文案在它的 label prop 上。
+  if (node.props?.label === label) {
+    found.push(node);
+    return found;
+  }
+  findButton(node.children, label, found);
+  return found;
+}
+
+test("the force-accept button posts force=true to /api/deliver", () => {
+  const mod = loadModule();
+  const actions = [];
+  const detail = {
+    task: {
+      ...TASK,
+      status: "open", // 普通「验收（deliver）」按钮在这个状态下是禁用的
+      requirement: "写一个接口",
+      target: { repo: "example/api", base_ref: "develop" },
+      result: {},
+      acceptance: { environment: "dev", checks: [] },
+      claim: null,
+      deployment: { status: "pending" },
+    },
+    events: [],
+  };
+  let element = null;
+  function Capture() {
+    element = mod.__test.Drawer({
+      detail,
+      run: null,
+      notifyInfo: null,
+      logFiles: [],
+      logText: "",
+      progress: "",
+      onClose() {},
+      onBlocked() {},
+      onLog() {},
+      onOpenRun() {},
+      onResumeLast() {},
+      onAction: (method, path, payload) => actions.push({ method, path, payload }),
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  const buttons = findButton(element, "直接进入验收");
+  assert.equal(buttons.length, 1, "force-accept button should render exactly once");
+  // ActionButton 的 onClick prop 就是原始处理器（不依赖 event 参数）。
+  buttons[0].props.onClick();
+  assert.deepEqual(actions[0], {
+    method: "POST",
+    path: "/api/deliver",
+    payload: { task_id: TASK.id, force: true },
+  });
+});
+
 test("the task drawer exposes every original action button", () => {
   // 首帧 tasks 是空的（数据在 effect 里拉），所以这里直接测「抽屉组件」本身：
   // 用 Panel 渲染前先把 fetch 就绪并不够——垫片不跑 effect。改为验证抽屉所需的
@@ -235,6 +301,7 @@ test("the task drawer exposes every original action button", () => {
     "重新入队",
     "释放租约",
     "验收（deliver）",
+    "直接进入验收",
     "重发完成通知",
     "前端已验收",
     "恢复推进",
@@ -494,6 +561,22 @@ test("the auto-config modal keeps a saved model selected instead of falling back
     "saved model must be preselected in the picker",
   );
   assert.ok(html.includes('value="high"'), "saved effort must be preselected in the picker");
+});
+
+test("the auto-config model survives a not-yet-loaded catalog", () => {
+  // 回归：打开弹窗的瞬间 options 可能还没到（刚启动面板就点配置），
+  // 这时 models 为空。旧代码在这个空目录上跑「模型是否属于执行器」校验，
+  // 把已保存的 auto.model 清成「跟随配置」——这正是「保存了模型，再进去
+  // 不是刚保存的」的根因。目录没到时只能保留选择，等到了再校验。
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  // 定位自动配置里那段「换执行器 → 校验模型」的 effect（不是 RunModal 的那段）。
+  const anchor = source.indexOf("function AutoConfigModal");
+  const effect = source.indexOf("换执行器 → 换模型候选", anchor);
+  const body = source.slice(effect, effect + 500);
+  assert.ok(
+    body.includes("if (!models.length) return"),
+    "auto-config must keep the saved model when the catalog is still empty",
+  );
 });
 
 test("a saved work_dir opens the isolation picker in direct-directory mode", () => {

@@ -70,12 +70,83 @@ const ROUTE = "/handoff-studio";
 const DEFAULT_MAX_CONCURRENT_RUNS = 1;
 
 /**
- * 把本轮会话登记到 `cwd` 对应的左侧工作区。
+ * 引擎给每个 attempt 用的隔离目录布局：`<root>/.handoff-run/worktrees/<task>/attempt-<n>`。
+ * 这是 Python 侧 `handoff.workspace.Workspace` 写死的相对路径。
+ */
+const WORKTREE_LAYOUT = Object.freeze([".handoff-run", "worktrees"]);
+
+/** 同一路径的不同写法（`/` 与 `\`、尾部斜杠、大小写）在 Windows 上必须算同一个。 */
+function samePath(left, right) {
+  const norm = (value) =>
+    typeof value === "string" && value
+      ? value.replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase()
+      : "";
+  const a = norm(left);
+  return a !== "" && a === norm(right);
+}
+
+/**
+ * 本轮会话头该写哪个 cwd。
+ *
+ * 只有在**装得出** `workingDirectory` 服务、能把当前目录挪进 worktree 时，会话头才
+ * 可以挂公共根。少了那个服务，会话头就是唯一的目录来源：挂公共根等于让 agent 在
+ * 仓库根上改文件、而不是在自己的 worktree 里——那样交付出来的是错的，宁可回到
+ * 「一单一工作区」的老行为，也不能让 agent 改错地方。
+ *
+ * @param ctx - 插件上下文。
+ * @param run - 本轮记录。
+ * @returns 会话头 cwd。
+ */
+function taskHeaderCwd(ctx, run) {
+  const service = ctx.get?.("workingDirectory");
+  const relocatable = service !== undefined && service !== null && typeof service.set === "function";
+  if (!relocatable) return run.cwd;
+  return run.workspaceRoot || run.cwd;
+}
+
+/**
+ * 这些任务会话**共用**的那一个左侧工作区目录。
+ *
+ * 为什么需要它：DSH 的工作区成员校验要求「会话头 cwd == 工作区路径」
+ * （`dsh-workspace/src/entity.ts` 的 `attachSession`）。以每个任务的隔离 worktree
+ * 作为工作区，就等于**每跑一单，左侧多一个文件夹**——一天几十单，侧边栏就没法看。
+ *
+ * 所以会话头挂在一个公共根上，真正的干活目录由 {@link enterTaskDirectory} 用
+ * `workingDirectory.set()` 挪进各自的 worktree。这也正是 DSH 官方
+ * `dsh-experimental-worktree` 的做法：会 header 保持源仓库，检出目录靠
+ * `working-directory/change` 记录。
+ *
+ * 取值顺序：显式配置 → 从 worktree 路径反推的仓库根 → 调用方给的目录本身
+ * （目录模式本来就只有一个目录，不需要反推）。
+ *
+ * @param cwd - 本轮的干活目录。
+ * @param configured - 插件配置 `workspaceRoot`。
+ * @returns 共享工作区路径；空字符串表示「没得共享，按老办法各建一个」。
+ */
+function sharedWorkspaceRoot(cwd, configured) {
+  const explicit = typeof configured === "string" ? configured.trim() : "";
+  if (explicit) return explicit;
+  if (typeof cwd !== "string" || !cwd.trim()) return "";
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  // 至少要是 <root>/…/.handoff-run/worktrees/<task>/attempt-<n>
+  if (parts.length <= WORKTREE_LAYOUT.length + 2) return "";
+  const tail = parts.slice(-WORKTREE_LAYOUT.length - 2, -2);
+  if (tail.length !== WORKTREE_LAYOUT.length) return "";
+  for (let index = 0; index < WORKTREE_LAYOUT.length; index += 1) {
+    if (tail[index] !== WORKTREE_LAYOUT[index]) return "";
+  }
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  return parts.slice(0, -WORKTREE_LAYOUT.length - 2).join(sep);
+}
+
+/**
+ * 把本轮会话登记到左侧工作区，**并**把它当前的干活目录挪进本轮 worktree。
  *
  * 宿主自己建会话走 `sessionController.create()`，它会 `workspace.attachSession()`；
  * 本插件直接调 `agentLoop.createAgent()`，少了这一步，会话就只存在于「未归属」。
- * 这里按路径找已有 workspace：找不到就 `create()` 一个（与宿主「打开一个目录就是
- * 一个工作区」的语义一致），找到就 attach。
+ * 这里按会话头 cwd（= 共享根，见 {@link sharedWorkspaceRoot}）找已有 workspace：
+ * 找不到才 `create()` 一个，找到就 attach——于是不管跑多少单，左边始终只有一个文件夹。
  *
  * 归属失败绝不能阻断任务执行——这是界面归类问题，不是交付问题，所以只记一行日志。
  *
@@ -86,25 +157,49 @@ async function attachToWorkspace(ctx, run, agent, log) {
   const registry = ctx.get?.("workspaceRegistry");
   if (registry === undefined || registry === null) return;
   const sessionId = agent?.id ?? run.sessionId;
-  if (!sessionId || !run.cwd) return;
-
-  const samePath = (value) => {
-    if (typeof value !== "string" || !value) return false;
-    const norm = (p) => p.replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
-    return norm(value) === norm(run.cwd);
-  };
+  // 校验比的是**会话头**里的 cwd，不是这轮要干活的目录：两者现在是分开的。
+  const headerCwd = agent?.session?.header?.cwd ?? run.cwd;
+  if (!sessionId || !headerCwd) return;
 
   try {
-    let workspace = (registry.list?.() ?? []).find((item) => samePath(item?.path));
+    let workspace = (registry.list?.() ?? []).find((item) => samePath(item?.path, headerCwd));
     if (workspace === undefined) {
-      workspace = await registry.create(run.cwd);
+      workspace = await registry.create(headerCwd);
     }
     if (workspace === undefined) return;
     if ((workspace.sessionIds ?? []).includes(sessionId)) return;
     await workspace.attachSession(sessionId);
-    log?.(`▶ 工作区：${workspace.title ?? workspace.path ?? run.cwd}`);
+    log?.(`▶ 工作区：${workspace.title ?? workspace.path ?? headerCwd}`);
   } catch (error) {
     log?.(`⚠ 会话未能登记到工作区（不影响执行）：${oneLine(error?.message ?? String(error), 200)}`);
+  }
+}
+
+/**
+ * 把会话的当前目录挪进本轮的干活目录。
+ *
+ * 会话头 cwd 是共享根（见 {@link sharedWorkspaceRoot}），模型真正要改的文件在本轮的
+ * worktree 里。`workingDirectory.set()` 追加一条 `working-directory/change`：之后
+ * bash / 文件工具的相对路径都基于它解析，而 header 保持共享根不动——工作区归属与
+ * 干活目录因此可以各是各的。
+ *
+ * 必须在派 prompt **之前**做完：晚一步就等于第一轮在错的目录里跑。
+ *
+ * @returns 是否真的挪了（没装 workingDirectory 服务时为 false）。
+ */
+async function enterTaskDirectory(ctx, run, agent, log) {
+  if (!run.cwd) return false;
+  const service = ctx.get?.("workingDirectory");
+  if (service === undefined || service === null || typeof service.set !== "function") return false;
+  if (!agent) return false;
+  try {
+    if (typeof service.get === "function" && samePath(service.get(agent.session), run.cwd)) return true;
+    await service.set(agent, run.cwd);
+    log?.(`▶ 干活目录：${run.cwd}`);
+    return true;
+  } catch (error) {
+    log?.(`⚠ 会话未能切到本轮干活目录：${oneLine(error?.message ?? String(error), 200)}`);
+    return false;
   }
 }
 
@@ -162,6 +257,14 @@ const FIELDS = {
    * `standard` is the full coding composition.
    */
   agentPreset: { kind: "string", fallback: "standard", check: () => true },
+  /**
+   * 所有任务会话共用的那**一个**左侧工作区目录。
+   *
+   * 留空 = 从本轮目录按引擎布局（`<root>/.handoff-run/worktrees/<task>/attempt-<n>`）
+   * 反推仓库根；反推不出来（目录模式、布局被改过）就退回「这一轮目录自己一个工作区」。
+   * 详见 {@link sharedWorkspaceRoot}。
+   */
+  workspaceRoot: { kind: "string", fallback: "", check: () => true },
   runTimeoutMs: {
     kind: "number",
     fallback: 3_600_000,
@@ -883,7 +986,13 @@ function apply(ctx, config) {
       } else {
         handle = await ctx.agentLoop.createAgent(ctx, {
           sessionId: run.sessionId,
-          meta: { cwd: run.cwd, agentPreset: config.agentPreset || undefined },
+          // 会话头挂**共享根**（见 sharedWorkspaceRoot）：这是工作区归属的唯一依据，
+          // 每个任务各自一个 worktree 的话，左侧就会一单一文件夹。宿主挪不动当前
+          // 目录时（没有 workingDirectory）自动退回本轮目录，见 taskHeaderCwd。
+          meta: {
+            cwd: taskHeaderCwd(ctx, run),
+            agentPreset: config.agentPreset || undefined,
+          },
           agentOptions,
           ...(setup ? { setup } : {}),
           signal: controller.signal,
@@ -899,6 +1008,10 @@ function apply(ctx, config) {
       // 任何 workspace，界面上就归到「未归属」。补上这一步，任务会话才会出现在
       // 对应项目的工作区分组里。
       await attachToWorkspace(ctx, run, handle.agent, (text) => pushLine(run, text));
+
+      // 会话头是共享根，人真正要改的文件在本轮的 worktree：把当前目录挪过去。
+      // 必须早于 prompt——晚一步第一轮就在错的目录里跑了。
+      await enterTaskDirectory(ctx, run, handle.agent, (text) => pushLine(run, text));
 
       // 访问权限隔离要在 Agent 干活之前就位：它作用于此后的每一次受限调用
       // （bash / fs / terminal），晚一步就等于第一轮无隔离地跑过。
@@ -1442,6 +1555,9 @@ function apply(ctx, config) {
         id: runId,
         phase: "running",
         cwd,
+        // 本轮会话头挂哪个工作区（见 sharedWorkspaceRoot）：空串表示「这一轮目录自成
+        // 一个工作区」，即老行为。
+        workspaceRoot: sharedWorkspaceRoot(cwd, config.workspaceRoot),
         prompt,
         requestId: typeof payload.requestId === "string" && payload.requestId.trim()
           ? payload.requestId.trim()
@@ -1598,6 +1714,7 @@ export {
   describeEvent,
   inject,
   name,
+  sharedWorkspaceRoot,
   turnFailureOf,
   validateConfig,
 };

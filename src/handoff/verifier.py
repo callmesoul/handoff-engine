@@ -327,14 +327,28 @@ def _describe_failure(
     expected: str | None = None
     actual: str | None = None
     kind = check.get("type")
-    first_line = next((line.strip() for line in output.splitlines() if line.strip()), status)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    first_line = lines[0] if lines else status
+    # 验收输出里 "FAIL ..." 行才是断言失败的具体原因，它排在 HTTP 200 之后。
+    # 不能拿第一行当失败原因，否则报告会写成"失败原因：HTTP 200（期望 200）"。
+    fail_lines = [line for line in lines if line.startswith("FAIL ")]
+    message_line = first_line
+    if kind == "http" and fail_lines:
+        message_line = f"{first_line}；{fail_lines[0]}"
     if kind == "http":
         expected = f"HTTP {check.get('expect_status')} 及全部 JSONPath 断言通过"
-        matched = re.search(r"→ HTTP (\d+)", output)
-        actual = f"HTTP {matched.group(1)}" if matched else first_line
+        matched = re.search(r"→ HTTP (\d+)[（(]期望 (\d+)[）)]", output)
+        if matched and matched.group(1) != matched.group(2):
+            # 状态码本身就不对，报告 HTTP 实际值（旧逻辑在这里也会误报成通过行）。
+            actual = f"HTTP {matched.group(1)}（期望 {matched.group(2)}）"
+        elif fail_lines:
+            # 状态码通过但 JSONPath 断言挂了：报告真正失败的断言。
+            actual = fail_lines[0]
+        else:
+            actual = first_line
     elif kind == "openapi_diff":
         expected = "实际 OpenAPI 与固定契约兼容"
-        actual = first_line
+        actual = fail_lines[0] if fail_lines else first_line
     elif kind in ("repo_script", "test_suite"):
         expected = "登记的检查命令退出码为 0"
         actual = first_line
@@ -352,7 +366,7 @@ def _describe_failure(
 
     return CheckFailure(
         category=category,
-        message=clean(first_line, 1000),
+        message=clean(message_line, 1000),
         expected=clean(expected, 1000) if expected else None,
         actual=clean(actual, 1000) if actual else None,
         remediation=remediation,

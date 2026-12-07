@@ -102,6 +102,49 @@ provider 适配器整轮拒绝(`UNSUPPORTED_REASONING_EFFORT`),任务第一条 t
 - 并发时多出一条「并行执行中」列表，每单带自己的「停」按钮——停止会带上
   `task_id`，只停那一单，不会顺手打断同批的别人。
 
+### 左侧工作区只有一个
+
+DSH 的工作区成员校验要求**会话头 cwd 等于工作区路径**（`dsh-workspace` 的
+`attachSession`）。按「每个任务一个隔离 worktree」去建工作区，就等于**每跑一单，
+侧边栏多一个文件夹**——本机 `workspace.json` 里已经积了一长串
+`.handoff-run\worktrees\ho-…\attempt-1`。
+
+现在两件事分开了：
+
+| | 取值 | 作用 |
+| --- | --- | --- |
+| 会话头 cwd | 仓库根（`…/.handoff-run/worktrees/<task>/attempt-<n>` 往上反推） | 只决定**归哪个工作区** |
+| 当前工作目录 | 本轮的 worktree | agent 真正读写文件的地方 |
+
+当前目录靠 DSH 自己的 `workingDirectory.set()` 挪（与官方
+`dsh-experimental-worktree` 同一套机制：会 header 保持源仓库，检出目录写进
+`working-directory/change`），必须在派 prompt **之前**做完，否则第一轮就在错的目录里跑。
+
+两条保守边界：
+
+- 反推不出 `<root>/.handoff-run/worktrees/…` 这种布局时（目录模式），这一轮目录
+  自己就是工作区——不猜路径。
+- 宿主没装 `workingDirectory` 服务时**不**挂公共根：那样子会话头是唯一的目录来源，
+  挂共享根等于让 agent 在仓库根上改文件。宁可回到「一单一工作区」，也不能改错地方。
+
+想固定成别的目录就配 `workspaceRoot`（见「配置」一节）。
+
+## 直接进入验收（强制）
+
+任务详情抽屉的「操作」区里除了原有的「验收（deliver）」，还有一个醒目的
+「直接进入验收」按钮。两者区别：
+
+| | 验收（deliver） | 直接进入验收 |
+| --- | --- | --- |
+| 状态门槛 | 仅 merged / deployed / verifying 可点 | 忽略当前状态，随时可点 |
+| 底层流程 | `cmd_deliver` | 先把任务归一到 merged，再走**同一个** `cmd_deliver` |
+| 部署对齐 / 检查 | 完整执行 | 完整执行，不跳过 |
+| 终态 cancelled | 不可用 | 明确拒绝 |
+
+强制只跳过「到达可验收状态」这段门槛，不跳过部署对齐和验收检查——检查结论
+仍由真实结果决定。归一通过 `store.update` 原地改状态并记录事件，不伪造合并
+或部署证据。仍受验收锁约束：已有验收在进行时不能重复启动。
+
 ## 上传代码后自动合并分支
 
 交付链路是「提交 → 推送分支 → 建 PR → 合并 → 等部署 → 验收」。自动合并这一环
@@ -191,13 +234,31 @@ PR 明确报告有冲突时，交付服务先核对任务、PR 源分支及目�
 状态是 auto，自动线程和唤醒监听都不存在。来回切一次，本质是用一次 `set_mode` 把它拽起来。
 
 **修法**：引擎启动横幅之后调 `StudioService.resume_saved_mode()`——存的是 auto 就恢复
-auto（自动循环 + 8788 + 原样保留自动配置），手动就什么都不做。幂等，重复调不会起第二条
+auto（自动循环 + 8788 + 原样保留自动配置），手动就只把唤醒监听拉起来(不建自动线程)。幂等，重复调不会起第二条
 自动线程。恢复失败（8788 被旧的 `handoffctl worker` 占着）不影响引擎本身可用，原因写进
 `/api/state` 的 `wake_listener`。
 
 顺带修正一处误导：`wake_listener.reason` 的默认文案是写死的「未启动（手动模式）」，
 在 `mode=auto` 但还没恢复的那一小段里会把人往错误方向带；现在这种情形报
-「重启后尚未启动，等待恢复自动模式」。
+「重启后尚未启动，等待恢复唤醒监听」。
+
+## 半自动:手动模式下 8788 照样开着
+
+`mode` 现在只决定**认不认领**任务,不再决定唤醒监听在不在。
+
+- 全自动:自动认领 open 任务 + 8788 在听
+- 手动(半自动):8788 照常在听,前端推来的 `task.created` 由 WakeServer 自己落
+  inbox,任务停在 `open` 等人点「执行」;只是不自动认领
+
+**改法**:`StudioService._ensure_wake_listener()` 在 `set_mode()` 与
+`resume_saved_mode()` 里都会走一遍;父类 `set_mode(manual)` 会顺手
+`_stop_wake_server()`,studio 立刻把它补回来——那停掉的是自动认领,不是收单。
+重启后同理:存的是手动,也照样把 8788 拉起来。
+
+**为什么 `_start_wake_server()` 要判重**:手动模式已经绑过 8788,切回全自动时
+自动线程(`_auto_loop`)会再调一次。父类不判重,第二次 bind 必然失败,反而把
+`wake_listener` 写成失败原因——端口其实好好的。真实失败(旧 worker 占着端口)
+仍由父类照常记录原因。
 
 ## 完成通知：为什么引擎里自己带一个投递线程
 
@@ -254,6 +315,9 @@ handoffctl notifier（独立常驻进程）
     engineRoot: 'C:\Users\you\code\handoff-store'
     # 执行型 Agent 绑定的 preset；默认 standard（有 shell / 写文件能力）
     agentPreset: standard
+    # 所有任务会话共用的那一个左侧工作区；留空 = 从本轮目录按引擎布局反推仓库根
+    # （推不出来时退回「这一轮目录自己一个工作区」，见「左侧工作区只有一个」）
+    workspaceRoot: ''
     # 引擎包所在目录；默认本插件包内的 engine/
     engineModulePath: ''
     # 单轮 Agent 的最长执行时间

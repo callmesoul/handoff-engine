@@ -1455,14 +1455,20 @@ window.__ModuleLoader__.load({
 
       // 换执行器 → 换模型候选；旧选择不属于新执行器就退回「跟随配置」，
       // 否则会把 codex 的模型名发给 dsh，或者反过来。
+      //
+      // 关键：目录还没到（首次打开、刚启动面板）时 models 是空的，这时绝不能
+      // 把已保存的 model 清掉——那正是「自动配置保存了模型，再进去变成跟随配置」
+      // 的根因。目录为空时保留选择，等目录到了再校验；只有目录**确实有内容**、
+      // 且里面找不到这个模型时，才说明它不属于当前执行器/已下架，才清掉。
       useEffect(
         function () {
           var models = currentView.models || [];
+          if (!models.length) return; // 目录未就绪：保留已保存的选择
           var known = false;
           for (var i = 0; i < models.length; i += 1) if (models[i].id === model) known = true;
           if (model && !known) setModel("");
         },
-        [executor],
+        [executor, currentView.models],
       );
 
       // 档位必须跟着**模型**重新校验：不同模型的档位集合不同（v4.1-flash 是
@@ -2079,6 +2085,23 @@ window.__ModuleLoader__.load({
                 onBlocked: props.onBlocked,
                 onClick: function () {
                   props.onAction("POST", "/api/deliver", { task_id: task.id }, "验收已启动");
+                },
+              }),
+              // 强制进入验收：不管任务当前停在什么状态、有没有 PR/提交，都调用
+              // 引擎的 force 路径，直接对当前部署环境跑同一套验收检查。没有
+              // 可对齐的提交时以环境当前版本为目标；检查失败会如实记录。
+              h(ActionButton, {
+                label: "直接进入验收",
+                variant: "primary",
+                title: "忽略状态与交付物前置条件，直接对当前部署环境跑验收检查：没有 PR/提交时以环境当前版本为目标；仍受验收锁约束，检查失败会如实记录",
+                onBlocked: props.onBlocked,
+                onClick: function () {
+                  props.onAction(
+                    "POST",
+                    "/api/deliver",
+                    { task_id: task.id, force: true },
+                    "已强制执行验收（后台执行）",
+                  );
                 },
               }),
               h(ActionButton, {

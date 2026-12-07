@@ -2340,7 +2340,7 @@ class PanelService:
             store_commit=store.task_commit(task_id),
         )
 
-    def deliver(self, task_id: str) -> dict:
+    def deliver(self, task_id: str, force: bool = False) -> dict:
         with self._lock:
             if self._deliver and not self._deliver.get("done"):
                 raise ConflictError(f"已有验收在进行: {self._deliver.get('task_id')}")
@@ -2348,14 +2348,14 @@ class PanelService:
                 raise ConflictError("已有部署/验收在进行（含恢复推进），请等它结束")
             self._deliver = {"task_id": task_id, "done": False, "started_at": iso(), "result": None, "error": None}
         threading.Thread(
-            target=self._deliver_task, args=(task_id,), name=f"panel-deliver-{task_id}", daemon=True
+            target=self._deliver_task, args=(task_id, force), name=f"panel-deliver-{task_id}", daemon=True
         ).start()
         return dict(self._deliver)
 
-    def _deliver_task(self, task_id: str) -> None:
+    def _deliver_task(self, task_id: str, force: bool = False) -> None:
         from ..cli import cmd_deliver
 
-        args = SimpleNamespace(task_id=task_id, no_push=False)
+        args = SimpleNamespace(task_id=task_id, no_push=False, force=force)
         buffer = io.StringIO()
         try:
             with contextlib.redirect_stderr(buffer):

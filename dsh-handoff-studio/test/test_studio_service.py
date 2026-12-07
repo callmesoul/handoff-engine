@@ -900,16 +900,46 @@ def test_resume_is_idempotent(store_root, monkeypatch):
         service.shutdown()
 
 
-def test_resume_does_nothing_in_manual_mode(store_root, monkeypatch):
-    """手动模式保持原样：不起自动线程，也不占端口。"""
+def test_resume_saved_manual_mode_still_starts_the_wake_listener(store_root, monkeypatch):
+    """半自动重启恢复：不起自动线程，8788 照样绑上。"""
     service = _auto_service(store_root, monkeypatch)
     try:
         assert service.state()["mode"] == "manual"
         state = service.resume_saved_mode()
         assert state["mode"] == "manual"
+        assert service._wake_server is not None
+        wake = state["wake_listener"]
+        assert wake["ok"] is True, wake
         assert service._auto_thread is None
-        assert service._wake_server is None
-        assert "手动模式" in state["wake_listener"]["reason"]
+    finally:
+        service.shutdown()
+
+
+def test_manual_mode_keeps_the_wake_listener(store_root, monkeypatch):
+    """半自动:切到手动只停「自动认领」,8788 照旧在听,前端才推得进来。"""
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        state = service.set_mode({"mode": "manual"})
+        assert state["mode"] == "manual"
+        assert service._auto_thread is None
+        wake = state["wake_listener"]
+        assert wake["ok"] is True, wake
+        assert wake["url"].endswith(notification.WAKE_PATH)
+        assert service._wake_server is not None
+    finally:
+        service.shutdown()
+    assert service._wake_server is None
+
+
+def test_switching_manual_to_auto_does_not_rebind_the_wake_listener(store_root, monkeypatch):
+    """手动已经绑过 8788;切回全自动时自动线程不能再绑一次(第二次必然失败)。"""
+    service = _auto_service(store_root, monkeypatch)
+    try:
+        service.set_mode({"mode": "manual"})
+        first = service._wake_server
+        state = service.set_mode({"mode": "auto"})
+        assert state["wake_listener"]["ok"] is True, state["wake_listener"]
+        assert service._wake_server is first
     finally:
         service.shutdown()
 
@@ -1109,6 +1139,286 @@ def test_a_bad_parallel_value_on_disk_does_not_break_startup(store_root, monkeyp
     try:
         assert service.state()["auto"]["max_parallel"] == 1
         assert service._max_concurrent_runs() == 1
+    finally:
+        service.shutdown()
+
+
+class _FakeStore:
+    """只实现 _force_to_deliverable 用到的接口；不做校验，只记录写了什么。"""
+
+    def __init__(self, task):
+        self.task = dict(task)
+        self.task.setdefault("result", {})
+        self.updates = []
+
+    def peek(self, task_id):
+        return dict(self.task)
+
+    def update(self, task_id, *, expected_revision, mutate, **kwargs):
+        mutate(self.task)
+        self.updates.append(kwargs)
+        return dict(self.task)
+
+
+def _force_service(task):
+    """最小假服务：不起引擎、不碰远端仓库，只钉住归一结果与父类看到的状态。"""
+
+    class FakeService(studio.StudioService):
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._deliver = None
+            self._store_obj = _FakeStore(task)
+            self.kicked = []
+            self.base_calls = []
+
+        def _store(self, *, push=True):
+            return self._store_obj
+
+        def _watch_deliver(self, task_id):
+            self.kicked.append(task_id)
+
+    return FakeService()
+
+
+def _stub_base_deliver(monkeypatch):
+    def fake_base_deliver(self, task_id, force=False):
+        # 父类看到的必须已经是可验收状态；force 必须透传到底层引擎
+        self.base_calls.append((self._store_obj.peek(task_id)["status"], force))
+        return {"task_id": task_id, "result": "started"}
+
+    monkeypatch.setattr(panel_service.PanelService, "deliver", fake_base_deliver)
+
+
+def test_force_deliver_normalizes_merged_pr_before_the_real_pipeline(monkeypatch):
+    """「直接进入验收」只跳过状态门槛，之后仍走同一套 cmd_deliver。
+
+    有 merge_sha 的任务归一到 merged（PR 模式专属，cmd_deliver 用 merge_sha
+    对齐部署），并照旧调用父类的 deliver、kick 投递线程。
+    """
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service(
+        {"id": "ho-x", "status": "open", "revision": 1, "result": {"merge_sha": "c" * 40}}
+    )
+    result = svc.deliver("ho-x", force=True)
+    assert result["task_id"] == "ho-x"
+    assert svc._store_obj.task["status"] == "merged"
+    assert svc.base_calls == [("merged", True)]
+    assert svc.kicked == ["ho-x"]
+    assert svc._store_obj.updates[0]["metadata"]["force"] is True
+    assert svc._store_obj.updates[0]["metadata"]["to_status"] == "merged"
+
+
+def test_force_deliver_normalizes_failed_with_head_sha_to_delivered(monkeypatch):
+    """没有 merge_sha 但有可部署 head_sha 的任务归一到 delivered，而不是 merged。
+
+    merged 在语义校验里必须带 merge_sha；对这类任务写 merged 会被 store 拒绝。
+    cmd_deliver 对没有 PR 的 delivered 任务用 head_sha 对齐部署。
+    """
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service(
+        {
+            "id": "ho-h",
+            "status": "failed",
+            "revision": 3,
+            "result": {"branch": "dsh/ho-h", "head_sha": "d" * 40, "merge_sha": None},
+        }
+    )
+    svc.deliver("ho-h", force=True)
+    assert svc._store_obj.task["status"] == "delivered"
+    assert svc.base_calls == [("delivered", True)]
+    assert svc._store_obj.updates[0]["metadata"]["to_status"] == "delivered"
+
+
+def test_force_deliver_keeps_directory_mode_delivered(monkeypatch):
+    """目录模式（没有 PR）的 delivered/awaiting_merge 本就被 cmd_deliver 接受：不写。"""
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service(
+        {
+            "id": "ho-d",
+            "status": "delivered",
+            "revision": 2,
+            "result": {"head_sha": "e" * 40, "pr_number": None, "worktree": "wt", "notes": "n"},
+        }
+    )
+    svc.deliver("ho-d", force=True)
+    assert svc._store_obj.updates == []
+    assert svc.base_calls == [("delivered", True)]
+
+
+def test_force_deliver_refuses_unmerged_pr(monkeypatch):
+    """PR 没合并又没有 merge_sha：merged 写不得、delivered 也过不了 cmd_deliver，直接拒绝并指路。"""
+    from handoff.errors import ConflictError
+
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service(
+        {"id": "ho-p", "status": "awaiting_merge", "revision": 2, "result": {"pr_number": 7}}
+    )
+    with pytest.raises(ConflictError, match="恢复推进"):
+        svc.deliver("ho-p", force=True)
+    assert svc._store_obj.updates == []
+    assert svc.base_calls == []
+
+
+def test_force_deliver_passes_task_without_deliverable_to_engine(monkeypatch):
+    """没有交付物的任务不再被拦：「直接进入验收」把 force 透传给引擎。
+
+    引擎的 force-no-target 分支会以环境当前版本为目标完成对齐并跑检查；
+    这里只钉住 studio 这层：不写 status、不拒绝、force=True 透传到底。
+    """
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service(
+        {
+            "id": "ho-20261202-01M8TYCHDSZWX581EVSDKTHQV7",
+            "status": "failed",
+            "revision": 16,
+            "result": {"branch": None, "head_sha": None, "pr_number": None, "merge_sha": None},
+        }
+    )
+    result = svc.deliver("ho-20261202-01M8TYCHDSZWX581EVSDKTHQV7", force=True)
+    assert result["task_id"] == "ho-20261202-01M8TYCHDSZWX581EVSDKTHQV7"
+    # 不动状态：交给 cmd_deliver 的 force-no-target 分支处理
+    assert svc._store_obj.task["status"] == "failed"
+    assert svc._store_obj.updates == []
+    assert svc.base_calls == [("failed", True)]
+
+
+def test_force_deliver_surfaces_validator_reasons(monkeypatch):
+    """万一归一写入仍被校验拒绝，也要把校验原因带给人，而不是一句「校验失败」。"""
+    from handoff.errors import ConflictError, SchemaError
+
+    _stub_base_deliver(monkeypatch)
+    svc = _force_service({"id": "ho-v", "status": "open", "revision": 1, "result": {"merge_sha": "c" * 40}})
+
+    def failing_update(task_id, *, expected_revision, mutate, **kwargs):
+        raise SchemaError(f"{task_id}: 任务单校验失败（1 处）", errors=["result.merge_sha: 状态 merged 必须已记录合并提交"])
+
+    svc._store_obj.update = failing_update
+    with pytest.raises(ConflictError, match="result.merge_sha") as excinfo:
+        svc.deliver("ho-v", force=True)
+    assert not isinstance(excinfo.value, SchemaError)
+    assert svc.base_calls == []
+
+
+def test_force_deliver_rejects_terminal_cancelled():
+    """终态 cancelled 不能强制验收——强制不是万能钥匙。"""
+    from handoff.errors import HandoffError
+
+    svc = _force_service({"id": "ho-y", "status": "cancelled", "revision": 1})
+    with pytest.raises(HandoffError, match="无法直接进入验收"):
+        svc.deliver("ho-y", force=True)
+
+
+def _real_task(task_id: str, **overrides) -> dict:
+    """按真实交接仓配置（dropspot-api / develop / dev）造一张 failed 任务单。"""
+    task = {
+        "schema_version": 1,
+        "id": task_id,
+        "revision": 1,
+        "attempt": 0,
+        "title": "直接进入验收回归",
+        "source": {"role": "frontend", "repo": "lunaXtech/dropspot-website", "commit_sha": "a" * 40},
+        "target": {
+            "role": "backend",
+            "repo": "lunaXtech/dropspot-api",
+            "base_ref": "develop",
+            "base_sha": "b" * 40,
+        },
+        "requirement": "回归：强制进入验收不能写出语义非法的任务单",
+        "contract": None,
+        "repro": None,
+        "scope": {"out_of_scope": [], "allowed_paths": ["router/**"], "forbidden_paths": [".github/**", "infra/prod/**"]},
+        "acceptance": {"environment": "dev", "checks": []},
+        "migration": {
+            "required": False,
+            "backward_compatible": True,
+            "plan": "",
+            "rollback": "",
+            "manual_approval_required": False,
+        },
+        "status": "failed",
+        "claim": None,
+        "result": {
+            "branch": None,
+            "head_sha": None,
+            "pr_url": None,
+            "pr_number": None,
+            "merge_sha": None,
+            "executor": None,
+            "executor_session_id": None,
+            "codex_run_id": None,
+            "codex_cli_version": None,
+            "prompt_version": None,
+            "diff_summary": None,
+            "changed_paths": [],
+            "worktree": None,
+            "codex_thread_id": None,
+            "checks": [],
+            "notes": None,
+        },
+        "deployment": {
+            "status": "pending",
+            "target_sha": None,
+            "observed_sha": None,
+            "environment": "dev",
+            "url": None,
+            "updated_at": None,
+            "error": None,
+        },
+        "failure": {
+            "stage": "codex",
+            "message": "DSH 执行超时（3600s）",
+            "check_id": None,
+            "observed_sha": None,
+            "at": "2026-12-02T11:28:37Z",
+        },
+    }
+    for key, value in overrides.items():
+        if key == "result":
+            task["result"].update(value)
+        else:
+            task[key] = value
+    return task
+
+
+def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch):
+    """用真 TaskStore 走完整写入路径：强制归一的结果必须过得了 store 的语义校验。
+
+    假 store 不校验，所以以前那个「open 任务一律变 merged」的测试反而把 bug 钉成了
+    预期。这里三张任务单覆盖：有 merge_sha → merged；只有 head_sha → delivered；
+    什么都没有 → 不动状态（交给 cmd_deliver 的 force-no-target 分支）。
+    """
+    from handoff import ids
+
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    # 真写入路径会 commit；临时交接仓得先是个 git 仓（无远端，sync/push 自然跳过）。
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(store_root)], check=True)
+    subprocess.run(["git", "-C", str(store_root), "config", "user.name", "studio-test"], check=True)
+    subprocess.run(["git", "-C", str(store_root), "config", "user.email", "studio@test"], check=True)
+    service = studio.StudioService(store_root, Config.load(store_root))
+    try:
+        store = service._store(push=False)
+
+        merged_id = ids.task_id()
+        store.create(_real_task(merged_id, result={"merge_sha": "c" * 40}))
+        service._force_to_deliverable(merged_id)
+        merged = store.peek(merged_id)
+        assert merged["status"] == "merged"
+        assert merged["revision"] == 2
+        assert list((store_root / "events" / merged_id).glob("*.json"))
+
+        delivered_id = ids.task_id()
+        store.create(_real_task(delivered_id, result={"branch": "dsh/x", "head_sha": "d" * 40}))
+        service._force_to_deliverable(delivered_id)
+        assert store.peek(delivered_id)["status"] == "delivered"
+
+        bare_id = ids.task_id()
+        store.create(_real_task(bare_id))
+        service._force_to_deliverable(bare_id)
+        bare = store.peek(bare_id)
+        assert bare["status"] == "failed"
+        assert bare["revision"] == 1
     finally:
         service.shutdown()
 

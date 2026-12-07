@@ -845,32 +845,44 @@ def cmd_deliver(args, config: Config) -> dict:
     task = store.get(args.task_id)
     task_id = task["id"]
 
-    if task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
-        return {
-            "id": task_id,
-            "result": "not_ready",
-            "status": task["status"],
-            "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
-        }
-    if unmerged_pr(task):
-        return {
-            "id": task_id,
-            "result": "not_ready",
-            "status": task["status"],
-            "message": "任务有 PR 尚未合并，先走合并流程（面板「恢复推进」会自动处理）",
-        }
+    force = bool(getattr(args, "force", False))
+    if not force:
+        if task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
+            return {
+                "id": task_id,
+                "result": "not_ready",
+                "status": task["status"],
+                "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
+            }
+        if unmerged_pr(task):
+            return {
+                "id": task_id,
+                "result": "not_ready",
+                "status": task["status"],
+                "message": "任务有 PR 尚未合并，先走合并流程（面板「恢复推进」会自动处理）",
+            }
+
+    deliverable = deployment_target(task)
+    # 强制验收（面板「直接进入验收」）：没有可对齐的提交（既无 PR 也无
+    # merge_sha/head_sha）时，把「当前环境实际部署的 SHA」当作目标，直接对当前
+    # 环境跑验收检查。检查结论如实写入，不会因为没有目标就伪造通过；普通
+    # deliver 不受影响，仍按下面的目标对齐逻辑走。
+    force_no_target = force and not is_full_sha(deliverable)
 
     env_name = task["acceptance"]["environment"]
     env = config.env(env_name)
     probe = VersionProbe(configured_probe_client(config))
     target_sha = deployment_target(task)
-    if not is_full_sha(target_sha):
+    if not is_full_sha(target_sha) and not force_no_target:
         raise HandoffError("任务缺少 merge_sha/head_sha，无法对齐部署")
     ancestry = None
 
     def contains(target: str, observed: str) -> tuple[bool, str | None]:
         nonlocal ancestry
         if target == observed:
+            return True, None
+        if force_no_target and observed == seeded_sha:
+            # 强制验收以探测到的环境当前 SHA 为目标，它就是本次对齐的权威证据。
             return True, None
         # 等部署期间，后端可能刚推送证据；同步后只查同一份交付的数据。
         current = store.get(task_id)
@@ -882,8 +894,38 @@ def cmd_deliver(args, config: Config) -> dict:
             ancestry = CommitAncestry(root, config.repo(task["target"]["repo"]))
         return ancestry.contains(target, observed)
 
-    proven_observed = None
-    if task["status"] in PENDING_DEPLOYMENT:
+    seeded_sha = None
+    if force_no_target:
+        # 先探测当前环境实际在跑的提交。它就是这轮验收的对齐目标：
+        # 「验的就是现在线上这份」。读不到版本接口就没法给出可信结论，如实报
+        # 环境异常，而不是伪造一个 SHA 硬写到任务单里。
+        observed, probe_error = probe.fetch(env)
+        if not is_full_sha(observed):
+            raise HandoffError(f"强制验收需要先读到环境版本：{probe_error or '版本探测失败'}")
+        seeded_sha = observed
+        task = store.get(task_id)
+
+        def seed_deployed(t: dict) -> None:
+            # 把环境当前 SHA 同时记为 target/observed，让任务合法进入 deployed；
+            # 不是伪造——它正是环境此刻真实运行的提交（上面 probe 读到）。
+            require_snapshot(t, task)
+            set_aligned_deployment(t, env, observed, observed)
+            t["failure"] = None
+            t["status"] = "deployed"
+
+        store.update(
+            task_id,
+            expected_revision=task["revision"],
+            mutate=seed_deployed,
+            event_type="deployment.completed",
+            summary=f"强制验收：以环境当前版本 {observed[:12]} 为目标",
+            metadata={"target_sha": observed, "observed_sha": observed, "force": True},
+        )
+        task = store.get(task_id)
+        target_sha = observed
+
+    proven_observed = seeded_sha
+    if task["status"] in PENDING_DEPLOYMENT and not force_no_target:
         outcome = wait_for_deployment(
             env,
             target_sha,
@@ -1811,6 +1853,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = _sub("deliver", help="等部署对齐并跑验收")
     p.add_argument("task_id")
+    p.add_argument("--force", action="store_true", help="跳过状态门槛与交付物要求，直接以环境当前版本跑验收检查")
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_deliver)
 
