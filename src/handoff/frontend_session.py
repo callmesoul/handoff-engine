@@ -664,7 +664,9 @@ class FrontendDispatcher:
         commit = payload["store_commit"]
         if status == "verified":
             action = (
-                "读取修订后的 contract 与 checks；确认状态仍为 verified 后，转入当前前端工作区的契约对齐和 dev 联调。"
+                "读取交接仓的 contract、checks 和 result.report（也可用 handoffctl report 查看正文）；"
+                "如果任务要求报告，先逐条核对结论与证据，不要用 /version 通过代替报告核实。"
+                "确认状态仍为 verified 后，转入当前前端工作区的契约对齐和 dev 联调。"
                 f"前端验收通过后，务必执行 handoffctl accept {task_id} --reason '前端验收通过'，"
                 "把任务标记为 frontend_accepted（前端已验收）；也可在交接面板任务抽屉点「前端已验收」按钮。"
             )

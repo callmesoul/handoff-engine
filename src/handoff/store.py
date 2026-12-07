@@ -1014,6 +1014,8 @@ class TaskStore:
                 t["target"]["base_sha"] = base_sha
             t["status"] = "claimed"
             t["attempt"] = int(t.get("attempt", 0)) + 1
+            if t.get("result"):
+                t["result"].pop("report", None)
             t["claim"] = {
                 "worker_id": worker_id,
                 "claimed_at": iso(),

@@ -21,7 +21,7 @@ def _result_json(summary="ok"):
     return json.dumps(
         {"status": "completed", "summary": summary, "changed_paths": ["src/x.py"],
          "tests": [], "migration_required": False, "risks": [], "notes": "",
-         "commit_message": "test commit"}
+         "commit_message": "test commit", "report": None}
     )
 
 

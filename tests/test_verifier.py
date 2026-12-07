@@ -16,12 +16,11 @@ from handoff.config import Config
 from handoff.deploy import wait_for_deployment
 from handoff.errors import TransportError
 from handoff.http_client import HttpClient
-from handoff.secrets import write_task_secret
+from handoff.secrets import redact_task_secrets, write_task_secret
 from handoff.store import TaskStore
 from handoff.verifier import (
     Verifier,
     _display_url,
-    _redact_required_secrets,
     _resolve_env,
     _schema_props,
     _substitute,
@@ -508,10 +507,10 @@ def test_verifier_resolves_and_redacts_secret_for_current_task(tmp_path, monkeyp
     assert _substitute("Bearer {env:SUITE_TOKEN}", "", config, task_a) == (
         "Bearer task-a-secret"
     )
-    redacted_a = _redact_required_secrets(
+    redacted_a = redact_task_secrets(
         "task-a-secret / task-b-secret", config, task_a
     )
-    redacted_b = _redact_required_secrets(
+    redacted_b = redact_task_secrets(
         "task-a-secret / task-b-secret", config, task_b
     )
     assert redacted_a == "[REDACTED_SECRET] / task-b-secret"

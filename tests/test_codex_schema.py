@@ -34,6 +34,7 @@ def test_commit_message_field_validates():
         "risks": [],
         "notes": "",
         "commit_message": "feat: 新增 a",
+        "report": None,
     }
     assert schema.errors_for("codex-result", result) == []
     assert schema.errors_for(

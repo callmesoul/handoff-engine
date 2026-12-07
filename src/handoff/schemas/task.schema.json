@@ -390,6 +390,13 @@
           "items": {
             "$ref": "#/$defs/check"
           }
+        },
+        "report": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S",
+          "description": "前端需要在交接仓中看到的脱敏报告要求。"
         }
       }
     },
@@ -950,6 +957,15 @@
             "null"
           ],
           "maxLength": 4000
+        },
+        "report": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["attempt", "body"],
+          "properties": {
+            "attempt": { "type": "integer", "minimum": 1 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" }
+          }
         },
         "worktree": {
           "type": [

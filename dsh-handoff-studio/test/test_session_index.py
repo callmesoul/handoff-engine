@@ -53,6 +53,7 @@ COMPLETED = json.dumps(
         "risks": [],
         "notes": "",
         "commit_message": "feat: a",
+        "report": None,
     }
 )
 

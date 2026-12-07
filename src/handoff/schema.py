@@ -12,6 +12,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
+from .acceptance_report import REQUIRED_STATES, missing_report
 from .errors import SchemaError
 from . import secrets as secret_files
 from .timeutil import parse
@@ -60,8 +61,11 @@ def validator(name: str, schema_dir: Path | None = None) -> Draft202012Validator
 def errors_for(name: str, instance, schema_dir: Path | None = None) -> list[str]:
     out = []
     for err in sorted(validator(name, schema_dir).iter_errors(instance), key=lambda e: list(e.absolute_path)):
-        where = "/".join(str(p) for p in err.absolute_path) or "<root>"
-        out.append(f"{where}: {err.message}")
+        path = tuple(err.absolute_path)
+        where = "/".join(str(p) for p in path) or "<root>"
+        # 执行器尚未脱敏的报告不能被 schema 错误带进持久化的 failure。
+        message = "报告类型或长度不合法" if name == "codex-result" and path[:1] == ("report",) else err.message
+        out.append(f"{where}: {message}")
     return out
 
 
@@ -236,6 +240,9 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
     result = task.get("result") or {}
     deployment = task.get("deployment") or {}
     failure = task.get("failure")
+
+    if status in REQUIRED_STATES and missing_report(task):
+        errs.append(f"result.report: 状态 {status} 必须有当前 attempt 的共享验收报告")
 
     if status not in ("open", "failed", "cancelled") and not target.get("base_sha"):
         errs.append(f"target.base_sha: 状态 {status} 必须已由 worker 固定基线提交")

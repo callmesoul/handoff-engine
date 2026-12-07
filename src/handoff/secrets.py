@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets as token_secrets
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 from . import ids
 from .errors import ConfigError, ExecutionError, SchemaError
@@ -199,6 +201,36 @@ def resolve_secret(
         if value:
             return value
     return config_secret(config, canonical, ref=ref)
+
+
+def redact_task_secrets(text: str, config, task: dict, *, include_agent_secrets: bool = False) -> str:
+    """Remove actual task secret values and common encodings before persistence."""
+    try:
+        requirements = collect_requirements(task, config)
+    except (SchemaError, KeyError, TypeError):
+        requirements = task.get("required_secrets") or []
+    if include_agent_secrets:
+        requirements = [*requirements, *({"env": name, "ref": name} for name in AGENT_SECRETS)]
+    values = set(agent_env(config).values()) if include_agent_secrets else set()
+    for item in requirements:
+        if not isinstance(item, dict):
+            continue
+        try:
+            value = resolve_secret(config, item["env"], ref=item["ref"], task_id=task.get("id"))
+        except (ExecutionError, SchemaError, KeyError, TypeError):
+            continue
+        if value:
+            values.add(value)
+    variants: set[str] = set()
+    for value in values:
+        variants.update({
+            value, quote(value, safe=""), quote_plus(value, safe=""),
+            json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
+        })
+    if not variants:
+        return text
+    pattern = re.compile("|".join(map(re.escape, sorted(filter(None, variants), key=len, reverse=True))))
+    return pattern.sub("[REDACTED_SECRET]", text)
 
 
 def normalize_requirement(item: object, *, where: str) -> dict:

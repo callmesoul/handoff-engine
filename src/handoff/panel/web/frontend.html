@@ -227,6 +227,8 @@
       <div class="form-row">
         <label for="task-requirement">需求正文</label>
         <textarea id="task-requirement" rows="6" placeholder="要做什么、验收标准、不要碰什么…"></textarea>
+        <label for="task-report">共享验收报告要求（可留空使用默认要求）</label>
+        <textarea id="task-report" rows="3" maxlength="4000" placeholder="例：回答三个排查问题，区分已证实结论和待核实项。正文随交接单共享，请勿填写敏感信息。"></textarea>
       </div>
       <div class="form-row">
         <label for="task-scope-profile">后端路径模板</label>
@@ -631,6 +633,12 @@ function renderDrawer() {
   const checks = (Array.isArray(acceptance.checks) ? acceptance.checks : []).map(describeCheck).join("\n");
   sections.push(`<section class="section"><h3>验收 · ${escapeHtml(acceptance.environment || deployment.environment || "—")}</h3><div class="pre">${escapeHtml(checks || "（无预设检查项）")}</div></section>`);
 
+  const report = result.report?.attempt === task.attempt ? result.report : null;
+  if (acceptance.report || report) {
+    const instructions = acceptance.report ? `<div class="action-note">要求：${escapeHtml(acceptance.report)}</div>` : "";
+    sections.push(`<section class="section"><h3>共享验收报告</h3>${instructions}<div class="pre">${escapeHtml(report?.body || "本轮尚未交付报告")}</div></section>`);
+  }
+
   const requiredSecrets = Array.isArray(task.required_secrets) ? task.required_secrets : [];
   if (requiredSecrets.length) {
     const secretList = requiredSecrets.map((item) =>
@@ -657,7 +665,7 @@ function renderDrawer() {
     }
     if (canAccept) {
       buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
-      notes.push("确认接收仅适用于 verified");
+      notes.push(acceptance.report ? "请先核对共享报告的证据与结论，再确认接收" : "确认接收仅适用于 verified");
     }
     if (canCancel) {
       buttons.push('<button class="danger" id="cancel-task-button">取消任务</button>');
@@ -846,6 +854,7 @@ function openNewTask() {
   ).join("");
   byId("task-title-input").value = "";
   byId("task-requirement").value = "";
+  byId("task-report").value = "";
   byId("task-out-of-scope").value = "";
   byId("task-source-sha").value = "";
   renderBaseRefs();
@@ -904,6 +913,8 @@ async function submitNewTask() {
     source_repo: byId("task-source-repo").value,
     source_sha: byId("task-source-sha").value.trim()
   };
+  const report = byId("task-report").value.trim();
+  if (report) body.report = report;
   if (!body.title) { toast("请填写标题", true); return; }
   if (!body.requirement) { toast("请填写需求正文", true); return; }
   if (!body.scope_profile) { toast("目标仓库尚未配置 scope，不能创建任务", true); return; }

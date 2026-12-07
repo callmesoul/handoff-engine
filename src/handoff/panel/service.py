@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from .. import frontend_session, ids, notification, secrets as secret_files
+from .. import acceptance_report, frontend_session, ids, notification, secrets as secret_files
 from ..codex_runner import (
     CODEX_SANDBOX_MODES,
     CodexRunner,
@@ -2050,6 +2050,11 @@ class PanelService:
             out_of_scope=_path_list(payload.get("out_of_scope")),
         )
 
+        target = {"role": "backend", "repo": repo_id, "base_ref": base_ref}
+        acceptance = {"environment": environment, "checks": []}
+        if "report" in payload:
+            acceptance["report"] = payload["report"]
+
         task = {
             "schema_version": 1,
             "id": ids.task_id(),
@@ -2057,12 +2062,12 @@ class PanelService:
             "attempt": 0,
             "title": title[:200],
             "source": source,
-            "target": {"role": "backend", "repo": repo_id, "base_ref": base_ref},
+            "target": target,
             "requirement": requirement,
             "contract": None,
             "repro": None,
             "scope": resolved_scope,
-            "acceptance": {"environment": environment, "checks": []},
+            "acceptance": acceptance_report.for_new_task(acceptance, source, target),
             "migration": {
                 "required": False,
                 "backward_compatible": True,

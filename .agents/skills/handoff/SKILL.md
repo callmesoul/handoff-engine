@@ -46,7 +46,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 - `secret_provision` / `secret_preflight` 任一步 fail closed（本机缺失、后端未开启 provision、ref 未授权、值不一致、协议/签名错误）就不写任务，绝不先创建再等后端索取凭据。
 - 凭据值不得写入草稿、`requirement`、契约、附件或回报；用户提供后只能通过双方约定的安全配置方式注入本机运行环境，明文绝不进任务/Git/日志。
 
-## 抽四样东西
+## 拆解交接要求
 
 1. **requirement**：字段级。接口、方法、请求、响应、边界。不是复述用户的话；必须自包含，不能要求后端工作目录存在前端文档。
 2. **acceptance.checks**：只能从这四类里选，写不出就当需求没想清楚：
@@ -55,9 +55,10 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
    - `repo_script`：`repo` + `name`（必须已在 `config/checks.yaml` 登记）
    - `test_suite`：`repo` + `name`（同上）
 
-   不要写 shell 字符串，schema 会拒绝。
-3. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
-4. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。
+   不要写 shell 字符串，schema 会拒绝。调查任务不必凑检查项；`/version` 不是调查证据。
+3. **acceptance.report**：新前端→后端任务默认要求共享验收报告。调查、复盘或需人工核对证据的任务，请逐条写明需回答的问题、证据与限制。不能只将报告留在后端私有仓；交付后用 `$CTL report <id>` 阅读。不要把凭据、原始日志或个人数据放进交接仓。
+4. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
+5. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。
 
 `source.commit_sha` 不用自己查——`--source-path` 会让 CLI 读前端当前 HEAD。`target.base_sha` 也不用写；前端发单不访问后端仓，后端 worker 认领时会固定完整 SHA。
 

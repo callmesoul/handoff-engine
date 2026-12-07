@@ -17,7 +17,7 @@ import sys
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from . import doctor, executil, ids, notification, schema, state
+from . import acceptance_report, doctor, executil, ids, notification, schema, state
 from . import secrets as _secret_files
 from .codex_runner import CodexRunner
 from .config import Config, find_root
@@ -322,6 +322,7 @@ def cmd_create(args, config: Config) -> dict:
 
     draft["id"] = task_id
     draft.setdefault("repro", None)
+    draft["acceptance"] = acceptance_report.for_new_task(draft.get("acceptance"), draft["source"], target)
     # 草稿里的 contracts/<id>/ 是占位（含 openapi_diff 的 expected_path），落库前换真实路径
     resolve_id_placeholders(task_id, draft)
 
@@ -457,6 +458,14 @@ def cmd_show(args, config: Config) -> dict:
     if getattr(args, "json", False):
         return task
     return _task_brief(task)
+
+
+def cmd_report(args, config: Config) -> dict:
+    task = TaskStore(config.root, config, push=False).get(args.task_id)
+    report = acceptance_report.current_report(task)
+    if report is None:
+        raise ConflictError(f"{task['id']}: 当前 attempt 尚无共享验收报告")
+    return {"id": task["id"], **report}
 
 
 def _task_brief(task: dict) -> dict:
@@ -649,7 +658,15 @@ def cmd_amend(args, config: Config) -> dict:
             requirement = requirement.replace(old, new, 1)
         task["requirement"] = requirement
         previous_requirements = task.pop("required_secrets", []) or []
-        task["acceptance"] = amendment["acceptance"]
+        revised_acceptance = amendment["acceptance"]
+        if not isinstance(revised_acceptance, dict):
+            raise SchemaError("acceptance 必须是对象")
+        task["acceptance"] = dict(revised_acceptance)
+        previous_report = current["acceptance"].get("report")
+        if "report" in revised_acceptance and revised_acceptance["report"] != previous_report:
+            raise SchemaError("amend 不会重新执行后端；不能新增或修改共享报告要求")
+        if previous_report is not None:
+            task["acceptance"]["report"] = previous_report
         # 修订文件同样可能是草稿占位（contracts/<id>/...），落库前换真实路径。
         resolve_id_placeholders(task["id"], task)
         # 清理早期 worker 写入、但当前 schema 已由标准字段替代的别名。
@@ -846,21 +863,23 @@ def cmd_deliver(args, config: Config) -> dict:
     task_id = task["id"]
 
     force = bool(getattr(args, "force", False))
-    if not force:
-        if task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
-            return {
-                "id": task_id,
-                "result": "not_ready",
-                "status": task["status"],
-                "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
-            }
-        if unmerged_pr(task):
-            return {
-                "id": task_id,
-                "result": "not_ready",
-                "status": task["status"],
-                "message": "任务有 PR 尚未合并，先走合并流程（面板「恢复推进」会自动处理）",
-            }
+    if not force and task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
+        return {
+            "id": task_id,
+            "result": "not_ready",
+            "status": task["status"],
+            "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
+        }
+    # 强制验收可跳过常规状态门槛，但不能替代本轮的共享报告。
+    if acceptance_report.missing_report(task):
+        raise ConflictError(f"{task_id}: 缺少当前 attempt 的共享验收报告，不能运行验收")
+    if not force and unmerged_pr(task):
+        return {
+            "id": task_id,
+            "result": "not_ready",
+            "status": task["status"],
+            "message": "任务有 PR 尚未合并，先走合并流程（面板「恢复推进」会自动处理）",
+        }
 
     deliverable = deployment_target(task)
     # 强制验收（面板「直接进入验收」）：没有可对齐的提交（既无 PR 也无
@@ -1772,6 +1791,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.set_defaults(func=cmd_show)
 
+    p = _sub("report", help="读取交接仓中当前 attempt 的共享验收报告")
+    p.add_argument("task_id")
+    p.set_defaults(func=cmd_report)
+
     p = _sub("list", help="列出任务")
     p.add_argument("--status", action="append")
     p.set_defaults(func=cmd_list)
@@ -1853,7 +1876,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = _sub("deliver", help="等部署对齐并跑验收")
     p.add_argument("task_id")
-    p.add_argument("--force", action="store_true", help="跳过状态门槛与交付物要求，直接以环境当前版本跑验收检查")
+    p.add_argument("--force", action="store_true", help="跳过常规状态门槛；不能跳过共享报告要求")
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_deliver)
 

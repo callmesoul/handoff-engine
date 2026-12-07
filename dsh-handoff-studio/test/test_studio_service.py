@@ -1308,19 +1308,21 @@ def test_force_deliver_rejects_terminal_cancelled():
         svc.deliver("ho-y", force=True)
 
 
-def _real_task(task_id: str, **overrides) -> dict:
-    """按真实交接仓配置（dropspot-api / develop / dev）造一张 failed 任务单。"""
+def _real_task(task_id: str, config: Config, **overrides) -> dict:
+    """按测试交接仓注册表造一张可落库的 failed 任务单。"""
+    source = next(repo for repo in config.repositories.values() if repo.role == "frontend")
+    target = next(repo for repo in config.repositories.values() if repo.role == "backend")
     task = {
         "schema_version": 1,
         "id": task_id,
         "revision": 1,
         "attempt": 0,
         "title": "直接进入验收回归",
-        "source": {"role": "frontend", "repo": "lunaXtech/dropspot-website", "commit_sha": "a" * 40},
+        "source": {"role": "frontend", "repo": source.id, "commit_sha": "a" * 40},
         "target": {
             "role": "backend",
-            "repo": "lunaXtech/dropspot-api",
-            "base_ref": "develop",
+            "repo": target.id,
+            "base_ref": target.allowed_base_refs[0],
             "base_sha": "b" * 40,
         },
         "requirement": "回归：强制进入验收不能写出语义非法的任务单",
@@ -1384,8 +1386,8 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
     """用真 TaskStore 走完整写入路径：强制归一的结果必须过得了 store 的语义校验。
 
     假 store 不校验，所以以前那个「open 任务一律变 merged」的测试反而把 bug 钉成了
-    预期。这里三张任务单覆盖：有 merge_sha → merged；只有 head_sha → delivered；
-    什么都没有 → 不动状态（交给 cmd_deliver 的 force-no-target 分支）。
+    预期。覆盖：有 merge_sha → merged；只有 head_sha → delivered；无交付物 → 不动
+    状态（交给 cmd_deliver 的 force-no-target 分支）；缺共享报告 → 拒绝写入。
     """
     from handoff import ids
 
@@ -1396,12 +1398,13 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
     subprocess.run(["git", "init", "-q", str(store_root)], check=True)
     subprocess.run(["git", "-C", str(store_root), "config", "user.name", "studio-test"], check=True)
     subprocess.run(["git", "-C", str(store_root), "config", "user.email", "studio@test"], check=True)
-    service = studio.StudioService(store_root, Config.load(store_root))
+    config = Config.load(store_root)
+    service = studio.StudioService(store_root, config)
     try:
         store = service._store(push=False)
 
         merged_id = ids.task_id()
-        store.create(_real_task(merged_id, result={"merge_sha": "c" * 40}))
+        store.create(_real_task(merged_id, config, result={"merge_sha": "c" * 40}))
         service._force_to_deliverable(merged_id)
         merged = store.peek(merged_id)
         assert merged["status"] == "merged"
@@ -1409,16 +1412,28 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
         assert list((store_root / "events" / merged_id).glob("*.json"))
 
         delivered_id = ids.task_id()
-        store.create(_real_task(delivered_id, result={"branch": "dsh/x", "head_sha": "d" * 40}))
+        store.create(_real_task(delivered_id, config, result={"branch": "dsh/x", "head_sha": "d" * 40}))
         service._force_to_deliverable(delivered_id)
         assert store.peek(delivered_id)["status"] == "delivered"
 
         bare_id = ids.task_id()
-        store.create(_real_task(bare_id))
+        store.create(_real_task(bare_id, config))
         service._force_to_deliverable(bare_id)
         bare = store.peek(bare_id)
         assert bare["status"] == "failed"
         assert bare["revision"] == 1
+
+        report_id = ids.task_id()
+        store.create(_real_task(
+            report_id,
+            config,
+            result={"merge_sha": "c" * 40},
+            acceptance={"environment": "dev", "checks": [], "report": "说明排查结论"},
+        ))
+        with pytest.raises(studio.ConflictError, match="共享验收报告"):
+            service._force_to_deliverable(report_id)
+        assert store.peek(report_id)["status"] == "failed"
+        assert store.peek(report_id)["revision"] == 1
     finally:
         service.shutdown()
 

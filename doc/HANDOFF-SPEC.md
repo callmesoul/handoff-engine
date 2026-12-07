@@ -114,7 +114,9 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 }
 ```
 
-写成命令，`/deliver` 就能自动验，绿了才通知人。
+上例为早期设计示意。当前 `checks` 使用结构化 HTTP、OpenAPI、已登记脚本或套件，不接受 shell 字符串；见 [任务草稿示例](task-draft.example.json)。
+
+**共享验收报告独立于自动检查。** 新建前端→后端任务默认有 `acceptance.report`（要求），worker 在交付时将脱敏正文和当前轮次一起写成 `result.report = {attempt, body}`，不依赖业务仓链接、附件或代码修改。引擎在交付和验收状态校验报告存在且轮次匹配；新 attempt 不复用旧报告。前端可用 `handoffctl report <id>` 阅读，并在 `accept` 前核对证据与结论。`/version` 只证明部署版本，不能替代调查报告。旧任务未声明该字段时维持原流程。
 
 ### 6. 并行，不串行等
 

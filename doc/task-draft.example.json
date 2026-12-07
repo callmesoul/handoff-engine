@@ -28,6 +28,7 @@
   ],
   "acceptance": {
     "environment": "dev",
+    "report": "列出三个状态的实测输入和响应摘录，说明验证版本和未覆盖情况。不要包含订单个人数据。",
     "checks": [
       {
         "id": "version",

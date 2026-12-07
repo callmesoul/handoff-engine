@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import merge_gate, secrets as secret_files, state
+from . import acceptance_report, merge_gate, secrets as secret_files, state
 from .codex_runner import CodexRunner, build_prompt
 from .config import Config
 from .deploy import CommitAncestry, VersionProbe, configured_probe_client, wait_for_deployment
@@ -514,6 +514,8 @@ class Worker:
             )
 
             self._heartbeat_or_raise(task_id, attempt)
+            report = acceptance_report.from_runner(task, outcome.result, self.config)
+            report_fields = {"report": report} if report is not None else {}
             changes = workspace.collect_changes(workspace.diff_base(task["target"]["base_sha"]))
             paths = [c.path for c in changes]
             if not paths:
@@ -525,7 +527,7 @@ class Worker:
                 # 安全阀没有放松：不造空提交、不推分支、不建 PR；真正的把关仍在
                 # 部署对齐——环境里必须确实包含这个基线提交，否则 deliver 会报
                 # deployment_not_ready / environment_drift，不会假通过。
-                self._deliver_no_change(task, workspace, worktree, outcome)
+                self._deliver_no_change(task, workspace, worktree, outcome, report_fields)
                 return
 
             gate_cfg = self.config.checks.gate
@@ -547,7 +549,7 @@ class Worker:
                 return
 
             if workspace.direct is not None:
-                self._deliver_direct(task, workspace, paths, worktree, outcome)
+                self._deliver_direct(task, workspace, paths, worktree, outcome, report_fields)
                 return
 
             message = (
@@ -597,6 +599,7 @@ class Worker:
                 "worktree": str(worktree),
                 "codex_thread_id": clean(outcome.thread_id or "", 200) or None if executor == "codex" else None,
                 "checks": [],
+                **report_fields,
                 "notes": ("[部分交付] " if partial else "")
                 + clean(outcome.result.get("notes") or "", 3600),
             }
@@ -1036,7 +1039,7 @@ class Worker:
         except ConflictError:
             self.log(f"{task_id}: 等待部署时任务已更新，跳过本次部署记录")
 
-    def _deliver_direct(self, task: dict, workspace, paths: list[str], worktree, outcome) -> None:
+    def _deliver_direct(self, task: dict, workspace, paths: list[str], worktree, outcome, report_fields: dict) -> None:
         """直接目录模式：代码已经在用户的项目里，默认不提交、不推送、不建 PR。
 
         这条路径的定位是「让 agent 在我的工作副本上动手」，所以默认不碰 git 历史：
@@ -1126,6 +1129,7 @@ class Worker:
                 else None
             ),
             "checks": [],
+            **report_fields,
             "notes": notes,
         }
         current = self.store.get(task_id)
@@ -1148,7 +1152,7 @@ class Worker:
             self.log(f"{task_id}: 目录模式已推送，等待 dev 部署对齐 {head_sha[:12]} …")
             self._wait_deployment(task_id, head_sha)
 
-    def _deliver_no_change(self, task: dict, workspace, worktree, outcome) -> None:
+    def _deliver_no_change(self, task: dict, workspace, worktree, outcome, report_fields: dict) -> None:
         """无改动交付：执行器报告完成，但工作区与基线相比一个文件都没变。
 
         什么时候会走到这里：任务本身就是只读的（冒烟验证、行为确认、契约核对），
@@ -1198,6 +1202,7 @@ class Worker:
                 else None
             ),
             "checks": [],
+            **report_fields,
             "notes": notes,
         }
         current = self.store.get(task_id)

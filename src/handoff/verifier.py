@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -155,7 +155,7 @@ class Verifier:
 
         severity = check.get("severity", "blocking")
         # 先脱敏再派生 failure，避免异常文本里的凭据被复制进结构化字段。
-        output = _redact_required_secrets(str(output), self.config, task)
+        output = secret_files.redact_task_secrets(str(output), self.config, task)
         failure = _describe_failure(check, status, output, caught)
         # status 描述检查事实，severity 决定是否阻断，两者保持正交。
         duration = int((time.monotonic() - started) * 1000)
@@ -514,39 +514,6 @@ def _substitute(
 def _display_url(text: str, base_url: str) -> str:
     """输出里只展开 {base_url}，{env:*} 保持占位——密钥不落任务单。"""
     return text.replace("{base_url}", base_url) if base_url else text
-
-
-def _redact_required_secrets(text: str, config: Config, task: dict) -> str:
-    """防止被测服务或 suite 把动态密钥回显进持久化 CheckResult。"""
-    redacted = text
-    try:
-        requirements = secret_files.collect_requirements(task, config)
-    except (SchemaError, KeyError, TypeError):
-        requirements = task.get("required_secrets") or []
-    for item in requirements:
-        if not isinstance(item, dict):
-            continue
-        try:
-            value = secret_files.resolve_secret(
-                config,
-                item["env"],
-                ref=item["ref"],
-                task_id=task.get("id"),
-            )
-        except (ExecutionError, SchemaError, KeyError, TypeError):
-            continue
-        if not value:
-            continue
-        variants = {
-            value,
-            quote(value, safe=""),
-            quote_plus(value, safe=""),
-            json.dumps(value, ensure_ascii=False)[1:-1],
-            repr(value)[1:-1],
-        }
-        for variant in sorted((item for item in variants if item), key=len, reverse=True):
-            redacted = redacted.replace(variant, "[REDACTED_SECRET]")
-    return redacted
 
 
 def _interpreter_for(path: Path) -> list[str]:

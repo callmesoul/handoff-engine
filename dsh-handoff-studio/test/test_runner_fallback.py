@@ -52,6 +52,7 @@ COMPLETED = json.dumps(
         "risks": [],
         "notes": "",
         "commit_message": "feat: a",
+        "report": None,
     }
 )
 BLOCKED = json.dumps(
@@ -64,6 +65,7 @@ BLOCKED = json.dumps(
         "risks": [],
         "notes": "blocked on missing spec",
         "commit_message": "wip: partial",
+        "report": None,
     }
 )
 

@@ -13,7 +13,8 @@
     "migration_required",
     "risks",
     "notes",
-    "commit_message"
+    "commit_message",
+    "report"
   ],
   "properties": {
     "status": {
@@ -87,6 +88,11 @@
       "minLength": 1,
       "maxLength": 2000,
       "description": "将用作 git commit -m 的提交信息，概括本次改动做了什么、为什么。外部流程自动提交时使用。"
+    },
+    "report": {
+      "type": ["string", "null"],
+      "maxLength": 12000,
+      "description": "可在交接仓共享的脱敏报告正文，不是路径或 URL。没有报告要求时可以为 null。"
     }
   }
 }
