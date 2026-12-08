@@ -303,7 +303,15 @@ class PanelService:
         # cmd_deliver 会经历 delivered→deployed→verifying→verified 多步状态跳转，
         # 两个入口（验收/恢复推进）并发跑时，后写者拿旧 revision 直接写 verified，
         # 会撞「deployed→verified」非法跳转。面板内所有验收入口共用这把非阻塞互斥锁。
+        #
+        # threading.Lock 无法查询是谁占着，过去的失败路径（advance/reverify 抢到锁
+        # 后线程异常退出、_auto_deliver 的 spin 漏放）会留下一把永远不会释放的锁，
+        # 面板从此一直报「已有部署/验收在进行（含恢复推进）」，任务哪怕已经 failed
+        # 也无法强制验收，只能重启插件。这里自己记下持有者线程 _verify_owner；拿不到
+        # 锁时看它是否还活着：活着就照常挡，死了就安全 release 收回（Lock.release()
+        # 允许任意线程调用，不会误伤真在跑的验收）。_verify_owner 只在 _lock 内读写。
         self._verify_mutex = threading.Lock()
+        self._verify_owner: threading.Thread | None = None
         # 最近一次执行（面板横幅、打断/续话都按它来）。并发执行时这里只是
         # 「最近开始的那一单」，全部在跑的 run 另见 _runs。
         self._active: ActiveRun | None = None
@@ -1311,11 +1319,12 @@ class PanelService:
         # 与手动验收/恢复推进共用互斥锁：拿不到说明已有验收在跑。单并发时本轮
         # 直接放弃就够（下一轮自动验收会重来）；多单并发时放弃等于让这一单永远
         # 停在 deployed，所以改成排队等一下——验收锁释放后立刻接手。
-        if not self._verify_mutex.acquire(blocking=False):
+        if not self._acquire_verify_mutex():
             run.logs.append(f"[{_stamp()}] 已有验收在进行，排队等它结束…")
             if not self._verify_mutex.acquire(timeout=self._VERIFY_WAIT_SECONDS):
                 run.logs.append(f"[{_stamp()}] 等验收锁超时，跳过自动验收（避免状态并发跳转）")
                 return
+            self._verify_owner = threading.current_thread()
         run.logs.append(f"[{_stamp()}] 交付完成（{status}），自动验收中…")
         args = SimpleNamespace(task_id=task_id, no_push=False)
         buffer = io.StringIO()
@@ -1359,7 +1368,7 @@ class PanelService:
                     "auto": True,
                 }
         finally:
-            self._verify_mutex.release()
+            self._release_verify_mutex()
 
     def _run_session_id(self, run: ActiveRun) -> str | None:
         """本轮执行用的会话 id，供打断后续跑接上下文。"""
@@ -1825,7 +1834,7 @@ class PanelService:
                 pass
             if (
                 self.role == "backend" and mode == "auto" and time.monotonic() >= next_evidence_sweep
-                and self._verify_mutex.acquire(blocking=False)
+                and self._acquire_verify_mutex()
             ):
                 try:
                     store = self._store()
@@ -1837,7 +1846,7 @@ class PanelService:
                 except HandoffError as exc:
                     print(f"[panel] 本轮部署证据检查跳过：{clean(exc.message, 500)}", flush=True)
                 finally:
-                    self._verify_mutex.release()
+                    self._release_verify_mutex()
                     next_evidence_sweep = time.monotonic() + evidence_interval
             # 交付链自动推进：任务最容易停在 delivered/merged/deployed/verifying
             # 等人点「恢复推进/验收」；自动模式下每轮扫一遍能推的就推。
@@ -2345,16 +2354,96 @@ class PanelService:
             store_commit=store.task_commit(task_id),
         )
 
+    @staticmethod
+    def _advance_is_active(info: dict | None) -> bool:
+        """这条恢复推进/重新验收记录是否真的还有后台线程在跑。
+
+        `_advance` 是单个复用槽位：advance / reverify_task 都在入口把 `done=False`
+        写进去，正常情况下由后台线程收尾时改成 `done=True`。但入口在**抢验收锁
+        之前**就先检查它——而抢锁失败时直接抛 ConflictError，不会写 done；父线程
+        更可能在 spawn 的一瞬间就失败（`thread.start()` 抛错、进程被回收）。于是
+        那条 `done=False` 的记录会永远留在状态里，之后每次 advance / reverify /
+        deliver 都被它挡成「已有部署/验收在进行（含恢复推进），请等它结束」，
+        任务哪怕已经 failed 也再无法进入验收，只能重启插件。
+
+        单靠 `done` 不足以区分「真在跑」和「残留记录」：`_advance_task` /
+        `_reverify_task` 会在 spin 起来之前先把 `steps` 等字段补上，而真正的后台
+        线程名字是 `panel-advance-*` / `panel-reverify-*`。这里用线程存活作为唯一
+        权威——比 `done` 更可靠，也不需要重启进程。
+        """
+        if not isinstance(info, dict) or info.get("done"):
+            return False
+        # 1) 后台线程还活着 → 确实在跑，继续挡。
+        for thread in threading.enumerate():
+            if thread.name.startswith(("panel-advance-", "panel-reverify-")) and thread.is_alive():
+                return True
+        # 2) 没有活线程 → 这是上一次失败/崩溃留下的陈旧记录，不该再挡路。
+        return False
+
+    @staticmethod
+    def _deliver_is_active(info: dict | None) -> bool:
+        """验收槽位是否真有后台线程在跑（同 _advance_is_active 的理由）。"""
+        if not isinstance(info, dict) or info.get("done"):
+            return False
+        # 手动/自动验收线程名是 panel-deliver-*；自动跟进在 _auto_deliver 里跑。
+        for thread in threading.enumerate():
+            if thread.name.startswith("panel-deliver-") and thread.is_alive():
+                return True
+            if thread.name.startswith("panel-followup-") and thread.is_alive():
+                return True
+        return False
+
+    def _acquire_verify_mutex(self) -> bool:
+        """拿验收锁；若锁被一个已死的线程占着（历史失败留下的泄漏），安全收回。
+
+        必须在 ``self._lock`` 里调用。``_verify_owner`` 是最后一次成功 acquire 的
+        线程；只有它活着才算真的在验收。持有者已退出时，Lock.release() 可由任意
+        线程调用，因此能安全收回泄漏的锁。
+        """
+        if self._verify_mutex.acquire(blocking=False):
+            self._verify_owner = threading.current_thread()
+            return True
+        owner = getattr(self, "_verify_owner", None)
+        if owner is not None and owner.is_alive():
+            return False
+        # 持有者已经退出（或从未被记录）：这是泄漏的锁。清空槽位再拿一次。
+        while self._verify_mutex.locked():
+            try:
+                self._verify_mutex.release()
+            except RuntimeError:
+                break
+        if self._verify_mutex.acquire(blocking=False):
+            self._verify_owner = threading.current_thread()
+            return True
+        return False
+
+    def _release_verify_mutex(self) -> None:
+        """释放验收锁并清掉持有者记录。只在确认自己持有过锁时调用。"""
+        if getattr(self, "_verify_owner", None) is threading.current_thread():
+            self._verify_owner = None
+        try:
+            self._verify_mutex.release()
+        except RuntimeError:
+            pass
+
     def deliver(self, task_id: str, force: bool = False) -> dict:
         with self._lock:
-            if self._deliver and not self._deliver.get("done"):
+            if self._deliver_is_active(self._deliver):
                 raise ConflictError(f"已有验收在进行: {self._deliver.get('task_id')}")
-            if not self._verify_mutex.acquire(blocking=False):
+            if not self._acquire_verify_mutex():
                 raise ConflictError("已有部署/验收在进行（含恢复推进），请等它结束")
             self._deliver = {"task_id": task_id, "done": False, "started_at": iso(), "result": None, "error": None}
-        threading.Thread(
+            slot = self._deliver
+        thread = threading.Thread(
             target=self._deliver_task, args=(task_id, force), name=f"panel-deliver-{task_id}", daemon=True
-        ).start()
+        )
+        try:
+            thread.start()
+        except Exception:
+            slot["done"] = True
+            slot["error"] = "后台线程启动失败"
+            self._release_verify_mutex()
+            raise
         return dict(self._deliver)
 
     def _deliver_task(self, task_id: str, force: bool = False) -> None:
@@ -2371,7 +2460,7 @@ class PanelService:
         except Exception as exc:  # noqa: BLE001
             self._deliver.update(done=True, finished_at=iso(), error=f"{type(exc).__name__}: {exc}")
         finally:
-            self._verify_mutex.release()
+            self._release_verify_mutex()
 
     # -- 恢复推进 ------------------------------------------------------------
     def advance(self, task_id: str) -> dict:
@@ -2393,10 +2482,10 @@ class PanelService:
         # 验收本身，所以锁改成在进入 cmd_deliver 之前才拿。
         merge_first = self._advance_is_merge_first(current)
         with self._lock:
-            if self._advance and not self._advance.get("done"):
+            if self._advance_is_active(self._advance):
                 raise ConflictError(f"已有恢复推进在进行: {self._advance.get('task_id')}")
             if not merge_first:
-                if not self._verify_mutex.acquire(blocking=False):
+                if not self._acquire_verify_mutex():
                     raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
             self._advance = {
                 "task_id": task_id,
@@ -2407,12 +2496,21 @@ class PanelService:
                 "message": None,
                 "error": None,
             }
-        threading.Thread(
+            slot = self._advance
+        thread = threading.Thread(
             target=self._advance_task,
             args=(task_id, not merge_first),
             name=f"panel-advance-{task_id}",
             daemon=True,
-        ).start()
+        )
+        try:
+            thread.start()
+        except Exception:
+            slot["done"] = True
+            slot["error"] = "后台线程启动失败"
+            if not merge_first:
+                self._release_verify_mutex()
+            raise
         return dict(self._advance)
 
     @staticmethod
@@ -2450,7 +2548,7 @@ class PanelService:
                 """进入 cmd_deliver 前拿到验收互斥锁；拿不到就明确报冲突。"""
                 nonlocal mutex_held
                 if not mutex_held:
-                    mutex_held = self._verify_mutex.acquire(blocking=False)
+                    mutex_held = self._acquire_verify_mutex()
                     if not mutex_held:
                         raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
                 args = SimpleNamespace(task_id=task_id, no_push=False)
@@ -2515,7 +2613,7 @@ class PanelService:
             self._advance.update(done=True, error=f"{type(exc).__name__}: {exc}")
         finally:
             if mutex_held:
-                self._verify_mutex.release()
+                self._release_verify_mutex()
 
     def _advance_merge(self, task_id: str, pr_number, steps: list[str]) -> bool:
         """复用 worker 的自动合并子流程；返回是否真的推进到 merged。"""
@@ -2578,9 +2676,9 @@ class PanelService:
             # 同步挡掉明显不合法的状态，别让按钮点了只回一句"已启动"再默默失败
             assert_reverify_transition(current, task_id)
         with self._lock:
-            if self._advance and not self._advance.get("done"):
+            if self._advance_is_active(self._advance):
                 raise ConflictError(f"已有恢复推进在进行: {self._advance.get('task_id')}")
-            if not self._verify_mutex.acquire(blocking=False):
+            if not self._acquire_verify_mutex():
                 raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
             self._advance = {
                 "task_id": task_id,
@@ -2591,9 +2689,17 @@ class PanelService:
                 "message": None,
                 "error": None,
             }
-        threading.Thread(
+            slot = self._advance
+        thread = threading.Thread(
             target=self._reverify_task, args=(task_id, reason), name=f"panel-reverify-{task_id}", daemon=True
-        ).start()
+        )
+        try:
+            thread.start()
+        except Exception:
+            slot["done"] = True
+            slot["error"] = "后台线程启动失败"
+            self._release_verify_mutex()
+            raise
         return dict(self._advance)
 
     def _reverify_task(self, task_id: str, reason: str) -> None:
@@ -2625,7 +2731,7 @@ class PanelService:
         except Exception as exc:  # noqa: BLE001 - 后台线程不能崩
             self._advance.update(done=True, error=f"{type(exc).__name__}: {exc}")
         finally:
-            self._verify_mutex.release()
+            self._release_verify_mutex()
 
     # -- 生命周期 ------------------------------------------------------------
     def shutdown(self) -> None:

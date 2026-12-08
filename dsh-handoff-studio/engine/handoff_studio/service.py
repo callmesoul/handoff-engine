@@ -1422,7 +1422,7 @@ class StudioService(PanelService):
         校验拒绝，把校验原因原样带出来，不留给面板一句天书。
         """
         with self._lock:
-            if self._deliver and not self._deliver.get("done"):
+            if self._deliver_is_active(self._deliver):
                 raise HandoffError(
                     f"已有验收在进行: {self._deliver.get('task_id')}，稍后再直接验收"
                 )
