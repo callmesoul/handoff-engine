@@ -1161,6 +1161,7 @@ class TaskStore:
         notes: str | None = None,
         event_type: str = "task.status_changed",
         retry: dict | None = None,
+        report: dict | None = None,
     ) -> dict:
         task = self.get(task_id, sync=False)
         limit = 4000
@@ -1186,6 +1187,11 @@ class TaskStore:
             t["failure"] = failure
             if notes:
                 t["result"]["notes"] = clean(notes, limit)
+            # 执行器整体失败/输出不合规，但本轮确实产出了有效共享报告时，
+            # 仍按当前 attempt 保存。这样「交接仓里已有报告」就能直接用于验收，
+            # 不会因为 JSON 其它字段不合格而被整份丢弃（没有报告则保持 None）。
+            if report is not None:
+                t["result"]["report"] = report
 
         return self._write(
             task_id,

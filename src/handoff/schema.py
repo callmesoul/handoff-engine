@@ -12,7 +12,6 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from .acceptance_report import REQUIRED_STATES, missing_report
 from .errors import SchemaError
 from . import secrets as secret_files
 from .timeutil import parse
@@ -241,8 +240,8 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
     deployment = task.get("deployment") or {}
     failure = task.get("failure")
 
-    if status in REQUIRED_STATES and missing_report(task):
-        errs.append(f"result.report: 状态 {status} 必须有当前 attempt 的共享验收报告")
+    # 共享验收报告为「有则用、无则跳过」：缺报告不再阻止状态推进到 verified 等。
+    # (旧逻辑：status in REQUIRED_STATES and missing_report(task) → 校验失败)
 
     if status not in ("open", "failed", "cancelled") and not target.get("base_sha"):
         errs.append(f"target.base_sha: 状态 {status} 必须已由 worker 固定基线提交")

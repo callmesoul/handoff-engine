@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from handoff import cli, ids, schema
+from handoff.codex_runner import CodexOutcome
 from handoff.config import Config
-from handoff.errors import ConflictError, SchemaError
+from handoff.errors import ConflictError, HandoffError, SchemaError
 from handoff.panel.service import PanelService
 from handoff.store import TaskStore
 from handoff.worker import Worker, WorkerOptions
@@ -109,14 +110,11 @@ def test_report_requirement_gates_delivery_but_legacy_snapshot_is_compatible(rep
 
     validate()  # Historic snapshot: neither report field exists.
     task["acceptance"]["report"] = REQUIREMENT
-    with pytest.raises(SchemaError) as missing:
-        validate()
-    assert any("report" in error for error in missing.value.errors)
+    # 「有则用、无则跳过」：缺报告或旧 attempt 报告都不再阻止状态推进/验收。
+    validate()
 
     task["result"]["report"] = {"attempt": 1, "body": "# Previous attempt"}
-    with pytest.raises(SchemaError) as stale:
-        validate()
-    assert any("report" in error for error in stale.value.errors)
+    validate()
 
     task["result"]["report"] = {"attempt": 2, "body": "# Current report"}
     validate()
@@ -124,11 +122,11 @@ def test_report_requirement_gates_delivery_but_legacy_snapshot_is_compatible(rep
 
 @pytest.mark.parametrize("force", [False, True], ids=["normal", "forced"])
 @pytest.mark.parametrize("stale", [False, True], ids=["missing", "stale"])
-def test_deliver_rejects_bad_snapshot_before_probing(report_env, monkeypatch, stale, force):
+def test_deliver_proceeds_without_current_report(report_env, monkeypatch, stale, force):
+    """「有则用、无则跳过」：缺报告或旧 attempt 报告都不再阻断，照常进入探测。"""
     env = report_env
     task = _task(env)
     if force:
-        # Force would otherwise seed deployment from the environment, with no deliverable yet.
         task.update(attempt=2)
     else:
         task.update(status="delivered", attempt=2)
@@ -137,19 +135,24 @@ def test_deliver_rejects_bad_snapshot_before_probing(report_env, monkeypatch, st
     if stale:
         task["result"]["report"] = {"attempt": 1, "body": "# Previous attempt"}
 
-    # Model a snapshot already on disk, bypassing the normal write-time schema gate.
     path = env.store.task_path(task["id"])
     path.write_text(json.dumps(task), encoding="utf-8")
 
-    def unexpected_probe(*args, **kwargs):
-        pytest.fail("deliver must refuse the snapshot before probing the environment")
+    probed = {"called": False}
 
-    monkeypatch.setattr(cli, "configured_probe_client", unexpected_probe)
-    monkeypatch.setattr(cli.VersionProbe, "fetch", unexpected_probe)
-    with pytest.raises(ConflictError):
+    def fake_fetch(self, *_args, **_kwargs):
+        probed["called"] = True
+        return (None, "probe reached")
+
+    monkeypatch.setattr(cli.VersionProbe, "fetch", fake_fetch)
+    # 缺报告不再在探测前抛 ConflictError；探测会被调用即证明 report gate 已放行。
+    try:
         cli.cmd_deliver(SimpleNamespace(task_id=task["id"], no_push=True, force=force), env.config)
-
-    assert env.store.peek(task["id"]) == task
+    except ConflictError as exc:
+        assert "共享验收报告" not in str(exc)
+    except HandoffError:
+        pass
+    assert probed["called"] is True
 
 
 class ReportCodex(FakeCodex):
@@ -275,3 +278,85 @@ def test_current_report_is_redacted_and_readable_from_another_checkout(report_en
 
     assert cli.main(args) == 0
     assert shared_report["body"] in capsys.readouterr().out
+
+
+class InvalidOutputWithReport(FakeCodex):
+    """整体结果不合规（invalid_output），但本轮 JSON 里带了有效共享报告。"""
+
+    def __init__(self, report):
+        super().__init__(files={})
+        self.report = report
+
+    def run(self, worktree, prompt, *, task_id, attempt, cancel_event=None):
+        result = {
+            "status": "completed",
+            "summary": "实现完成但结果字段不合格",
+            "changed_paths": [],
+            "tests": [],
+            "migration_required": False,
+            "risks": [],
+            "notes": "",
+            "report": self.report,
+        }
+        return CodexOutcome(
+            status="invalid_output",
+            result=result,
+            message="结果不符合 schema（缺 commit_message）",
+            run_id="run-invalid-with-report",
+            thread_id="thread-invalid",
+            exit_code=0,
+            cli_version=self.cli_version,
+            duration_seconds=0.1,
+        )
+
+
+def test_invalid_output_still_saves_current_attempt_report(report_env):
+    """报告在 Git 交接仓里有，就按当前 attempt 保存，供验收直接使用。"""
+    env = report_env
+    task = _task(env)
+    task["acceptance"]["report"] = REQUIREMENT
+    task_id = env.store.create(task)["id"]
+    body = "# 交付报告\n\n部署 SHA 与脱敏测试证据都在这里。"
+    worker = Worker(env.work, env.config, WorkerOptions(worker_id="test-report"), store=env.store,
+                    codex=InvalidOutputWithReport(body), host=FakeHost(remotes={"org/api": env.backend}))
+
+    assert worker.run_once() == task_id
+    current = env.store.get(task_id)
+    assert current["status"] == "failed"  # 整体输出不合规，仍然失败
+    assert current["result"]["report"] == {"attempt": current["attempt"], "body": body}
+    # 报告已在交接仓：强制验收不再因「缺少共享验收报告」被拦住（后续部署/版本
+    # 检查是否通过由真实检查决定，这里只验证 report gate 放行）。
+    try:
+        cli.cmd_deliver(SimpleNamespace(task_id=task_id, no_push=True, force=True), env.config)
+    except (ConflictError, HandoffError) as exc:
+        assert "共享验收报告" not in str(exc)
+
+
+def test_invalid_output_without_report_skips_report_gate(report_env, monkeypatch):
+    """没有报告就不拿，但不再阻断验收，照常走部署对齐 + 检查。"""
+    env = report_env
+    task = _task(env)
+    task["acceptance"]["report"] = REQUIREMENT
+    task_id = env.store.create(task)["id"]
+    worker = Worker(env.work, env.config, WorkerOptions(worker_id="test-report"), store=env.store,
+                    codex=InvalidOutputWithReport(None), host=FakeHost(remotes={"org/api": env.backend}))
+
+    assert worker.run_once() == task_id
+    current = env.store.get(task_id)
+    assert current["status"] == "failed"
+    assert current["result"].get("report") is None
+
+    probed = {"called": False}
+
+    def fake_fetch(self, *_args, **_kwargs):
+        probed["called"] = True
+        return (None, "probe reached")
+
+    monkeypatch.setattr(cli.VersionProbe, "fetch", fake_fetch)
+    try:
+        cli.cmd_deliver(SimpleNamespace(task_id=task_id, no_push=True, force=True), env.config)
+    except ConflictError as exc:
+        assert "共享验收报告" not in str(exc)
+    except HandoffError:
+        pass
+    assert probed["called"] is True

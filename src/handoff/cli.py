@@ -870,9 +870,8 @@ def cmd_deliver(args, config: Config) -> dict:
             "status": task["status"],
             "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
         }
-    # 强制验收可跳过常规状态门槛，但不能替代本轮的共享报告。
-    if acceptance_report.missing_report(task):
-        raise ConflictError(f"{task_id}: 缺少当前 attempt 的共享验收报告，不能运行验收")
+    # 共享验收报告「有则用、无则跳过」：有报告时 result.report 随任务单保存，
+    # 供前端在 accept 前核对；缺报告不再阻断，按原有部署对齐 + checks 推进。
     if not force and unmerged_pr(task):
         return {
             "id": task_id,

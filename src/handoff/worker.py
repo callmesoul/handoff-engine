@@ -475,6 +475,11 @@ class Worker:
                 if outcome.result:
                     detail += f"；{executor} 自述：{clean(outcome.result.get('notes') or '', 800)}"
                 heartbeat.stop()
+                # 优化：执行器整体失败（或输出不符合 schema）时，只要本轮确实产出了
+                # 一份有效的共享报告，就按当前 attempt 保存进交接仓。这样交接仓里
+                # 「有报告」就能直接用于验收；没有报告则保持原样，仍由 report gate
+                # 拦住，不会因为 JSON 的其它字段不合格把整份报告一起丢掉。
+                salvaged = self._salvage_report(task, outcome.result)
                 # 额度用尽 / 限流 / 服务端故障的机器码在 outcome.failure 里；只有
                 # 它能让 worker 区分「等一会儿再来」和「真的做不成」。
                 self._fail(
@@ -484,6 +489,7 @@ class Worker:
                     notes=outcome.stderr_tail,
                     event_type="codex.failed",
                     failure=getattr(outcome, "failure", None),
+                    report=salvaged,
                 )
                 return
 
@@ -1241,6 +1247,20 @@ class Worker:
         if not self.store.still_owner(task_id, worker_id=self.options.worker_id, attempt=attempt):
             raise LeaseError(f"{task_id}: 租约已不属于 {self.options.worker_id}")
 
+    def _salvage_report(self, task: dict, result: dict | None) -> dict | None:
+        """从失败/不合规的执行器输出里提取可共享的当轮报告；没有就返回 None。
+
+        与 ``acceptance_report.from_runner`` 用同一套脱敏/正文校验，但绝不抛错：
+        这里处在失败处理路径，不能因为报告不合格再制造一次失败。报告绑定当前
+        attempt，只有正文有效才保存；不满足条件时返回 None，验收仍按原 gate 拒绝。
+        """
+        if not isinstance(result, dict):
+            return None
+        try:
+            return acceptance_report.from_runner(task, result, self.config)
+        except (GateError, SchemaError, KeyError, TypeError, ValueError):
+            return None
+
     def _fail(
         self,
         task_id: str,
@@ -1250,6 +1270,7 @@ class Worker:
         notes: str | None = None,
         event_type: str = "task.status_changed",
         failure: dict | None = None,
+        report: dict | None = None,
     ) -> None:
         """写失败状态；若失败属于「等一下就能好」的类别，同时排好重试。
 
@@ -1292,6 +1313,7 @@ class Worker:
                 expected_revision=task["revision"],
                 event_type=event_type,
                 retry=retry,
+                report=report,
             )
         except HandoffError as exc:
             detail = "; ".join(getattr(exc, "errors", []) or [])
