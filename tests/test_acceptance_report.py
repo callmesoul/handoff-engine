@@ -268,6 +268,72 @@ def test_deliver_without_report_autogenerates_and_records_one(report_env, monkey
     assert report_events[0]["metadata"]["report_body"] == report["body"]
 
 
+def test_stale_auto_report_is_refreshed_on_reverify(report_env, monkeypatch):
+    """自动生成的报告在下次验收时必须按最新观察刷新。
+
+    回归：报告只按 attempt 判有效，导致「报告说旧 SHA、任务单说新 SHA」，
+    前端核对时被误导。
+    """
+    env = report_env
+    task = _task(env)
+    task_id = env.store.create(task)["id"]
+    assert _worker(env, ReportCodex(OMITTED, files={}), FakeHost(remotes={"org/api": env.backend})).run_once() == task_id
+
+    base = task["target"]["base_sha"]
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (base, None))
+    assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
+
+    first = env.store.get(task_id)
+    first_body = first["result"]["report"]["body"]
+    assert base in first_body
+
+    # 把这份自动报告改成「上一轮」的陈旧内容（含一个不在当前事实里的 SHA），
+    # 模拟报告停留在旧版本验收时的状态。
+    stale_sha = "b" * 40
+    stale_body = first_body.replace(base, stale_sha)
+
+    def make_stale(t: dict) -> None:
+        t["result"]["report"] = {"attempt": t["attempt"], "body": stale_body}
+
+    env.store.update(
+        task_id,
+        expected_revision=first["revision"],
+        mutate=make_stale,
+        event_type="audit.correction_recorded",
+        summary="测试：把自动报告改成陈旧内容",
+    )
+
+    assert cli.main(["--root", str(env.work), "reverify", task_id, "--reason", "重新验收"]) == 0
+    assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
+
+    refreshed = env.store.get(task_id)["result"]["report"]["body"]
+    assert refreshed != stale_body, "陈旧报告必须被刷新"
+    assert stale_sha not in refreshed, "旧观测 SHA 不应留在本轮报告里"
+    assert base in refreshed
+
+
+def test_backend_report_is_not_overwritten_when_still_current(report_env, monkeypatch):
+    """后端提交且与本次验收事实一致的报告，验收流程不得覆盖。"""
+    env = report_env
+    task = _task(env)
+    task["acceptance"]["report"] = REQUIREMENT
+    task_id = env.store.create(task)["id"]
+    body = "# 后端报告\n\n结论与证据见正文，版本 %s。" % task["target"]["base_sha"]
+    assert _worker(env, ReportCodex(body, files={}), FakeHost(remotes={"org/api": env.backend})).run_once() == task_id
+
+    before = env.store.get(task_id)["result"]["report"]
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (task["target"]["base_sha"], None))
+    assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
+
+    after = env.store.get(task_id)["result"]["report"]
+    assert after == before, "后端报告在当前事实下必须原样保留"
+
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (env.work / "events" / task_id).glob("*.json")]
+    report_events = [e for e in events if (e.get("metadata") or {}).get("kind") == "acceptance_report"]
+    assert len(report_events) == 1
+    assert report_events[0]["metadata"]["report_body"] == before["body"]
+
+
 def test_current_report_is_redacted_and_readable_from_another_checkout(report_env, tmp_path, capsys):
     env = report_env
     task = _task(env)

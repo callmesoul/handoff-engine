@@ -1192,11 +1192,12 @@ def cmd_deliver(args, config: Config) -> dict:
     def mutate(t: dict) -> None:
         require_snapshot(t, task)
         t["result"]["checks"] = checks
-        # 没有当前 attempt 的共享报告时，验收流程按真实观察自动生成并写入，
-        # 保证验收结论和报告一并落盘（不再出现「验收了却没报告」）。
-        # attempt 0 表示任务从未被执行器认领，没有「本轮」可言，schema 也要求
+        # 没有有效报告、或报告是验收流程自己生成的（不是后端证据）时，按本次
+        # 验收的真实观察重写，避免「报告说旧 SHA、任务单说新 SHA」的自相矛盾。
+        # 后端提交的真实报告不覆盖，尊重执行器的原始交付。
+        # attempt 0 表示任务从未被认领，没有「本轮」可言，schema 也要求
         # report.attempt >= 1，此时不生成。
-        if t.get("attempt", 0) >= 1 and acceptance_report.current_report(t) is None:
+        if t.get("attempt", 0) >= 1 and acceptance_report.needs_refresh(t):
             t["result"]["report"] = {
                 "attempt": t["attempt"],
                 "body": _auto_report_body(t, checks, observed, target_sha),
