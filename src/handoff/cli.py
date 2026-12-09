@@ -29,7 +29,7 @@ from .deployment_evidence import (
 from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from .frontend_session import FrontendDispatcher, FrontendSessions
 from .gitcmd import git, resolve_remote_ref, run
-from .sanitize import clean
+from .sanitize import clean, redact_obj
 from .scope import resolve_scope
 from .store import Actor, TaskStore
 from .timeutil import iso
@@ -856,6 +856,39 @@ def cmd_expire(args, config: Config) -> dict:
     return {"expired": store.expire_stale(actor=Actor("user", args.actor or "cli"))}
 
 
+def _record_verification_report(store, task: dict, report: dict | None, *, outcome: str,
+                                observed_sha: str | None, check_summary: str) -> None:
+    """强制/普通验收时把「本轮共享验收报告 + 验收结论」写成一条审计事件。
+
+    读的是后端本轮提交的 ``result.report``（按 attempt 绑定）；有报告才写，
+    没有就跳过——不阻断验收，也不改任务单字段、不动 schema。事件经 store 的
+    脱敏层，报告正文里的敏感信息不会落盘。审计事件幂等，同一任务同一轮只写一次。
+    """
+    if not isinstance(report, dict) or not isinstance(report.get("body"), str):
+        return
+    metadata = redact_obj({
+        "kind": "acceptance_report",
+        "report_attempt": report.get("attempt"),
+        "report_body": report["body"],
+        "outcome": outcome,
+        "observed_sha": observed_sha,
+        "check_summary": check_summary,
+    })
+    # 复用既有的 verification.completed 类型，避免改动事件 schema；用 metadata.kind
+    # 标记这是一条「报告引用」审计，与主验收事件区分。
+    store.record_observation(
+        task["id"],
+        event_type="verification.completed",
+        summary=f"验收引用本轮共享报告（attempt {report.get('attempt')}）：{outcome}",
+        actor=Actor("user", "deliver"),
+        metadata=metadata,
+        current=lambda t: (
+            t["attempt"] == task["attempt"]
+            and t["revision"] >= task["revision"]
+        ),
+    )
+
+
 def cmd_deliver(args, config: Config) -> dict:
     root = config.root
     store = TaskStore(root, config, push=not args.no_push)
@@ -1075,6 +1108,9 @@ def cmd_deliver(args, config: Config) -> dict:
     drifted = not probe_failed and final_observed != observed
 
     checks = [r.as_dict() for r in results]
+    # 强制/普通验收都读后端本轮共享报告；有报告才写审计事件，没有则跳过。
+    current_report = acceptance_report.current_report(task)
+    check_summary = summarize(results)
     failed = [r for r in results if r.status in ("failed", "error")]
     warnings = [r for r in failed if r.severity == "warning"]
     blocking_failures = [r for r in failed if r.severity != "warning"]
@@ -1162,10 +1198,12 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"target_sha": target_sha, "observed_sha": final_observed or observed},
             expected_revision=base_revision,
         )
+        _record_verification_report(store, task, current_report, outcome="verification_deferred",
+                                    observed_sha=final_observed or observed, check_summary=check_summary)
         return {
             "id": task_id,
             "result": "verification_deferred",
-            "summary": summarize(results),
+            "summary": check_summary,
             "checks": checks,
             "failure": failure,
             "message": "验收后无法确认环境版本稳定；任务未判失败，可稍后重验",
@@ -1201,10 +1239,12 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in environment_failures)},
             expected_revision=base_revision,
         )
+        _record_verification_report(store, task, current_report, outcome="verification_deferred",
+                                    observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
             "result": "verification_deferred",
-            "summary": summarize(results),
+            "summary": check_summary,
             "checks": checks,
             "observed_sha": final_observed,
             "failure": failure,
@@ -1239,10 +1279,12 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in product_failures)},
             expected_revision=base_revision,
         )
+        _record_verification_report(store, task, current_report, outcome="failed",
+                                    observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
             "result": "failed",
-            "summary": summarize(results),
+            "summary": check_summary,
             "checks": checks,
             "observed_sha": final_observed,
             "failure": failure,
@@ -1267,10 +1309,12 @@ def cmd_deliver(args, config: Config) -> dict:
     )
     # 把完成通知入队结果暴露给调用方（面板/CLI），不再静默丢弃。
     notification_result = written.get("_completion_notification")
+    _record_verification_report(store, task, current_report, outcome="verified",
+                                observed_sha=final_observed, check_summary=check_summary)
     result = {
         "id": task_id,
         "result": "verified",
-        "summary": summarize(results),
+        "summary": check_summary,
         "checks": checks,
         "warning_count": len(warnings),
         "target_sha": target_sha,

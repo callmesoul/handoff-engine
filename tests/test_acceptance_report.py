@@ -229,6 +229,33 @@ def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env
     verified = env.store.get(task["id"])
     assert verified["status"] == "verified"
     assert verified["result"]["report"] == current["result"]["report"]
+    # 强制/普通验收读 result.report 并写一条带报告引用的 verification.completed 审计事件。
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (env.work / "events" / task["id"]).glob("*.json")]
+    report_events = [e for e in events if (e.get("metadata") or {}).get("kind") == "acceptance_report"]
+    assert len(report_events) == 1
+    meta = report_events[0]["metadata"]
+    assert meta["outcome"] == "verified"
+    assert meta["report_attempt"] == current["attempt"]
+    assert meta["report_body"] == body
+
+
+def test_deliver_without_report_skips_report_event(report_env, monkeypatch):
+    """没有本轮共享报告时验收照常进行，只是不写 verification.report 事件。"""
+    env = report_env
+    task = _task(env)  # 默认 acceptance 无 report 字段
+    task_id = env.store.create(task)["id"]
+    codex = ReportCodex(OMITTED, files={})
+    host = FakeHost(remotes={"org/api": env.backend})
+    assert _worker(env, codex, host).run_once() == task_id
+    current = env.store.get(task_id)
+    assert current["status"] == "delivered", current.get("failure")
+    assert current["result"].get("report") is None
+
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (task["target"]["base_sha"], None))
+    assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
+    assert env.store.get(task_id)["status"] == "verified"
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (env.work / "events" / task_id).glob("*.json")]
+    assert not any((e.get("metadata") or {}).get("kind") == "acceptance_report" for e in events)
 
 
 def test_current_report_is_redacted_and_readable_from_another_checkout(report_env, tmp_path, capsys):
