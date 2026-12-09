@@ -856,14 +856,67 @@ def cmd_expire(args, config: Config) -> dict:
     return {"expired": store.expire_stale(actor=Actor("user", args.actor or "cli"))}
 
 
-def _record_verification_report(store, task: dict, report: dict | None, *, outcome: str,
-                                observed_sha: str | None, check_summary: str) -> None:
-    """强制/普通验收时把「本轮共享验收报告 + 验收结论」写成一条审计事件。
+def _auto_report_body(task: dict, checks: list[dict], observed_sha: str | None,
+                      target_sha: str | None) -> str:
+    """执行器本轮没有结构化报告时，按本次验收的真实观察生成一份报告正文。
 
-    读的是后端本轮提交的 ``result.report``（按 attempt 绑定）；有报告才写，
-    没有就跳过——不阻断验收，也不改任务单字段、不动 schema。事件经 store 的
-    脱敏层，报告正文里的敏感信息不会落盘。审计事件幂等，同一任务同一轮只写一次。
+    只写可观察事实（任务/版本/检查/契约），并明确标注哪些要求未被自动验证——
+    绝不编造沙盒测试、账本断言或 OpenAPI 字段比对结果。
     """
+    lines = [
+        f"# 共享验收报告（attempt {task.get('attempt')}，验收流程自动生成）",
+        "",
+        "## 说明",
+        "执行器本轮未提交结构化 report 字段；本报告由验收流程基于本次验收的真实观察自动生成，"
+        "不替代后端证据，也不把版本对齐等同于业务验收通过。",
+        "",
+        "## 任务与版本",
+        f"- 任务：{task.get('id')}",
+        f"- 目标：{task['target']['repo']}@{task['target']['base_ref']}，基线 {task['target']['base_sha']}",
+        f"- 环境：{task['acceptance']['environment']}",
+        f"- 验收目标 SHA：{target_sha}",
+        f"- 观测 SHA：{observed_sha}",
+        "",
+        "## 验收检查（result.checks）",
+    ]
+    if checks:
+        for c in checks:
+            lines.append(f"- {c.get('id')}：{c.get('status')}（severity={c.get('severity')}）"
+                         f" observed_sha={c.get('observed_sha')}")
+            output = clean(str(c.get("output") or ""), 600).replace("\n", " ")
+            if output:
+                lines.append(f"    - {output}")
+    else:
+        lines.append("- （无检查项）")
+    contract = task.get("contract") or {}
+    if contract.get("path"):
+        lines.extend([
+            "",
+            "## 契约附件",
+            f"- 路径：{contract['path']}",
+            f"- sha256：{contract.get('sha256')}",
+        ])
+    lines.extend([
+        "",
+        "## 未验证项",
+        "本报告由验收流程生成，未执行 acceptance.report 要求的沙盒/隔离测试、脱敏样例、"
+        "关键账本断言与 OpenAPI 字段级比对；这些场景需要后端补交证据或人工核实。",
+        "",
+        "## 结论",
+        "以本任务 result.checks 与 failure 字段为准；/version 通过仅证明版本对齐。",
+    ])
+    return clean("\n".join(lines), 12000)
+
+
+def _record_verification_report(store, task: dict, outcome: str,
+                                observed_sha: str | None, check_summary: str) -> None:
+    """验收时把「本轮共享验收报告 + 验收结论」写成一条审计事件。
+
+    报告从最新任务快照读取（此时 result.report 已由 mutate 保证存在）；事件经 store
+    的脱敏层，正文里的敏感信息不会落盘。审计事件幂等，同一任务同一轮只写一次。
+    """
+    latest = store.get(task["id"])
+    report = acceptance_report.current_report(latest)
     if not isinstance(report, dict) or not isinstance(report.get("body"), str):
         return
     metadata = redact_obj({
@@ -1125,8 +1178,6 @@ def cmd_deliver(args, config: Config) -> dict:
     drifted = not probe_failed and final_observed != observed
 
     checks = [r.as_dict() for r in results]
-    # 强制/普通验收都读后端本轮共享报告；有报告才写审计事件，没有则跳过。
-    current_report = acceptance_report.current_report(task)
     check_summary = summarize(results)
     failed = [r for r in results if r.status in ("failed", "error")]
     warnings = [r for r in failed if r.severity == "warning"]
@@ -1141,6 +1192,15 @@ def cmd_deliver(args, config: Config) -> dict:
     def mutate(t: dict) -> None:
         require_snapshot(t, task)
         t["result"]["checks"] = checks
+        # 没有当前 attempt 的共享报告时，验收流程按真实观察自动生成并写入，
+        # 保证验收结论和报告一并落盘（不再出现「验收了却没报告」）。
+        # attempt 0 表示任务从未被执行器认领，没有「本轮」可言，schema 也要求
+        # report.attempt >= 1，此时不生成。
+        if t.get("attempt", 0) >= 1 and acceptance_report.current_report(t) is None:
+            t["result"]["report"] = {
+                "attempt": t["attempt"],
+                "body": _auto_report_body(t, checks, observed, target_sha),
+            }
         # 漂移只记在失败记录里，不允许把未经证明的新版本写成已对齐。
         if not (probe_failed or drifted):
             set_aligned_deployment(t, env, target_sha, observed)
@@ -1215,7 +1275,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"target_sha": target_sha, "observed_sha": final_observed or observed},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, current_report, outcome="verification_deferred",
+        _record_verification_report(store, task, outcome="verification_deferred",
                                     observed_sha=final_observed or observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1256,7 +1316,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in environment_failures)},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, current_report, outcome="verification_deferred",
+        _record_verification_report(store, task, outcome="verification_deferred",
                                     observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1296,7 +1356,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in product_failures)},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, current_report, outcome="failed",
+        _record_verification_report(store, task, outcome="failed",
                                     observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1326,7 +1386,7 @@ def cmd_deliver(args, config: Config) -> dict:
     )
     # 把完成通知入队结果暴露给调用方（面板/CLI），不再静默丢弃。
     notification_result = written.get("_completion_notification")
-    _record_verification_report(store, task, current_report, outcome="verified",
+    _record_verification_report(store, task, outcome="verified",
                                 observed_sha=final_observed, check_summary=check_summary)
     result = {
         "id": task_id,

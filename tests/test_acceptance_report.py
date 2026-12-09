@@ -239,8 +239,8 @@ def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env
     assert meta["report_body"] == body
 
 
-def test_deliver_without_report_skips_report_event(report_env, monkeypatch):
-    """没有本轮共享报告时验收照常进行，只是不写 verification.report 事件。"""
+def test_deliver_without_report_autogenerates_and_records_one(report_env, monkeypatch):
+    """没有本轮共享报告时，验收流程自动生成一份写入 result.report 并记录事件。"""
     env = report_env
     task = _task(env)  # 默认 acceptance 无 report 字段
     task_id = env.store.create(task)["id"]
@@ -253,9 +253,19 @@ def test_deliver_without_report_skips_report_event(report_env, monkeypatch):
 
     monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (task["target"]["base_sha"], None))
     assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
-    assert env.store.get(task_id)["status"] == "verified"
+
+    verified = env.store.get(task_id)
+    assert verified["status"] == "verified"
+    # 验收流程自动生成并写入，绑定当前 attempt。
+    report = verified["result"]["report"]
+    assert report["attempt"] == verified["attempt"]
+    assert report["body"].strip()
+    assert "自动生成" in report["body"]
+
     events = [json.loads(p.read_text(encoding="utf-8")) for p in (env.work / "events" / task_id).glob("*.json")]
-    assert not any((e.get("metadata") or {}).get("kind") == "acceptance_report" for e in events)
+    report_events = [e for e in events if (e.get("metadata") or {}).get("kind") == "acceptance_report"]
+    assert len(report_events) == 1
+    assert report_events[0]["metadata"]["report_body"] == report["body"]
 
 
 def test_current_report_is_redacted_and_readable_from_another_checkout(report_env, tmp_path, capsys):
