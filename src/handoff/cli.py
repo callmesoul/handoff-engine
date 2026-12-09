@@ -26,7 +26,7 @@ from .deployment_evidence import (
     PENDING_DEPLOYMENT, delivery_identity, deployment_target, has_deployment_evidence,
     require_snapshot, set_aligned_deployment, unmerged_pr,
 )
-from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
+from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError, TransitionError
 from .frontend_session import FrontendDispatcher, FrontendSessions
 from .gitcmd import git, resolve_remote_ref, run
 from .sanitize import clean, redact_obj
@@ -903,6 +903,23 @@ def cmd_deliver(args, config: Config) -> dict:
             "status": task["status"],
             "message": "还没交付到可验收状态，等状态到 delivered/merged/deployed 再跑",
         }
+    # 强制验收一个「已 failed 且交付已部署」的任务：先把状态归一到 deployed，
+    # 否则下面写结论时 failed→failed 会撞「状态没有变化」，面板只看到一句天书。
+    # 复用 request_reverify 的窄入口——它只允许 failed(verification) 或交付已
+    # 部署对齐的任务回到 deployed，不会让实现失败借此绕过 worker。
+    if force and task["status"] == "failed":
+        try:
+            state.assert_reverify_transition(task, task_id)
+        except TransitionError:
+            pass  # 不满足重新验收条件：保持原状，让后续逻辑给出准确拒绝原因。
+        else:
+            task = store.request_reverify(
+                task_id,
+                expected_revision=task["revision"],
+                reason=getattr(args, "reason", None) or "强制验收：重新验收已部署任务",
+                actor=Actor("user", getattr(args, "actor", None) or "cli"),
+            )
+            _log(f"{task_id}: 强制验收已将 failed 任务归一到 deployed（重新验收）")
     # 共享验收报告「有则用、无则跳过」：有报告时 result.report 随任务单保存，
     # 供前端在 accept 前核对；缺报告不再阻断，按原有部署对齐 + checks 推进。
     if not force and unmerged_pr(task):

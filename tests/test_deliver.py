@@ -759,3 +759,76 @@ def test_record_result_rejects_a_malformed_sha(tmp_path):
     # 拒绝之后任务单不能被写脏
     assert not store.get(task["id"])["result"]["head_sha"]
 
+
+def test_force_deliver_on_failed_deployed_task_reverifies_cleanly(tmp_path, monkeypatch):
+    """回归：对 failed(verification) 且已部署对齐的任务强制验收。
+
+    以前面板不归一状态、cmd_deliver 写结论时 failed→failed 撞「状态没有变化」，
+    面板只显示 invalid_transition 天书。修复后先经 request_reverify 归一到 deployed，
+    再正常跑验收并写 verified。
+    """
+    work, _bare = make_store_repo(tmp_path)
+    backend = make_bare_remote(tmp_path, "api-failed-force", {"src/orders/Order.java": "class Order {}\n"})
+    write_config(
+        work,
+        repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", backend)],
+        environments=[
+            {
+                "name": "dev",
+                "url": "https://failed-force.example.invalid",
+                "version_path": "/version",
+                "shared": False,
+                "concurrency_group": "deploy-dev-force",
+            }
+        ],
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "w1"))
+    check = {
+        "id": "now",
+        "type": "http",
+        "method": "GET",
+        "url": "{base_url}/now",
+        "expect_status": 200,
+    }
+    task = make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev"), checks=[check])
+    store.create(task)
+
+    # 构造「验收失败且交付已部署对齐」的任务单：failed(verification) + deployment 对齐。
+    # 走 store.fail + store._write 正常提交，避免留下未提交改动被 sync 拒绝。
+    store.fail(
+        task["id"], stage="verification", message="旧检查失败",
+        actor=Actor("worker", "w1"),
+    )
+
+    def mark_deployed(t: dict) -> None:
+        t["deployment"]["status"] = "deployed"
+        t["deployment"]["target_sha"] = DEPLOYED_SHA
+        t["deployment"]["observed_sha"] = DEPLOYED_SHA
+        t["deployment"]["updated_at"] = "2026-11-05T00:00:00Z"
+
+    store._write(
+        task["id"], mark_deployed, event_type="deployment.completed",
+        summary="构造：已部署对齐", actor=Actor("worker", "w1"),
+    )
+
+    monkeypatch.setattr(VersionProbe, "fetch", lambda _self, _env: (DEPLOYED_SHA, None))
+    monkeypatch.setattr(
+        Verifier,
+        "run",
+        lambda _self, _task, **_kwargs: [
+            CheckResult(id="now", status="passed", output="ok", started_at="2026-11-05T00:00:00Z",
+                        duration_ms=1, severity="blocking", failure=None)
+        ],
+    )
+
+    code = cli_main(["--root", str(work), "deliver", task["id"], "--force"])
+    assert code == 0, f"强制验收 failed 已部署任务失败，返回码 {code}"
+    final = store.get(task["id"])
+    assert final["status"] == "verified"
+    assert final["failure"] is None
+
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
+    assert any(e["type"] == "verification.retry_requested" for e in events)  # 先归一到 deployed
+    assert any(e["type"] == "verification.completed" for e in events)  # 再正常验收
+
