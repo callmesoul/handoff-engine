@@ -108,6 +108,7 @@
         "verification.completed",
         "verification.deferred",
         "verification.retry_requested",
+        "verification.evidence_submitted",
         "frontend.accepted",
         "admin.retry_requested",
         "admin.cancel_requested",

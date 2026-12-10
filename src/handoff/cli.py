@@ -143,6 +143,8 @@ def new_task(draft: dict) -> dict:
     }
     if draft.get("required_secrets"):
         task["required_secrets"] = draft["required_secrets"]
+    if "require_business_evidence" in draft:
+        task["require_business_evidence"] = draft["require_business_evidence"]
     return task
 
 
@@ -289,6 +291,8 @@ def cmd_create(args, config: Config) -> dict:
         draft.setdefault("target", {})["repo"] = args.target
     if args.environment:
         draft.setdefault("acceptance", {})["environment"] = args.environment
+    if getattr(args, "require_business_evidence", False):
+        draft["require_business_evidence"] = True
 
     if args.source_path:
         draft.setdefault("source", {})
@@ -468,8 +472,39 @@ def cmd_report(args, config: Config) -> dict:
     return {"id": task["id"], **report}
 
 
-def _task_brief(task: dict) -> dict:
+def cmd_submit_evidence(args, config: Config) -> dict:
+    """Target-side submission through the trusted shared store, not a verification override."""
+    store = TaskStore(config.root, config, push=not args.no_push)
+    task = store.get(args.task_id)
+    if task.get("require_business_evidence") is not True or task["status"] != "deployed":
+        raise ConflictError("只可为已部署且要求业务证据的任务补交证据")
+    if args.attempt < 1 or args.attempt != task["attempt"]:
+        raise ConflictError(f"证据必须属于当前已认领轮次（当前 attempt={task['attempt']}）")
+    try:
+        with Path(args.from_file).expanduser().open(encoding="utf-8") as fh:
+            raw = fh.read(acceptance_report.MAX_LENGTH + 1)
+    except (OSError, UnicodeError) as exc:
+        raise SchemaError("无法读取证据文件，请提供 UTF-8 文本") from exc
+    report = acceptance_report.from_submission(task, raw, config)
+
+    def apply(current: dict) -> None:
+        require_snapshot(current, task)
+        current["result"]["report"] = report
+        current["result"].pop("verification_outcome", None)
+
+    written = store.update(
+        task["id"], expected_revision=task["revision"], mutate=apply,
+        event_type="verification.evidence_submitted", summary="交付方补交本轮业务证据",
+        actor=Actor("user", args.actor or "cli"), metadata={"report_source": report["source"]},
+    )
     return {
+        "id": written["id"], "status": written["status"], "attempt": written["attempt"],
+        "revision": written["revision"], "message": "已保存本轮证据，请重新运行 deliver 验收",
+    }
+
+
+def _task_brief(task: dict) -> dict:
+    brief = {
         "id": task["id"],
         "title": task["title"],
         "status": task["status"],
@@ -487,6 +522,12 @@ def _task_brief(task: dict) -> dict:
         "failure": task["failure"],
         "updated_at": task["updated_at"],
     }
+    if task.get("require_business_evidence") is True:
+        brief["require_business_evidence"] = True
+        if task["status"] == "deployed" and task["result"].get("verification_outcome") == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
+            brief.update(verification_outcome=acceptance_report.AWAITING_BUSINESS_EVIDENCE,
+                         message=acceptance_report.AWAITING_MESSAGE)
+    return brief
 
 
 def cmd_list(args, config: Config) -> dict:
@@ -899,8 +940,8 @@ def _auto_report_body(task: dict, checks: list[dict], observed_sha: str | None,
     lines.extend([
         "",
         "## 未验证项",
-        "本报告由验收流程生成，未执行 acceptance.report 要求的沙盒/隔离测试、脱敏样例、"
-        "关键账本断言与 OpenAPI 字段级比对；这些场景需要后端补交证据或人工核实。",
+        "本摘要只记录上方列出的自动检查结果；未被检查覆盖的业务场景，"
+        "需要交付方补交证据或人工核实。",
         "",
         "## 结论",
         "以本任务 result.checks 与 failure 字段为准；/version 通过仅证明版本对齐。",
@@ -912,33 +953,28 @@ def _record_verification_report(store, task: dict, outcome: str,
                                 observed_sha: str | None, check_summary: str) -> None:
     """验收时把「本轮共享验收报告 + 验收结论」写成一条审计事件。
 
-    报告从最新任务快照读取（此时 result.report 已由 mutate 保证存在）；事件经 store
-    的脱敏层，正文里的敏感信息不会落盘。审计事件幂等，同一任务同一轮只写一次。
+    只引用写入该验收结论时使用的报告；若任务已更新，不在新快照上补写旧结论。
     """
-    latest = store.get(task["id"])
-    report = acceptance_report.current_report(latest)
+    report = acceptance_report.current_report(task)
     if not isinstance(report, dict) or not isinstance(report.get("body"), str):
         return
     metadata = redact_obj({
         "kind": "acceptance_report",
         "report_attempt": report.get("attempt"),
+        "report_source": report.get("source"),
         "report_body": report["body"],
         "outcome": outcome,
         "observed_sha": observed_sha,
         "check_summary": check_summary,
     })
-    # 复用既有的 verification.completed 类型，避免改动事件 schema；用 metadata.kind
-    # 标记这是一条「报告引用」审计，与主验收事件区分。
+    # metadata.kind 标记这是报告引用审计，不是主验收事件。
     store.record_observation(
         task["id"],
         event_type="verification.completed",
         summary=f"验收引用本轮共享报告（attempt {report.get('attempt')}）：{outcome}",
         actor=Actor("user", "deliver"),
         metadata=metadata,
-        current=lambda t: (
-            t["attempt"] == task["attempt"]
-            and t["revision"] >= task["revision"]
-        ),
+        current=lambda t: t["revision"] == task["revision"],
     )
 
 
@@ -949,6 +985,9 @@ def cmd_deliver(args, config: Config) -> dict:
     task_id = task["id"]
 
     force = bool(getattr(args, "force", False))
+    if force and task.get("require_business_evidence") is True and task["attempt"] < 1:
+        # Without an attempt, a forced deployed task could never receive evidence.
+        raise ConflictError("要求业务证据的任务必须先由交付方认领，才能开始验收")
     if not force and task["status"] not in PENDING_DEPLOYMENT | {"deployed", "verifying", "verified"}:
         return {
             "id": task_id,
@@ -973,8 +1012,6 @@ def cmd_deliver(args, config: Config) -> dict:
                 actor=Actor("user", getattr(args, "actor", None) or "cli"),
             )
             _log(f"{task_id}: 强制验收已将 failed 任务归一到 deployed（重新验收）")
-    # 共享验收报告「有则用、无则跳过」：有报告时 result.report 随任务单保存，
-    # 供前端在 accept 前核对；缺报告不再阻断，按原有部署对齐 + checks 推进。
     if not force and unmerged_pr(task):
         return {
             "id": task_id,
@@ -1031,6 +1068,7 @@ def cmd_deliver(args, config: Config) -> dict:
             # 不是伪造——它正是环境此刻真实运行的提交（上面 probe 读到）。
             require_snapshot(t, task)
             set_aligned_deployment(t, env, observed, observed)
+            t["result"].pop("verification_outcome", None)
             t["failure"] = None
             t["status"] = "deployed"
 
@@ -1110,6 +1148,8 @@ def cmd_deliver(args, config: Config) -> dict:
         contains_target, relation_error = (True, None) if observed == proven_observed else contains(target_sha, observed)
     if contains_target and task["status"] == "verified":
         require_snapshot(store.get(task_id), task)
+        if acceptance_report.needs_business_evidence(task):
+            raise ConflictError("已验收快照缺少本轮业务证据，请先运行 reverify")
         return {
             "id": task_id, "result": "already_verified", "checks": task["result"]["checks"],
             "target_sha": target_sha, "observed_sha": observed,
@@ -1134,6 +1174,7 @@ def cmd_deliver(args, config: Config) -> dict:
             if t["status"] == "verifying":
                 state.assert_transition("verifying", "deployed", task_id)
                 t["status"] = "deployed"
+            t["result"].pop("verification_outcome", None)
             t["failure"] = failure
 
         if task["status"] != "verified":
@@ -1158,6 +1199,7 @@ def cmd_deliver(args, config: Config) -> dict:
         def begin_verification(t: dict) -> None:
             require_snapshot(t, task)
             set_aligned_deployment(t, env, target_sha, observed)
+            t["result"].pop("verification_outcome", None)
             t["failure"] = None
 
         task = store.transition(
@@ -1192,15 +1234,13 @@ def cmd_deliver(args, config: Config) -> dict:
     def mutate(t: dict) -> None:
         require_snapshot(t, task)
         t["result"]["checks"] = checks
-        # 没有有效报告、或报告是验收流程自己生成的（不是后端证据）时，按本次
-        # 验收的真实观察重写，避免「报告说旧 SHA、任务单说新 SHA」的自相矛盾。
-        # 后端提交的真实报告不覆盖，尊重执行器的原始交付。
-        # attempt 0 表示任务从未被认领，没有「本轮」可言，schema 也要求
-        # report.attempt >= 1，此时不生成。
-        if t.get("attempt", 0) >= 1 and acceptance_report.needs_refresh(t):
+        t["result"].pop("verification_outcome", None)
+        # 自动摘要按本次检查刷新，不覆盖有来源的本轮证据。未认领任务不生成报告。
+        if t["attempt"] >= 1 and acceptance_report.needs_refresh(t):
             t["result"]["report"] = {
                 "attempt": t["attempt"],
                 "body": _auto_report_body(t, checks, observed, target_sha),
+                "source": "engine",
             }
         # 漂移只记在失败记录里，不允许把未经证明的新版本写成已对齐。
         if not (probe_failed or drifted):
@@ -1210,22 +1250,25 @@ def cmd_deliver(args, config: Config) -> dict:
     # 同一轮结论。再写一遍只会产生"语义重复分叉":两端各有一份 r+1 快照,rebase
     # 必冲突,整个交接仓卡死。读到对端已是终态就直接复用它的结论,不再重复落盘。
     peer = store.get(task_id)
-    peer_deferred = (
-        peer["status"] == "deployed"
-        and (peer.get("failure") or {}).get("category") == "environment"
-    )
+    peer_result = None
+    if peer["status"] == "verified" and not acceptance_report.needs_business_evidence(peer):
+        peer_result = "verified"
+    elif peer["status"] == "failed":
+        peer_result = "failed"
+    elif peer["status"] == "deployed":
+        if (peer.get("failure") or {}).get("category") == "environment":
+            peer_result = "verification_deferred"
+        elif (peer["result"].get("verification_outcome") == acceptance_report.AWAITING_BUSINESS_EVIDENCE
+              and acceptance_report.needs_business_evidence(peer)):
+            peer_result = acceptance_report.AWAITING_BUSINESS_EVIDENCE
     if (
-        peer["revision"] > base_revision
+        peer_result
+        and peer["revision"] > base_revision
         and delivery_identity(peer) == delivery_identity(task)
+        and peer.get("require_business_evidence") is task.get("require_business_evidence")
         and not (probe_failed or drifted)
         and peer["deployment"].get("observed_sha") == observed
-        and (peer["status"] in ("verified", "failed") or peer_deferred)
     ):
-        peer_result = {
-            "verified": "verified",
-            "failed": "failed",
-            "deployed": "verification_deferred",
-        }[peer["status"]]
         reused = {
             "id": task_id,
             "result": peer_result,
@@ -1235,6 +1278,8 @@ def cmd_deliver(args, config: Config) -> dict:
             "deduplicated": True,
             "message": "对端已写入同一轮验收结论,沿用对端结果,未重复落盘",
         }
+        if peer_result == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
+            reused.update(status="deployed", message=acceptance_report.AWAITING_MESSAGE)
         if peer.get("failure"):
             reused["failure"] = peer["failure"]
         return reused
@@ -1268,7 +1313,7 @@ def cmd_deliver(args, config: Config) -> dict:
             t["status"] = "deployed"
             t["failure"] = failure
 
-        store._write(
+        written = store._write(
             task_id,
             defer_drifted_verification,
             event_type="verification.deferred",
@@ -1276,7 +1321,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"target_sha": target_sha, "observed_sha": final_observed or observed},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, outcome="verification_deferred",
+        _record_verification_report(store, written, outcome="verification_deferred",
                                     observed_sha=final_observed or observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1309,7 +1354,7 @@ def cmd_deliver(args, config: Config) -> dict:
             t["status"] = "deployed"
             t["failure"] = failure
 
-        store._write(
+        written = store._write(
             task_id,
             defer_environment_failure,
             event_type="verification.deferred",
@@ -1317,7 +1362,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in environment_failures)},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, outcome="verification_deferred",
+        _record_verification_report(store, written, outcome="verification_deferred",
                                     observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1344,7 +1389,7 @@ def cmd_deliver(args, config: Config) -> dict:
             remediation=detail.remediation if detail else None,
             retryable=detail.retryable if detail else False,
         )
-        store._write(
+        written = store._write(
             task_id,
             lambda t: (
                 state.assert_transition(t["status"], "failed", task_id),
@@ -1357,7 +1402,7 @@ def cmd_deliver(args, config: Config) -> dict:
             metadata={"failed_checks": ",".join(r.id for r in product_failures)},
             expected_revision=base_revision,
         )
-        _record_verification_report(store, task, outcome="failed",
+        _record_verification_report(store, written, outcome="failed",
                                     observed_sha=final_observed, check_summary=check_summary)
         return {
             "id": task_id,
@@ -1366,6 +1411,26 @@ def cmd_deliver(args, config: Config) -> dict:
             "checks": checks,
             "observed_sha": final_observed,
             "failure": failure,
+        }
+
+    if acceptance_report.needs_business_evidence(task):
+        waiting = acceptance_report.AWAITING_BUSINESS_EVIDENCE
+
+        def await_evidence(t: dict) -> None:
+            mutate(t)
+            t["result"]["verification_outcome"] = waiting
+            t["failure"] = None
+
+        store.transition(
+            task_id, "deployed", expected_revision=base_revision, mutate=await_evidence,
+            event_type="verification.deferred", summary=acceptance_report.AWAITING_MESSAGE,
+            metadata={"outcome": waiting, "observed_sha": observed, "warning_count": len(warnings)},
+        )
+        return {
+            "id": task_id, "result": waiting, "status": "deployed",
+            "summary": check_summary, "checks": checks, "warning_count": len(warnings),
+            "target_sha": target_sha, "observed_sha": observed,
+            "message": acceptance_report.AWAITING_MESSAGE,
         }
 
     written = store._write(
@@ -1387,7 +1452,7 @@ def cmd_deliver(args, config: Config) -> dict:
     )
     # 把完成通知入队结果暴露给调用方（面板/CLI），不再静默丢弃。
     notification_result = written.get("_completion_notification")
-    _record_verification_report(store, task, outcome="verified",
+    _record_verification_report(store, written, outcome="verified",
                                 observed_sha=final_observed, check_summary=check_summary)
     result = {
         "id": task_id,
@@ -1882,6 +1947,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source-repo", help="显式指定 source.repo（默认从 --source-path 的 origin 识别）")
     p.add_argument("--target", help="显式指定目标后端仓库 id")
     p.add_argument("--environment", help="显式指定验收环境名")
+    p.add_argument("--require-business-evidence", action="store_true", help="验收通过前必须提交本轮业务证据")
     p.add_argument("--contract")
     p.add_argument("--contract-kind", default="openapi", choices=["openapi", "jsonschema", "graphql", "typescript", "text"])
     p.add_argument("--attachment", action="append")
@@ -1915,6 +1981,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = _sub("report", help="读取交接仓中当前 attempt 的共享验收报告")
     p.add_argument("task_id")
     p.set_defaults(func=cmd_report)
+
+    p = _sub("submit-evidence", help="为已部署任务补交本轮脱敏业务证据")
+    p.add_argument("task_id")
+    p.add_argument("--attempt", required=True, type=int)
+    p.add_argument("--from-file", required=True, help="包含证据正文的 UTF-8 文件")
+    p.add_argument("--actor")
+    p.add_argument("--no-push", action="store_true")
+    p.set_defaults(func=cmd_submit_evidence)
 
     p = _sub("list", help="列出任务")
     p.add_argument("--status", action="append")

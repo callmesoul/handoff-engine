@@ -251,6 +251,7 @@ test("the force-accept button posts force=true to /api/deliver", () => {
     task: {
       ...TASK,
       status: "open", // 普通「验收（deliver）」按钮在这个状态下是禁用的
+      require_business_evidence: true,
       requirement: "写一个接口",
       target: { repo: "example/api", base_ref: "develop" },
       result: {},
@@ -281,6 +282,7 @@ test("the force-accept button posts force=true to /api/deliver", () => {
   renderToStaticMarkup(React.createElement(Capture));
   const buttons = findButton(element, "直接进入验收");
   assert.equal(buttons.length, 1, "force-accept button should render exactly once");
+  assert.match(buttons[0].props.title, /不能跳过业务证据要求/);
   // ActionButton 的 onClick prop 就是原始处理器（不依赖 event 参数）。
   buttons[0].props.onClick();
   assert.deepEqual(actions[0], {
@@ -288,6 +290,65 @@ test("the force-accept button posts force=true to /api/deliver", () => {
     path: "/api/deliver",
     payload: { task_id: TASK.id, force: true },
   });
+});
+
+test("the new-task modal offers an unchecked business evidence requirement", () => {
+  const html = renderTestComponent("NewTaskModal", { options: OPTIONS, onClose() {}, onDone() {} });
+  assert.match(html, /<label><input type="checkbox" name="require_business_evidence">要求业务证据<\/label>/);
+  assert.match(html, /即使自动检查通过，也要补充业务证据才能标记验收通过/);
+});
+
+test("evidence pending is separate from verified in the task drawer", () => {
+  const task = {
+    ...DETAIL.task,
+    require_business_evidence: true,
+    status: "deployed",
+    attempt: 2,
+    result: {
+      ...DETAIL.task.result,
+      verification_outcome: "awaiting_business_evidence",
+      report: { attempt: 2, source: "engine", body: "验收日志摘要" },
+    },
+  };
+  const props = { detail: { task, events: [] }, logFiles: [], onClose() {} };
+  let element;
+  function Capture() {
+    element = loadModule().__test.Drawer(props);
+    return element;
+  }
+  const html = renderToStaticMarkup(React.createElement(Capture));
+  assert.match(html, /class="hs-chip st-deployed hs-pending-evidence" title="deployed">自动检查通过，待补证据<\/span>/);
+  assert.match(html, /必须提供/);
+  assert.match(html, /引擎自动摘要（不算业务证据）/);
+  assert.doesNotMatch(html, /class="hs-chip st-verified"/);
+  for (const label of ["前端已验收", "重发完成通知"]) {
+    assert.equal(findButton(element, label)[0].props.disabled, true);
+  }
+  const ordinary = renderTestComponent("Drawer", {
+    ...props,
+    detail: { task: { ...task, result: DETAIL.task.result }, events: [] },
+  });
+  assert.match(ordinary, /class="hs-chip st-deployed">deployed<\/span>/);
+  assert.doesNotMatch(ordinary, /自动检查通过，待补证据/);
+  const previousAttempt = renderTestComponent("Drawer", {
+    ...props,
+    detail: { task: { ...task, attempt: 3 }, events: [] },
+  });
+  assert.doesNotMatch(previousAttempt, /引擎自动摘要/);
+});
+
+test("direct delivery and recovered advancement distinguish pending evidence from verification success", () => {
+  const { acceptanceProgress } = loadModule().__test;
+  const waiting = "awaiting_business_evidence";
+  const label = "自动检查通过，待补证据";
+  const deliver = { task_id: TASK.id, done: true, started_at: "2026-11-19", result: { result: waiting } };
+  const advance = { task_id: TASK.id, done: true, started_at: "2026-11-18", result: waiting };
+  assert.equal(acceptanceProgress(deliver, advance, null), `上次验收：${TASK.id} · ${label}`);
+  assert.equal(acceptanceProgress(null, advance, { pending: 2 }), `恢复推进：${label}`);
+  assert.equal(acceptanceProgress(deliver, advance, null, "other-task"), "");
+  assert.match(acceptanceProgress({ ...deliver, result: { result: "verified" } }, null, null), /✔$/);
+  assert.match(acceptanceProgress({ ...deliver, result: { result: "failed" } }, null, null), /验收未通过$/);
+  assert.match(acceptanceProgress({ ...deliver, error: "error" }, null, null), /✘ error$/);
 });
 
 test("the task drawer exposes every original action button", () => {

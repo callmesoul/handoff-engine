@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
+from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -137,7 +139,7 @@ def live_server(tmp_path: Path, monkeypatch):
 
 def call(port, method, path, body=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=15)
-    raw = None if body is None else json.dumps(body, ensure_ascii=False)
+    raw = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {"accept": "application/json"}
     if raw is not None:
         headers["content-type"] = "application/json; charset=utf-8"
@@ -250,6 +252,42 @@ def test_create_task_route_validates_input(live_server):
     )
     assert status == 400
     assert "未注册" in body["message"]
+
+
+def test_create_task_route_preserves_business_evidence_opt_in(live_server, monkeypatch):
+    service = live_server["service"]
+    # 用临时仓的真实 HEAD 验证创建和持久化，不连接真实前端仓或远端。
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Studio test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Studio test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+    subprocess.run(["git", "init", "-q"], cwd=service.root, check=True, timeout=10)
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-qm", "test HEAD"],
+        cwd=service.root, check=True, timeout=10,
+    )
+    frontend = next(repo for repo in service.config.repositories.values() if repo.role == "frontend")
+    backend = next(repo for repo in service.config.repositories.values() if repo.role == "backend")
+    service.config.checks = replace(
+        service.config.checks,
+        verifier=replace(service.config.checks.verifier, repo_paths={frontend.id: str(service.root)}),
+    )
+    port = live_server["port"]
+    payload = {
+        "title": "验收证据",
+        "requirement": "验证创建选项",
+        "repo": backend.id,
+        "source_repo": frontend.id,
+    }
+    status, body = call(port, "POST", "/api/tasks/create", {**payload, "require_business_evidence": True})
+    assert status == 200, body
+    status, detail = call(port, "GET", f"/api/tasks/{body['id']}")
+    assert status == 200, detail
+    assert detail["task"]["require_business_evidence"] is True
+
+    status, body = call(port, "POST", "/api/tasks/create", payload)
+    assert status == 200, body
+    assert body.get("require_business_evidence", False) is False
 
 
 def test_resend_notify_route_exists(live_server):

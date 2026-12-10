@@ -81,6 +81,11 @@
     "acceptance": {
       "$ref": "#/$defs/acceptance"
     },
+    "require_business_evidence": {
+      "type": "boolean",
+      "default": false,
+      "description": "验收通过前需要本轮交付方提供的业务证据；自动检查摘要不能替代。"
+    },
     "required_secrets": {
       "type": "array",
       "maxItems": 50,
@@ -958,13 +963,17 @@
           ],
           "maxLength": 4000
         },
+        "verification_outcome": {
+          "const": "awaiting_business_evidence"
+        },
         "report": {
           "type": "object",
           "additionalProperties": false,
           "required": ["attempt", "body"],
           "properties": {
             "attempt": { "type": "integer", "minimum": 1 },
-            "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" }
+            "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" },
+            "source": { "enum": ["runner", "submitted", "engine"] }
           }
         },
         "worktree": {

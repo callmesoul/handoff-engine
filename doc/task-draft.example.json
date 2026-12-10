@@ -10,7 +10,8 @@
     "repo": "org/api",
     "base_ref": "dev"
   },
-  "requirement": "GET /api/orders 的响应 body 增加 status 字段。\n\n- 类型：string\n- 取值：OPEN | PAID | CANCELLED\n- 历史订单按 created_at 与 paid_at 推导，不回填数据库\n- 分页接口与单条接口必须一致\n- 未支付且已取消的订单返回 CANCELLED\n\n边界：status 缺失时前端按 OPEN 处理，但后端不得返回 null。",
+  "requirement": "GET /api/orders 的响应 body 增加 status 字段。\n\n- 类型：string\n- 取值：OPEN | PAID | CANCELLED\n- 历史订单按 created_at 与 paid_at 推导，不回填数据库\n- 分页接口与单条接口必须一致\n- 未支付且已取消的订单返回 CANCELLED\n\n边界：status 缺失时前端按 OPEN 处理，但后端不得返回 null。\n\n### dev 联调安排（示例角色，发单前替换为已确认的负责人）\n- 数据负责人：订单服务 dev 值班人，负责准备、重置和说明三种状态的脱敏测试数据。\n- 授权流程：执行人通过项目访问工单向数据负责人申请指定 dev 测试租户的最小权限；批准后用团队密钥管理器或本机 secret 配置取用。任务单只记流程、非敏感数据别名和凭据引用，不写 token、Cookie、签名 URL 或原始订单数据。\n- 前端验收负责人：订单页面维护者；执行人：负责本次联调的前端值班人。执行人逐项验证分页、详情及页面状态展示，由负责人复核证据后确认前端验收。",
+  "require_business_evidence": true,
   "scope_profile": "application",
   "scope": {
     "out_of_scope": [
@@ -28,7 +29,7 @@
   ],
   "acceptance": {
     "environment": "dev",
-    "report": "列出三个状态的实测输入和响应摘录，说明验证版本和未覆盖情况。不要包含订单个人数据。",
+    "report": "逐项记录 dev 联调的环境与观测 SHA、三种状态的脱敏数据别名、分页/详情/页面展示的预期和实际结果，注明执行人、结论及未覆盖项；不得包含原始订单数据、凭据或签名 URL。",
     "checks": [
       {
         "id": "version",
@@ -44,7 +45,7 @@
       {
         "id": "orders-status",
         "type": "http",
-        "severity": "repairable",
+        "severity": "blocking",
         "method": "GET",
         "url": "{base_url}/api/orders?page=1",
         "headers": { "Accept": "application/json" },
@@ -57,7 +58,7 @@
         "id": "contract",
         "type": "openapi_diff",
         "severity": "blocking",
-        "expected_path": "contracts/<id>/openapi.yaml",
+        "expected_path": "contracts/<id>/openapi.example.yaml",
         "actual_url": "{base_url}/docs/openapi.json?apikey={env:DOCS_API_KEY}",
         "allow_additions": true
       }

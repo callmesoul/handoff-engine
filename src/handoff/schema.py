@@ -13,7 +13,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .errors import SchemaError
-from . import secrets as secret_files
+from . import acceptance_report, secrets as secret_files
 from .timeutil import parse
 
 SCHEMA_FILES = {
@@ -240,8 +240,9 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
     deployment = task.get("deployment") or {}
     failure = task.get("failure")
 
-    # 共享验收报告为「有则用、无则跳过」：缺报告不再阻止状态推进到 verified 等。
-    # (旧逻辑：status in REQUIRED_STATES and missing_report(task) → 校验失败)
+    # 也保护手工 transition、面板及其他经 TaskStore 写状态的入口。
+    if status in ("verified", "frontend_accepted") and acceptance_report.needs_business_evidence(task):
+        errs.append(f"result.report: 状态 {status} 需要本轮交付方提交的业务证据，自动摘要不算证据")
 
     if status not in ("open", "failed", "cancelled") and not target.get("base_sha"):
         errs.append(f"target.base_sha: 状态 {status} 必须已由 worker 固定基线提交")

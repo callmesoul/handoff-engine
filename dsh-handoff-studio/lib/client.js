@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
     var PANEL_ID = "handoff-studio";
     var LABEL = "工作台";
     var API = "/handoff-studio/panel";
+    var AWAITING_BUSINESS_EVIDENCE = "awaiting_business_evidence";
+    var BUSINESS_EVIDENCE_PENDING_LABEL = "自动检查通过，待补证据";
 
     var STATUSES = [
       "open", "claimed", "in_progress", "delivered", "awaiting_merge",
@@ -106,7 +108,7 @@ window.__ModuleLoader__.load({
       ".hs-chip{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;",
       "border:1px solid var(--dsw-alias-border-l1);white-space:nowrap;}",
       ".hs-chip.st-open{color:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);}",
-      ".hs-chip.st-claimed,.hs-chip.st-in_progress{color:var(--dsw-alias-state-warn-primary);",
+      ".hs-chip.st-claimed,.hs-chip.st-in_progress,.hs-chip.hs-pending-evidence{color:var(--dsw-alias-state-warn-primary);",
       "border-color:var(--dsw-alias-state-warn-primary);}",
       ".hs-chip.st-verified,.hs-chip.st-frontend_accepted{color:var(--dsw-alias-state-success-primary);",
       "border-color:var(--dsw-alias-state-success-primary);}",
@@ -269,8 +271,53 @@ window.__ModuleLoader__.load({
       return String(value);
     }
 
-    function statusChip(status) {
+    function awaitingBusinessEvidence(status, outcome) {
+      return status === "deployed" && outcome === AWAITING_BUSINESS_EVIDENCE;
+    }
+
+    function acceptanceReportSource(task, report) {
+      if (!report || !task.attempt || report.attempt !== task.attempt || !report.body) return null;
+      switch (report.source) {
+        case "runner": return "执行器提交";
+        case "submitted": return "交付方补交";
+        case "engine": return "引擎自动摘要（不算业务证据）";
+        default: return "来源未标记";
+      }
+    }
+
+    function statusChip(status, outcome) {
+      if (awaitingBusinessEvidence(status, outcome)) {
+        return h("span", { className: "hs-chip st-deployed hs-pending-evidence", title: status }, BUSINESS_EVIDENCE_PENDING_LABEL);
+      }
       return h("span", { className: "hs-chip st-" + status }, status || "?");
+    }
+
+    function acceptanceProgress(deliver, advance, pump, taskId) {
+      if (taskId) {
+        if (deliver && deliver.task_id !== taskId) deliver = null;
+        if (advance && advance.task_id !== taskId) advance = null;
+      }
+      // 优先显示正在进行的操作；闲置时只显示最新一轮，避免旧的恢复推进盖住新验收。
+      if (advance && (!deliver || !advance.done || (deliver.done && advance.started_at > deliver.started_at))) {
+        if (!advance.done) return "恢复推进进行中：" + advance.task_id + " …";
+        var progress = "恢复推进：" + (
+          advance.result === AWAITING_BUSINESS_EVIDENCE ? BUSINESS_EVIDENCE_PENDING_LABEL : (advance.result || "done")
+        ) + (advance.error ? " ✘ " + advance.error : "");
+        if (advance.result === "verified" && pump && pump.pending) {
+          progress += "；完成通知还有 " + pump.pending + " 条待发";
+        }
+        return progress;
+      }
+      if (!deliver) return "";
+      if (!deliver.done) return "验收进行中：" + deliver.task_id + " …";
+      var prefix = "上次验收：" + deliver.task_id;
+      if (deliver.error) return prefix + " ✘ " + deliver.error;
+      var result = deliver.result || {};
+      if (result.result === AWAITING_BUSINESS_EVIDENCE) {
+        return prefix + " · " + BUSINESS_EVIDENCE_PENDING_LABEL;
+      }
+      if (result.result === "verified" || result.result === "already_verified") return prefix + " ✔";
+      return prefix + " · " + (result.message || (result.result === "failed" ? "验收未通过" : "验收已结束"));
     }
 
     function executorChip(name) {
@@ -1230,6 +1277,9 @@ window.__ModuleLoader__.load({
       var outState = useState("");
       var outOfScope = outState[0];
       var setOutOfScope = outState[1];
+      var evidenceState = useState(false);
+      var requireBusinessEvidence = evidenceState[0];
+      var setRequireBusinessEvidence = evidenceState[1];
       var busyState = useState(false);
       var busy = busyState[0];
       var setBusy = busyState[1];
@@ -1246,6 +1296,7 @@ window.__ModuleLoader__.load({
           repo: repo,
           environment: environment,
           out_of_scope: outOfScope,
+          require_business_evidence: requireBusinessEvidence,
         })
           .then(function (body) {
             props.onDone(body);
@@ -1339,6 +1390,27 @@ window.__ModuleLoader__.load({
             (options.environments || []).map(function (name) {
               return h("option", { key: name, value: name }, name);
             }),
+          ),
+        ),
+        h(
+          Field,
+          { label: "验收要求", hint: "勾选后，即使自动检查通过，也要补充业务证据才能标记验收通过。" },
+          h(
+            "div",
+            { className: "hs-checks" },
+            h(
+              "label",
+              null,
+              h("input", {
+                type: "checkbox",
+                name: "require_business_evidence",
+                checked: requireBusinessEvidence,
+                onChange: function (event) {
+                  setRequireBusinessEvidence(event.target.checked);
+                },
+              }),
+              "要求业务证据",
+            ),
           ),
         ),
         h(
@@ -1875,6 +1947,7 @@ window.__ModuleLoader__.load({
       var task = detail.task || {};
       var events = detail.events || [];
       var result = task.result || {};
+      var pendingEvidence = awaitingBusinessEvidence(task.status, result.verification_outcome);
       var failure = task.failure;
       var run = props.run;
       var isRunning = Boolean(run && run.phase === "running" && run.task_id === task.id);
@@ -1909,7 +1982,9 @@ window.__ModuleLoader__.load({
       var releaseWhy = "只有 claimed / in_progress 才有租约（当前 " + task.status + "）。";
       var deliverWhy = "只有 merged / deployed / verifying 能验收（当前 " + task.status + "）。";
       var resendWhy = "只有 verified / failed 才有完成通知可重发（当前 " + task.status + "）。";
-      var acceptWhy = "只有 verified 才能标记前端已验收（当前 " + task.status + "）。";
+      var acceptWhy = pendingEvidence
+        ? BUSINESS_EVIDENCE_PENDING_LABEL
+        : "只有 verified 才能标记前端已验收（当前 " + task.status + "）。";
       var advanceWhy =
         "恢复推进只接手交付链路中途断掉的状态（delivered / awaiting_merge / merged / deployed / verifying；当前 " +
         task.status +
@@ -1930,7 +2005,7 @@ window.__ModuleLoader__.load({
           "div",
           { className: "hs-dhead" },
           h("span", { className: "hs-dtitle" }, task.title || task.id || ""),
-          statusChip(task.status),
+          statusChip(task.status, result.verification_outcome),
           h("button", { type: "button", className: "hs-btn", onClick: props.onClose }, "✕"),
         ),
         h(
@@ -2008,6 +2083,8 @@ window.__ModuleLoader__.load({
               { className: "hs-kv" },
               kv("任务 ID", task.id),
               kv("状态", task.status),
+              task.require_business_evidence === true ? kv("业务证据", "必须提供") : null,
+              kv("验收报告来源", acceptanceReportSource(task, result.report)),
               kv("尝试次数", task.attempt),
               kv("目标仓库", (task.target || {}).repo),
               kv("基线分支", (task.target || {}).base_ref),
@@ -2093,7 +2170,7 @@ window.__ModuleLoader__.load({
               h(ActionButton, {
                 label: "直接进入验收",
                 variant: "primary",
-                title: "忽略状态与交付物前置条件，直接对当前部署环境跑验收检查：没有 PR/提交时以环境当前版本为目标；仍受验收锁约束，检查失败会如实记录",
+                title: "跳过状态与交付物前置条件，对当前部署环境跑验收检查；没有 PR/提交时以环境当前版本为目标。不能跳过业务证据要求，仍受验收锁约束。",
                 onBlocked: props.onBlocked,
                 onClick: function () {
                   props.onAction(
@@ -2441,35 +2518,55 @@ window.__ModuleLoader__.load({
         [state && state.active && state.active.log_total, follow],
       );
 
-      var openDetail = useCallback(
-        function (taskId) {
-          setSelectedId(taskId);
-          setLogFiles([]);
-          setLogText("");
-          setNotifyInfo(null);
-          apiGet("/api/tasks/" + q(taskId))
-            .then(function (body) {
-              if (!aliveRef.current) return null;
-              setDetail(body);
-              // 通知送达情况单独查：它不是任务单的一部分，而是本机 outbox 的状态。
-              return Promise.all([
-                apiGet("/api/tasks/" + q(taskId) + "/notify-status").catch(function () {
-                  return null;
-                }),
-                apiGet("/api/logs?task=" + q(taskId)),
-              ]);
-            })
-            .then(function (results) {
-              if (!results || !aliveRef.current) return;
-              var notify = results[0];
-              var logs = results[1];
-              if (notify) setNotifyInfo(notify);
-              if (logs) setLogFiles(logs.files || []);
-            })
-            .catch(fail);
-        },
-        [fail],
-      );
+      function openDetail(taskId) {
+        if (taskId === selectedId) return;
+        setDetail(null);
+        setLogFiles([]);
+        setLogText("");
+        setNotifyInfo(null);
+        setSelectedId(taskId);
+      }
+
+      // 后台验收返回「已启动」时任务还未落盘；保持抽屉与实际任务状态同步。
+      useEffect(function () {
+        if (!selectedId) return;
+        var closed = false;
+        var loading = false;
+        var logRevision = null;
+        var taskPath = "/api/tasks/" + q(selectedId);
+
+        function refreshDetail() {
+          if (loading) return;
+          loading = true;
+          Promise.all([
+            apiGet(taskPath),
+            apiGet(taskPath + "/notify-status").catch(function () { return null; }),
+          ]).then(function (results) {
+            if (closed) return;
+            var body = results[0];
+            setDetail(body);
+            if (results[1]) setNotifyInfo(results[1]);
+            var revision = body.task.revision;
+            if (revision === logRevision) return;
+            return apiGet("/api/logs?task=" + q(selectedId)).then(function (logs) {
+              if (closed) return;
+              logRevision = revision;
+              setLogFiles(logs.files || []);
+            });
+          }).catch(function (error) {
+            if (!closed) fail(error);
+          }).finally(function () {
+            loading = false;
+          });
+        }
+
+        refreshDetail();
+        var timer = setInterval(refreshDetail, 3000);
+        return function () {
+          closed = true;
+          clearInterval(timer);
+        };
+      }, [selectedId, fail]);
 
       var refreshAll = useCallback(
         function () {
@@ -2625,22 +2722,7 @@ window.__ModuleLoader__.load({
           (pumpInfo.last_error ? "；最近错误：" + pumpInfo.last_error : "；点一下立刻发一轮")
         : "完成通知投递状态未知";
 
-      var progress = "";
-      if (advanceInfo && !advanceInfo.done) {
-        progress = "恢复推进进行中：" + advanceInfo.task_id + " …";
-      } else if (advanceInfo && advanceInfo.done) {
-        progress =
-          "恢复推进：" + (advanceInfo.result || "done") + (advanceInfo.error ? " ✘ " + advanceInfo.error : "");
-        // 推进把任务带到 verified 后，完成通知由后台投递线程发。这里把「还欠几条没发」
-        // 直接写在进度里——不然任务显示 verified、前端没收到事件，人看不出还差哪一步。
-        if (advanceInfo.result === "verified" && pumpInfo && pumpInfo.pending) {
-          progress += "；完成通知还有 " + pumpInfo.pending + " 条待发";
-        }
-      } else if (deliverInfo && !deliverInfo.done) {
-        progress = "验收进行中：" + deliverInfo.task_id + " …";
-      } else if (deliverInfo && deliverInfo.done) {
-        progress = "上次验收：" + deliverInfo.task_id + (deliverInfo.error ? " ✘ " + deliverInfo.error : " ✔");
-      }
+      var progress = acceptanceProgress(deliverInfo, advanceInfo, pumpInfo);
       // 并发状态：只在真的配了多单时显示，免得单并发下多一行噪音。
       if (concurrency && concurrency.effective > 1) {
         var busyCount = runningRuns.filter(function (item) {
@@ -3001,7 +3083,7 @@ window.__ModuleLoader__.load({
                               openDetail(task.id);
                             },
                           },
-                          h("td", null, statusChip(task.status)),
+                          h("td", null, statusChip(task.status, task.verification_outcome)),
                           h(
                             "td",
                             null,
@@ -3099,7 +3181,7 @@ window.__ModuleLoader__.load({
                 notifyInfo: notifyInfo,
                 logFiles: logFiles,
                 logText: logText,
-                progress: progress,
+                progress: acceptanceProgress(deliverInfo, advanceInfo, pumpInfo, detail.task.id),
                 onBlocked: function (reason) {
                   notify(reason, true);
                 },
@@ -3109,11 +3191,7 @@ window.__ModuleLoader__.load({
                   setRunModal(taskId);
                 },
                 onResumeLast: resumeLast,
-                onAction: function (method, path, payload, done) {
-                  postAction(method, path, payload, done).then(function () {
-                    openDetail(detail.task.id);
-                  });
-                },
+                onAction: postAction,
                 onClose: function () {
                   setDetail(null);
                   setSelectedId(null);
@@ -3246,7 +3324,9 @@ window.__ModuleLoader__.load({
     exports.__test = {
       AutoConfigModal: AutoConfigModal,
       RunModal: RunModal,
+      NewTaskModal: NewTaskModal,
       Drawer: Drawer,
+      acceptanceProgress: acceptanceProgress,
       IsolationPicker: IsolationPicker,
       SandboxPicker: SandboxPicker,
       FallbackPicker: FallbackPicker,

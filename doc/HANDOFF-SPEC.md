@@ -93,30 +93,21 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 
 ### 5. 验收
 
-前端 `/deliver <id>`：
+前端运行 `handoffctl deliver <id>`：
 
-1. 轮询 `/version`，等 SHA 等于目标合并提交，或用 Git 提交图证明当前 SHA 已包含目标提交。超时或无法证明算失败。
-2. 跑 `acceptance.checks`，逐条打印结果。
-3. 失败时把 stderr 原文塞回任务单，并附上当前 dev 的 sha。
+1. 轮询 `/version`，等 SHA 等于目标合并提交，或用 Git 提交图证明当前 SHA 已包含目标提交。超时或无法证明时延期，不视为验收失败。
+2. 跑 `acceptance.checks`，逐条记录严重级别、状态、脱敏输出和观测 SHA；若验收期间 SHA 变化，结果不采信。
+3. 版本稳定且没有阻断失败时，按下述证据门禁决定是否进入 `verified`。
 
-最后这句很重要。如果当前 dev sha 跟你验收时记的不一样，八成是别人合进来的东西改了接口行为，不是后端没交付好。
+`acceptance.checks` 只接受结构化 HTTP、OpenAPI、已登记脚本或套件，不接受 shell 字符串；见 [任务草稿示例](task-draft.example.json)。可自动化的业务回归应落实到业务仓，由项目维护者审核并在实际交接仓的 `config/checks.yaml` 登记为 `repo_scripts` 或 `test_suites`；任务以 `repo_script` 或 `test_suite` 引用相同的 `repo` 和 `name`，显式设 `severity: "blocking"`。注册项目检查不是在任务里临时写命令，也不是用 `/version` 或接口契约来替代业务回归。
 
-`acceptance` 必须是可执行的，不能是「跑一下看看」：
+#### dev 联调和业务证据门禁
 
-```json
-"acceptance": {
-  "base_url": "https://dev-api.xxx.com",
-  "checks": [
-    "curl -sf $BASE/version | grep <commit-sha>",
-    "npx openapi-diff openapi.json $BASE/openapi.json",
-    "npx vitest run tests/contract --env.dev"
-  ]
-}
-```
-
-上例为早期设计示意。当前 `checks` 使用结构化 HTTP、OpenAPI、已登记脚本或套件，不接受 shell 字符串；见 [任务草稿示例](task-draft.example.json)。
-
-**共享验收报告独立于自动检查。** 新建前端→后端任务默认有 `acceptance.report`（要求），worker 在交付时将脱敏正文和当前轮次一起写成 `result.report = {attempt, body}`，不依赖业务仓链接、附件或代码修改。引擎在交付和验收状态校验报告存在且轮次匹配；新 attempt 不复用旧报告。前端可用 `handoffctl report <id>` 阅读，并在 `accept` 前核对证据与结论。`/version` 只证明部署版本，不能替代调查报告。旧任务未声明该字段时维持原流程。
+- 在 `requirement` 写清数据负责人（准备并维护 dev 数据）、授权流程（申请/审批人或渠道、最小权限、获批后的取用方式）、前端验收负责人及实际执行人。发单前确认这些安排；不添加自造字段。只记录脱敏场景、数据别名和公开 secret 引用；不得把 token、Cookie、签名 URL 或原始业务数据写进任务单、契约、附件、报告或日志。
+- `acceptance.report` 描述报告要求：场景、执行者、观测环境与 SHA、预期/实际结果、证据及未覆盖项。新建前端→后端任务的默认共享报告要求本身不启用下述门禁。`require_business_evidence` 是草稿和任务顶层的可选布尔值，缺省 `false`，省略时不改变原有部署和检查流程。需要真实场景结果才能验收时才设为 `true`；报告不能代替可自动化的阻断检查。
+- 开启门禁后，当前 attempt 的 `result.report` 必须来自实际执行器报告（`source: "runner"`）或目标侧显式提交（`source: "submitted"`）。引擎生成的检查摘要（`source: "engine"`）、来源未标记的历史报告或其他 attempt 的报告均不满足门禁。机器校验来源和轮次；负责人仍须核对业务结论。
+- 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。目标侧可在该任务仍为 `deployed` 时运行 `handoffctl submit-evidence <task-id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 为当前 attempt（至少为 1）。文件须为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。
+- 前端用 `handoffctl report <id>` 阅读报告；`/version` 只证明部署版本。任务进入 `verified` 后，仍须由前端验收负责人核对证据并确认前端验收，才可 `accept`。
 
 ### 6. 并行，不串行等
 
@@ -165,12 +156,12 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 状态机：
 
 ```
-open → ack → in_progress → merged → verified → frontend_accepted
-                              ↓
-                            failed → 回到 in_progress
+… → merged → deployed → verifying → verified → frontend_accepted
+                 ↑          │
+                 └──────────┘ 缺少必需业务证据（awaiting_business_evidence）
 ```
 
-`verified` 是后端验收通过；前端收到完成通知、在自己的环境里验收成功后再标记
+`verified` 表示部署对齐、无阻断检查失败且满足已启用的业务证据门禁；前端在自己的环境里验收成功后再标记
 `frontend_accepted`（前端已验收），作为终态记录。两处入口等价：`handoffctl accept <id>`
 或交接面板任务抽屉的「前端已验收」按钮。
 

@@ -77,6 +77,8 @@ handoffctl --root "$HANDOFF_ROOT" validate
 
 ## 基本流程
 
+[任务草稿示例](doc/task-draft.example.json)中的仓库、分支和角色均为示例；发单前换成项目已登记的仓库、分支及实际负责人。
+
 ```bash
 # 创建任务
 handoffctl --root "$HANDOFF_ROOT" create \
@@ -96,9 +98,11 @@ handoffctl --root "$HANDOFF_ROOT" events <task-id>
 handoffctl --root "$HANDOFF_ROOT" admin index
 ```
 
-新建前端→后端任务默认需要共享验收报告，可用 `acceptance.report` 写明要回答的问题。后端在执行器的 `report` 字段交付脱敏正文，引擎将其随同本轮结果写入交接仓，即使没有代码变更也一样。缺少当前 attempt 的报告不能推进交付或验收。
+需要 dev 联调时，在 `requirement` 写清数据负责人、最小权限的授权流程，以及前端验收负责人和执行人。不要把 token、Cookie、签名 URL 或原始业务数据写进任务单、附件或报告。把可自动化的业务回归落实到项目，在 [交接仓检查配置](examples/handoff-store/config/checks.yaml) 中登记，并在任务的 `acceptance.checks` 中引用为 `blocking`。
 
-前端用 `handoffctl report <task-id>` 或任务面板阅读，不需要访问后端仓。`verified` 不代表前端已核实报告；前端仍须在 `accept` 前核对证据和结论，`/version` 仅证明部署版本。既有未声明 `acceptance.report` 的任务不回溯补验。旧版引擎不认识新增字段，升级期间暂停发单和自动推进，待前端 CLI、面板与后端 worker、执行器（含 Handoff Studio）都升级后再恢复。
+用 `acceptance.report` 约定共享报告需要回答的问题；需要实测证据才能通过验收时，在草稿顶层设 `"require_business_evidence": true`（可选布尔值，缺省 `false`）。检查通过但没有本轮合格证据，`deliver` 返回 `awaiting_business_evidence`，保留检查结果，任务仍为 `deployed`。目标侧可补交后重跑 `deliver`，详见 [业务证据门禁](doc/HANDOFF-SPEC.md#dev-联调和业务证据门禁)。
+
+前端用 `handoffctl report <task-id>` 或任务面板阅读共享报告，不需要访问后端仓。`verified` 不等于前端已验收；负责人仍须在 `accept` 前核对证据和前端结果。`/version` 只证明部署版本。使用新增字段前先升级读写任务的引擎组件。
 
 完整协议与部署说明：
 

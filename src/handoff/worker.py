@@ -475,10 +475,8 @@ class Worker:
                 if outcome.result:
                     detail += f"；{executor} 自述：{clean(outcome.result.get('notes') or '', 800)}"
                 heartbeat.stop()
-                # 优化：执行器整体失败（或输出不符合 schema）时，只要本轮确实产出了
-                # 一份有效的共享报告，就按当前 attempt 保存进交接仓。这样交接仓里
-                # 「有报告」就能直接用于验收；没有报告则保持原样，仍由 report gate
-                # 拦住，不会因为 JSON 的其它字段不合格把整份报告一起丢掉。
+                # 执行器整体失败（或输出不符合 schema）时，仍保留本轮产出的有效
+                # 共享报告供排查；是否能够通过验收仍由部署对齐、检查和证据门槛决定。
                 salvaged = self._salvage_report(task, outcome.result)
                 # 额度用尽 / 限流 / 服务端故障的机器码在 outcome.failure 里；只有
                 # 它能让 worker 区分「等一会儿再来」和「真的做不成」。

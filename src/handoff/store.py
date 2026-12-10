@@ -943,6 +943,7 @@ class TaskStore:
             task["failure"] = None
             task["claim"] = None
             task["result"]["checks"] = []
+            task["result"].pop("verification_outcome", None)
             if required_secrets:
                 task["required_secrets"] = [dict(item) for item in required_secrets]
             elif required_secrets is not None:
@@ -1016,6 +1017,7 @@ class TaskStore:
             t["attempt"] = int(t.get("attempt", 0)) + 1
             if t.get("result"):
                 t["result"].pop("report", None)
+                t["result"].pop("verification_outcome", None)
             t["claim"] = {
                 "worker_id": worker_id,
                 "claimed_at": iso(),

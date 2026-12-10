@@ -87,6 +87,7 @@
   .st-claimed, .st-in_progress { background: #f5b45522; color: var(--amber); }
   .st-delivered, .st-awaiting_merge { background: #b48cff22; color: var(--purple); }
   .st-merged, .st-deployed, .st-verifying { background: #4fd8e022; color: var(--cyan); }
+  .st-awaiting_business_evidence { background: #f5b45522; color: var(--amber); }
   .st-verified { background: #34c98e22; color: var(--green); }
   .st-frontend_accepted { background: #34c98e33; color: var(--green); font-weight: 600; }
   .st-failed { background: #ff6b6b22; color: var(--red); }
@@ -414,6 +415,10 @@
         <label>验收环境</label>
         <select id="nt-env" style="width:100%"></select>
       </div>
+      <div class="form-row">
+        <div class="checks"><label><input type="checkbox" id="nt-require-business-evidence" aria-describedby="nt-business-evidence-hint"> 必须提供业务验收证据</label></div>
+        <div class="hint" id="nt-business-evidence-hint">默认不启用。勾选后，自动检查通过仍需本轮脱敏业务证据，任务才可完成验收。</div>
+      </div>
       <details style="margin-top:6px">
         <summary style="cursor:pointer;color:var(--muted);font-size:12.5px">来源项目 / 提交（可选，仅用于追溯）</summary>
         <div class="form-row" style="margin-top:10px">
@@ -437,6 +442,10 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const AWAITING_BUSINESS_EVIDENCE = "awaiting_business_evidence";
+const AWAITING_BUSINESS_EVIDENCE_LABEL = "自动检查通过，待补证据";
+const isAwaitingBusinessEvidence = (t) => t.status === "deployed" &&
+  (t.verification_outcome ?? t.result?.verification_outcome) === AWAITING_BUSINESS_EVIDENCE;
 const timeAgo = (iso) => {
   if (!iso) return "—";
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
@@ -635,19 +644,30 @@ function renderState() {
     delete $("run-banner").dataset.task;
   }
   const dv = s.deliver, av = s.advance;
-  if (av && !av.done) $("deliver-status").textContent = `恢复推进进行中：${av.task_id} …`;
-  else if (av && av.done) {
-    $("deliver-status").textContent = `恢复推进：${av.result || "done"}${av.error ? " ✘ " + av.error : ""}`;
+  const advanceStatus = av && (av.error ? "✘ " + av.error
+    : av.result === AWAITING_BUSINESS_EVIDENCE ? AWAITING_BUSINESS_EVIDENCE_LABEL
+    : av.message || av.result || "恢复推进已结束");
+  if (av?.done) {
     const key = av.started_at || av.task_id;
     if (window._advanceShown !== key) {
       window._advanceShown = key;
-      toast(av.error || av.message || "恢复推进已完成", !!av.error);
+      toast(advanceStatus, !!av.error);
       refreshTasks(); refreshDrawer(true);
     }
   }
-  else if (dv && !dv.done) $("deliver-status").textContent = `验收进行中：${dv.task_id} …`;
-  else if (dv && dv.done) $("deliver-status").textContent = `上次验收：${dv.task_id} ${dv.error ? "✘ " + dv.error : "✔"}`;
-  else $("deliver-status").textContent = "";
+  const status = $("deliver-status");
+  if (av && !av.done) status.textContent = `恢复推进进行中：${av.task_id} …`;
+  else if (dv && !dv.done) status.textContent = `验收进行中：${dv.task_id} …`;
+  else if (av && (!dv || (av.started_at || "") > (dv.finished_at || dv.started_at || ""))) {
+    status.textContent = `恢复推进：${av.task_id} · ${advanceStatus}`;
+  } else if (dv) {
+    const result = dv.result || {};
+    const outcome = dv.error ? "✘ " + dv.error
+      : result.result === AWAITING_BUSINESS_EVIDENCE ? AWAITING_BUSINESS_EVIDENCE_LABEL
+      : ["verified", "already_verified"].includes(result.result) ? "✔ 验收通过"
+      : result.message || (result.result === "failed" ? "验收未通过" : result.result || "验收已结束");
+    status.textContent = `上次验收：${dv.task_id} · ${outcome}`;
+  } else status.textContent = "";
   if (s.reclaimed && s.reclaimed.length && !window._reclaimShown) {
     window._reclaimShown = true;
     toast(`已回收 ${s.reclaimed.length} 个上次残留的租约，任务已回到 open`);
@@ -699,7 +719,9 @@ function renderTasks() {
   if (!tasks.length) { body.innerHTML = `<tr><td colspan="10" class="empty">暂无任务。前端发单后会出现在这里。</td></tr>`; return; }
   body.innerHTML = tasks.map(t => `
     <tr data-id="${esc(t.id)}" class="${selectedTask && selectedTask.id === t.id ? "selected" : ""}">
-      <td><span class="chip st-${esc(t.status)}">${esc(t.status)}</span></td>
+      <td>${isAwaitingBusinessEvidence(t)
+        ? `<span class="chip st-awaiting_business_evidence" title="deployed">${AWAITING_BUSINESS_EVIDENCE_LABEL}</span>`
+        : `<span class="chip st-${esc(t.status)}">${esc(t.status)}</span>`}</td>
       <td>${esc(t.title)}${t.failure ? ` <span title="${esc(t.failure.stage)}" style="color:var(--red)">✘</span>` : ""}</td>
       <td class="mono"><span class="task-id-copy" data-copy="${esc(t.id)}" title="点击复制任务 ID">${esc(t.id)}</span></td>
       <td class="mono" style="font-size:12px" title="${esc(t.frontend_repo || "")}">${esc(shortRepo(t.frontend_repo) || "—")}</td>
@@ -756,8 +778,10 @@ function renderDrawer() {
   const events = selectedTask.events || [];
   $("d-title").textContent = t.title || t.id;
   const st = $("d-status");
-  st.textContent = t.status;
-  st.className = `chip st-${t.status}`;
+  const awaitingEvidence = isAwaitingBusinessEvidence(t);
+  st.textContent = awaitingEvidence ? AWAITING_BUSINESS_EVIDENCE_LABEL : t.status;
+  st.className = `chip st-${awaitingEvidence ? AWAITING_BUSINESS_EVIDENCE : t.status}`;
+  st.title = awaitingEvidence ? t.status : "";
   const r = t.result || {};
   const canRun = ["open", "failed", "cancelled"].includes(t.status);
   const canRetry = t.status === "failed";
@@ -795,7 +819,10 @@ function renderDrawer() {
     if (c.type === "openapi_diff") return `openapi_diff ${c.expected_path} ≡ ${c.actual_url}`;
     return `${c.type} ${c.repo || ""}:${c.name || ""}`;
   }).join("\n");
-  rows.push(`<div class="sec"><h3>验收（环境 ${esc(acc.environment || "—")}）</h3><div class="pre">${esc(checks || "（无）")}</div></div>`);
+  const evidenceHint = awaitingEvidence
+    ? `<div class="hint">用 <code>handoffctl submit-evidence</code> 提交本轮脱敏证据，再运行 deliver。</div>`
+    : "";
+  rows.push(`<div class="sec"><h3>验收（环境 ${esc(acc.environment || "—")}）</h3><div class="pre">${esc(checks || "（无）")}</div>${evidenceHint}</div>`);
   rows.push(`<div class="sec"><h3>范围</h3><div class="pre">允许：\n${esc((scope.allowed_paths||[]).join("\n"))}\n\n禁止：\n${esc((scope.forbidden_paths||[]).join("\n") || "（无额外）")}</div></div>`);
   const activeRun = (panelState && panelState.active && panelState.active.phase === "running") ? panelState.active : null;
   const isRunning = !!activeRun && activeRun.task_id === t.id;
@@ -950,6 +977,7 @@ function openNewTaskModal() {
   $("nt-requirement").value = "";
   $("nt-out-of-scope").value = "";
   $("nt-source-sha").value = "";
+  $("nt-require-business-evidence").checked = false;
   renderBaseRefs();
   renderScopeProfiles();
   $("new-modal").classList.add("show");
@@ -997,6 +1025,7 @@ async function submitNewTask() {
     scope_profile: $("nt-scope-profile").value,
     out_of_scope: $("nt-out-of-scope").value,
     environment: $("nt-env").value,
+    require_business_evidence: $("nt-require-business-evidence").checked,
     source_repo: $("nt-source-repo").value,
     source_sha: $("nt-source-sha").value.trim(),
   };

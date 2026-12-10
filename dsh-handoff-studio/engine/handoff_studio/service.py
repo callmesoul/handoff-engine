@@ -961,6 +961,7 @@ class StudioService(PanelService):
             "id": task["id"],
             "title": task.get("title", ""),
             "status": task["status"],
+            "verification_outcome": result.get("verification_outcome"),
             "attempt": task.get("attempt"),
             "revision": task.get("revision"),
             "repo": (task.get("target") or {}).get("repo"),
@@ -1375,7 +1376,8 @@ class StudioService(PanelService):
         ``force=True``（面板「直接进入验收」）：跳过「到达可验收状态」的
         状态门槛和对交付物的硬性要求，直接跑 cmd_deliver 的部署对齐 + 检查。
         没有 merge_sha/head_sha 的任务由 cmd_deliver 以环境当前版本为目标完成
-        对齐，检查结论仍由真实检查决定，绝不伪造通过。
+        对齐，检查结论仍由真实检查决定。需要补业务证据的任务必须先有交付轮次，
+        且验收结果仍由 cmd_deliver 根据本轮证据决定。
         """
         if force:
             self._force_to_deliverable(task_id)
@@ -1428,6 +1430,8 @@ class StudioService(PanelService):
                 )
             store = self._store(push=True)
             task = store.peek(task_id)
+            if task.get("require_business_evidence") is True and task["attempt"] < 1:
+                raise ConflictError("要求业务证据的任务必须先由交付方认领，才能开始验收")
             status = task.get("status")
             if status in self._DELIVERABLE:
                 return

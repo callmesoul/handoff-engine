@@ -271,6 +271,29 @@ def test_tasks_endpoint_returns_brief(env):
     assert "requirement" not in brief
 
 
+def test_tasks_brief_distinguishes_business_evidence_wait_from_legacy_deployed(
+    env, frontend_env, monkeypatch
+):
+    """Both role routes keep deployed as the status and expose only the pending outcome."""
+    outcome = "awaiting_business_evidence"
+    pending = {
+        **env.task,
+        "status": "deployed",
+        "require_business_evidence": True,
+        "result": {"verification_outcome": outcome},
+    }
+    legacy = {**env.task, "id": ids.task_id(), "status": "deployed"}
+    for panel in (env, frontend_env):
+        monkeypatch.setattr(panel.service, "list_tasks", lambda **_: [pending, legacy])
+        data = _get(f"{panel.base_url}/api/tasks?status=deployed")
+        assert data["count"] == 2
+        briefs = {brief["id"]: brief for brief in data["tasks"]}
+        assert briefs[pending["id"]]["status"] == "deployed"
+        assert briefs[pending["id"]]["verification_outcome"] == outcome
+        assert briefs[legacy["id"]]["status"] == "deployed"
+        assert "verification_outcome" not in briefs[legacy["id"]]
+
+
 def test_tasks_brief_shows_frontend_repo_and_without_session(env):
     """前端项目来自任务单 source；没登记前端会话时该列为空，不能报错。"""
     brief = _get(f"{env.base_url}/api/tasks")["tasks"][0]
@@ -1928,15 +1951,16 @@ def test_advance_merge_does_not_need_the_verify_lock(env, monkeypatch):
         cli, "cmd_deliver", lambda args, config: {"id": args.task_id, "result": "verified"}
     )
 
-    # 模拟另一单正在进行验收：验收锁被占着
-    assert env.service._verify_mutex.acquire(blocking=False)
+    # 模拟另一单正在进行验收：通过正式入口记录活跃持有者，避免被当成泄漏锁回收。
+    with env.service._lock:
+        assert env.service._acquire_verify_mutex()
     try:
         # 回归点：这里以前会直接抛 ConflictError（连合并都开始不了）
         env.service.advance(env.task["id"])
         result = _wait_advance(env.service)
     finally:
-        if env.service._verify_mutex.locked():
-            env.service._verify_mutex.release()
+        with env.service._lock:
+            env.service._release_verify_mutex()
 
     assert "merged" in result["steps"], "锁被占着也必须能把 PR 合掉"
     # 合并之后的验收确实被那把锁挡住——这是正确行为，不是「合并推不动」

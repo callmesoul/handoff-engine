@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -44,7 +45,13 @@ def report_env(tmp_path, monkeypatch):
     write_config(
         work,
         repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", frontend)],
-        checks={"verifier": {"repo_paths": {"org/web": str(frontend)}}},
+        checks={
+            "test_suites": {
+                "fixture-passes": {"repo": "org/web", "argv": [sys.executable, "-c", "print('fixture ok')"]},
+                "fixture-fails": {"repo": "org/web", "argv": [sys.executable, "-c", "raise SystemExit(1)"]},
+            },
+            "verifier": {"repo_paths": {"org/web": str(tmp_path / 'web-seed')}},
+        },
     )
     config = Config.load(work)
     return SimpleNamespace(
@@ -62,19 +69,23 @@ def _task(env):
 
 
 @pytest.mark.parametrize("creator", ["cli", "panel"])
-@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
-def test_new_frontend_handoff_persists_report_requirement(report_env, tmp_path, capsys, creator, explicit):
+@pytest.mark.parametrize("mode", ["default", "draft", "flag"])
+def test_new_frontend_handoff_persists_report_requirement(report_env, tmp_path, capsys, creator, mode):
     env = report_env
     if creator == "cli":
         draft = _task(env)
-        if explicit:
+        if mode != "default":
             draft["acceptance"]["report"] = REQUIREMENT
+        if mode == "draft":
+            draft["require_business_evidence"] = True
         path = tmp_path / "draft.json"
         path.write_text(json.dumps(draft), encoding="utf-8")
         args = [
             "create", "--root", str(env.work), "--json", "--from-file", str(path),
             "--source-path", str(env.frontend), "--source-thread", "synthetic-report-session", "--no-push",
         ]
+        if mode == "flag":
+            args.append("--require-business-evidence")
         code = cli.main(args)
         result = json.loads(capsys.readouterr().out)
         assert code == 0, result
@@ -83,8 +94,11 @@ def test_new_frontend_handoff_persists_report_requirement(report_env, tmp_path, 
         panel = PanelService(env.work, env.config, role="frontend")
         try:
             payload = {"repo": "org/api", "title": "Report contract", "requirement": "Add a status field."}
-            if explicit:
+            if mode == "draft":
                 payload["report"] = REQUIREMENT
+                payload["require_business_evidence"] = True
+            elif mode == "flag":
+                payload["require_business_evidence"] = True
             task_id = panel.create_task(payload)["id"]
         finally:
             panel.shutdown()
@@ -92,8 +106,9 @@ def test_new_frontend_handoff_persists_report_requirement(report_env, tmp_path, 
     current = env.store.get(task_id)
     report = current["acceptance"]["report"]
     assert isinstance(report, str) and report.strip()
-    if explicit:
+    if mode == "draft" or (mode == "flag" and creator == "cli"):
         assert report == REQUIREMENT
+    assert current.get("require_business_evidence", False) is (mode != "default")
 
 
 @pytest.mark.parametrize("status", ["delivered", "verifying"])
@@ -206,7 +221,7 @@ def test_required_report_gates_worker_before_push_or_pr(report_env, report):
 def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env, monkeypatch):
     env = report_env
     task = _task(env)
-    task["acceptance"]["report"] = REQUIREMENT
+    task["require_business_evidence"] = True
     env.store.create(task)
     body = "# Status evidence\n\nThe status field is already present in the baseline."
     codex = ReportCodex(body, files={})
@@ -217,7 +232,7 @@ def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env
 
     current = env.store.get(task["id"])
     assert current["status"] == "delivered", current.get("failure")
-    assert current["result"]["report"] == {"attempt": current["attempt"], "body": body}
+    assert current["result"]["report"] == {"attempt": current["attempt"], "body": body, "source": "runner"}
     assert current["deployment"]["target_sha"] == task["target"]["base_sha"]
     assert current["result"]["changed_paths"] == []
     assert git(env.backend, "for-each-ref", "refs/heads") == branches_before
@@ -236,6 +251,7 @@ def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env
     meta = report_events[0]["metadata"]
     assert meta["outcome"] == "verified"
     assert meta["report_attempt"] == current["attempt"]
+    assert meta["report_source"] == "runner"
     assert meta["report_body"] == body
 
 
@@ -259,6 +275,7 @@ def test_deliver_without_report_autogenerates_and_records_one(report_env, monkey
     # 验收流程自动生成并写入，绑定当前 attempt。
     report = verified["result"]["report"]
     assert report["attempt"] == verified["attempt"]
+    assert report["source"] == "engine"
     assert report["body"].strip()
     assert "自动生成" in report["body"]
 
@@ -268,7 +285,8 @@ def test_deliver_without_report_autogenerates_and_records_one(report_env, monkey
     assert report_events[0]["metadata"]["report_body"] == report["body"]
 
 
-def test_stale_auto_report_is_refreshed_on_reverify(report_env, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True], ids=["stamped", "legacy"])
+def test_stale_auto_report_is_refreshed_on_reverify(report_env, monkeypatch, legacy):
     """自动生成的报告在下次验收时必须按最新观察刷新。
 
     回归：报告只按 attempt 判有效，导致「报告说旧 SHA、任务单说新 SHA」，
@@ -293,7 +311,10 @@ def test_stale_auto_report_is_refreshed_on_reverify(report_env, monkeypatch):
     stale_body = first_body.replace(base, stale_sha)
 
     def make_stale(t: dict) -> None:
-        t["result"]["report"] = {"attempt": t["attempt"], "body": stale_body}
+        report = t["result"]["report"]
+        if legacy:
+            report.pop("source")
+        report["body"] = stale_body
 
     env.store.update(
         task_id,
@@ -306,19 +327,23 @@ def test_stale_auto_report_is_refreshed_on_reverify(report_env, monkeypatch):
     assert cli.main(["--root", str(env.work), "reverify", task_id, "--reason", "重新验收"]) == 0
     assert cli.main(["--root", str(env.work), "deliver", task_id]) == 0
 
-    refreshed = env.store.get(task_id)["result"]["report"]["body"]
+    report = env.store.get(task_id)["result"]["report"]
+    assert report["source"] == "engine"
+    refreshed = report["body"]
     assert refreshed != stale_body, "陈旧报告必须被刷新"
     assert stale_sha not in refreshed, "旧观测 SHA 不应留在本轮报告里"
     assert base in refreshed
 
 
-def test_backend_report_is_not_overwritten_when_still_current(report_env, monkeypatch):
-    """后端提交且与本次验收事实一致的报告，验收流程不得覆盖。"""
+@pytest.mark.parametrize("mentions_observed", [False, True], ids=["other-sha-in-prose", "observed-sha"])
+def test_backend_report_is_not_overwritten_in_current_attempt(report_env, monkeypatch, mentions_observed):
+    """有明确来源的本轮报告不得因为正文提到其他 SHA 而被覆盖。"""
     env = report_env
     task = _task(env)
     task["acceptance"]["report"] = REQUIREMENT
     task_id = env.store.create(task)["id"]
-    body = "# 后端报告\n\n结论与证据见正文，版本 %s。" % task["target"]["base_sha"]
+    referenced_sha = task["target"]["base_sha"] if mentions_observed else "b" * 40
+    body = f"# 后端报告\n\n参考构建 {referenced_sha}；样本断言通过。"
     assert _worker(env, ReportCodex(body, files={}), FakeHost(remotes={"org/api": env.backend})).run_once() == task_id
 
     before = env.store.get(task_id)["result"]["report"]
@@ -332,6 +357,125 @@ def test_backend_report_is_not_overwritten_when_still_current(report_env, monkey
     report_events = [e for e in events if (e.get("metadata") or {}).get("kind") == "acceptance_report"]
     assert len(report_events) == 1
     assert report_events[0]["metadata"]["report_body"] == before["body"]
+
+
+@pytest.mark.parametrize("case", ["missing", "engine", "stale-runner", "unattributed", "force"])
+def test_green_checks_without_current_delivery_evidence_stay_deployed(report_env, monkeypatch, case):
+    env = report_env
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task["require_business_evidence"] = True
+    task["acceptance"]["checks"] = [
+        {"id": "fixture", "type": "test_suite", "repo": "org/web", "name": "fixture-passes", "severity": "blocking"}
+    ]
+    task["attempt"] = 2
+    if case != "force":
+        task["status"] = "delivered"
+        task["result"].update(branch="delivery", head_sha=head)
+    if case in {"engine", "stale-runner", "unattributed"}:
+        report = {"attempt": 2, "body": "Status field passed synthetic checks"}
+        if case == "engine":
+            report["source"] = "engine"
+        elif case == "stale-runner":
+            report.update(attempt=1, source="runner")
+        task["result"]["report"] = report
+
+    tid = env.store.create(task)["id"]
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (head, None))
+    monkeypatch.setattr(cli.notification, "emit_task_completed", lambda *a, **kw: pytest.fail("unexpected completion"))
+    args = SimpleNamespace(task_id=tid, no_push=True, force=case.endswith("force"))
+    outcome = cli.cmd_deliver(args, env.config)
+    assert outcome["result"] == "awaiting_business_evidence", outcome
+    assert outcome["message"] == "自动检查通过，待补证据"
+    assert [c["status"] for c in outcome["checks"]] == ["passed"]
+    current = env.store.get(tid)
+    assert current["status"] == "deployed"
+    assert current["result"]["verification_outcome"] == outcome["result"]
+    assert current["result"]["checks"] == outcome["checks"]
+    assert current["failure"] is None
+    brief = cli._task_brief(current)
+    assert brief["message"] == outcome["message"]
+    if case == "unattributed":
+        assert "source" not in current["result"]["report"]
+    else:
+        assert current["result"]["report"]["source"] == "engine"
+
+    # Re-running (including through force) cannot turn the automatic summary into evidence.
+    assert cli.cmd_deliver(args, env.config)["result"] == "awaiting_business_evidence"
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in env.store.event_dir(tid).glob("*.json")]
+    assert not any(e["type"] == "verification.completed" for e in events)
+
+
+def test_force_does_not_strand_an_unclaimed_evidence_required_task(report_env):
+    env = report_env
+    task = _task(env)
+    task["require_business_evidence"] = True
+    tid = env.store.create(task)["id"]
+    with pytest.raises(ConflictError, match="必须先由交付方认领"):
+        cli.cmd_deliver(SimpleNamespace(task_id=tid, no_push=True, force=True), env.config)
+    assert env.store.get(tid)["status"] == "open"
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["green", "blocking-regression"])
+def test_submit_current_attempt_evidence_and_rerun_checks(report_env, tmp_path, monkeypatch, capsys, fails):
+    env = report_env
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task.update(status="deployed", attempt=2, require_business_evidence=True)
+    task["result"].update(branch="delivery", head_sha=head, verification_outcome="awaiting_business_evidence")
+    task["deployment"].update(status="deployed", target_sha=head, observed_sha=head)
+    task["acceptance"]["checks"] = [{
+        "id": "regression", "type": "test_suite", "repo": "org/web",
+        "name": "fixture-fails" if fails else "fixture-passes", "severity": "blocking",
+    }]
+    tid = env.store.create(task)["id"]
+    evidence_file = tmp_path / "evidence.md"
+    args = ["submit-evidence", tid, "--root", str(env.work), "--from-file", str(evidence_file), "--json", "--no-push"]
+    assert cli.main([*args, "--attempt", "1"]) != 0  # Reject stale attempt before reading the file.
+    evidence_file.write_text("https://example.invalid/fixture?signature=secret", encoding="utf-8")
+    assert cli.main([*args, "--attempt", "2"]) != 0  # A link alone is not evidence.
+    assert "report" not in env.store.get(tid)["result"]
+    evidence_file.write_text(
+        "Fixture: sample order returned the expected status.\n"
+        "Reference: https://example.invalid/fixture?signature=synthetic-not-shared\n"
+        "Authorization: Bearer synthetic-credential", encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert cli.main([*args, "--attempt", "2"]) == 0
+    saved = env.store.get(tid)
+    assert saved["status"] == "deployed"
+    assert "verification_outcome" not in saved["result"]
+    report = saved["result"]["report"]
+    assert report["attempt"] == 2
+    assert report["source"] == "submitted"
+    assert "synthetic-" not in report["body"]
+    assert "returned the expected status" in report["body"]
+    events = [json.loads(p.read_text(encoding="utf-8")) for p in env.store.event_dir(tid).glob("*.json")]
+    assert any(e["type"] == "verification.evidence_submitted" for e in events)
+
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (head, None))
+    outcome = cli.cmd_deliver(SimpleNamespace(task_id=tid, no_push=True), env.config)
+    assert outcome["result"] == ("failed" if fails else "verified"), outcome
+    final = env.store.get(tid)
+    assert "verification_outcome" not in final["result"]
+    assert final["result"]["report"] == report
+    if fails:
+        assert final["failure"]["check_id"] == "regression"
+
+
+@pytest.mark.parametrize("status", ["verified", "frontend_accepted"])
+def test_task_validation_rejects_terminal_evidence_bypass(report_env, status):
+    env = report_env
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task.update(status=status, attempt=2, require_business_evidence=True)
+    task["deployment"].update(status="deployed", target_sha=head, observed_sha=head)
+    task["result"]["report"] = {"attempt": 2, "body": "Real text, wrong source", "source": "engine"}
+    with pytest.raises(SchemaError) as error:
+        schema.validate_task_full(task, env.config)
+    assert any("自动摘要不算证据" in reason for reason in error.value.errors)
+    task["result"]["report"]["source"] = "runner"
+    schema.validate_task_full(task, env.config)
 
 
 def test_current_report_is_redacted_and_readable_from_another_checkout(report_env, tmp_path, capsys):
@@ -366,7 +510,8 @@ def test_current_report_is_redacted_and_readable_from_another_checkout(report_en
     current = env.store.get(task_id)
     assert current["status"] == "awaiting_merge", current.get("failure")
     shared_report = current["result"]["report"]
-    assert set(shared_report) == {"attempt", "body"}
+    assert set(shared_report) == {"attempt", "body", "source"}
+    assert shared_report["source"] == "runner"
     assert type(shared_report["attempt"]) is int
     assert shared_report["attempt"] == current["attempt"] == codex.calls[0]["attempt"] == 3
     assert markdown in shared_report["body"]
@@ -426,7 +571,7 @@ def test_invalid_output_still_saves_current_attempt_report(report_env):
     assert worker.run_once() == task_id
     current = env.store.get(task_id)
     assert current["status"] == "failed"  # 整体输出不合规，仍然失败
-    assert current["result"]["report"] == {"attempt": current["attempt"], "body": body}
+    assert current["result"]["report"] == {"attempt": current["attempt"], "body": body, "source": "runner"}
     # 报告已在交接仓：强制验收不再因「缺少共享验收报告」被拦住（后续部署/版本
     # 检查是否通过由真实检查决定，这里只验证 report gate 放行）。
     try:

@@ -25,20 +25,21 @@ $CTL deliver <id> --json
 `--json` 拿结构化结果。这一个命令内部已经做了：
 
 1. 同步任务仓，读最新 revision；
-2. 若任务要求共享验收报告，先检查当前 attempt 的报告已入共享任务单；缺失时停止。状态不到 `deployed` 时，轮询版本接口；`observed_sha == merge_sha`，或 Git 提交图证明目标是当前 dev 的祖先，均算已部署；
+2. 状态不到 `deployed` 时，轮询版本接口；`observed_sha == merge_sha`，或 Git 提交图证明目标是当前 dev 的祖先，均算已部署；
 3. 部署超时写 `deployment.status=timeout` 和结构化环境异常，**报「部署没完成」，不把任务判成失败**；
 4. 环境 SHA 对不上就延期验收，不跑检查、不写 `verified` 或 `failed`；
 5. 跑 `acceptance.checks`，逐条记真实状态、严重级别、耗时、脱敏输出和结构化失败原因；
 6. 检查严重级别分为 `blocking`（默认）、`repairable`、`warning`：前两者失败会阻断，`warning` 失败只记录警告；
 7. 仅有 DNS、网络、版本探测等可重试环境异常时回到 `deployed`，写 `verification.deferred`，稍后可直接重验；
 8. 验收前后各读一次版本接口；即使两版都包含目标，验收过程中 SHA 发生变化仍延期验收，结果不采信；
-9. 没有阻断失败且环境稳定时写 `verified`；可能是“通过但有警告”。
+9. 没有阻断失败且环境稳定时，通常写 `verified`（可能是“通过但有警告”）。若任务顶层 `require_business_evidence: true`，并且没有当前 attempt 的执行器业务报告或目标侧提交的业务证据，则保留通过的检查结果、状态回到 `deployed`，返回 `awaiting_business_evidence`。这不是失败，也不是验收通过。
 
 ## 怎么回报
 
 按结果分支，原文优先，不要总结成「大概没问题」：
 
-- `verified`：列出检查结果和 `observed_sha`；`warning_count > 0` 时明确写“通过但有警告”，并列出警告的结构化原因。若声明了 `acceptance.report`，先运行 `$CTL report <id>`，按要求核对结论、证据和未验证项；共享正文不完整时不要 `accept`。`/version` 只证明部署版本、不能替代报告。然后按 `contract` 对齐前端调用代码。前端在自己环境验收通过后，运行 `handoffctl accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）把任务标记为 `frontend_accepted` 终态。
+- `verified`：列出检查结果和 `observed_sha`；`warning_count > 0` 时明确写“通过但有警告”，并列出警告的结构化原因。用 `$CTL report <id>` 查阅已有报告；若约定了报告内容，按要求核对结论、证据和未验证项，共享正文不完整时不要 `accept`。`/version` 只证明部署版本、不能替代业务报告。前端验收负责人确认剩余联调及验收通过后，运行 `$CTL accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）标记为 `frontend_accepted`。
+- `awaiting_business_evidence`：报告部署 SHA、检查结果及缺失的业务场景；明确当前为 `deployed`，不能 `accept`。按任务里的数据负责人、授权流程和前端验收负责人/执行人安排补齐脱敏实测证据。目标侧在任务仍为 `deployed` 时运行 `$CTL submit-evidence <id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 是 `$CTL show <id> --json` 显示的当前 attempt（至少为 1）。提交会留审计记录，不会直接推进状态；重新运行 `$CTL deliver <id> --json`。引擎生成的检查摘要、旧轮次报告和来源未知的历史报告不算所需证据。
 - `failed`：贴失败检查的 `id`、`severity`、`category`、期望/实际值、修复建议与脱敏输出，附 `observed_sha`。
 - `verification_deferred`：明确说明这是可重试的环境异常，任务仍为 `deployed`、未判失败，并给出 `remediation`。
 - `deployment_not_ready`：说明目标 SHA 和当前观测 SHA，让用户决定等还是重部；这不是任务失败。

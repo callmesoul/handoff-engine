@@ -1334,6 +1334,8 @@ class PanelService:
             outcome = result.get("result")
             if outcome == "verified":
                 run.logs.append(f"[{_stamp()}] ✓ 自动验收通过，任务已 verified")
+            elif outcome == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
+                run.logs.append(f"[{_stamp()}] {acceptance_report.AWAITING_MESSAGE}")
             else:
                 run.logs.append(
                     f"[{_stamp()}] 自动验收未通过（{outcome}）：{result.get('message') or result.get('summary') or ''}"
@@ -2113,6 +2115,8 @@ class PanelService:
             },
             "failure": None,
         }
+        if "require_business_evidence" in payload:
+            task["require_business_evidence"] = payload["require_business_evidence"]
         return self._shared_store.create(
             task, summary=f"面板创建任务：{title[:60]}", actor=self.PANEL_ACTOR
         )
@@ -2171,6 +2175,11 @@ class PanelService:
             status = task.get("status")
             if status not in ("delivered", "awaiting_merge", "merged", "deployed", "verifying"):
                 continue
+            if (
+                status == "deployed"
+                and (task.get("result") or {}).get("verification_outcome") == acceptance_report.AWAITING_BUSINESS_EVIDENCE
+            ):
+                continue  # 等待交付方补证据，不重复调度自动检查。
             last = cooldown.get(tid)
             if last is not None:
                 try:

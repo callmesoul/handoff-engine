@@ -33,6 +33,7 @@
   button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
   button.danger { color: #fff; background: var(--red); border-color: var(--red); }
   input, select, textarea { width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; }
+  input[type=checkbox] { width: auto; }
   textarea { min-height: 92px; resize: vertical; line-height: 1.55; }
   a { color: var(--accent-2); text-decoration: none; overflow-wrap: anywhere; }
   a:hover { text-decoration: underline; }
@@ -46,6 +47,7 @@
   .state-note { min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--green); vertical-align: middle; }
   .dot.bad { background: var(--red); }
+  .dot.waiting { background: var(--amber); }
 
   main { width: 100%; padding: 16px 18px 56px; }
   .toolbar { display: flex; align-items: center; gap: 9px; margin-bottom: 11px; flex-wrap: wrap; }
@@ -73,6 +75,7 @@
   .st-claimed, .st-in_progress { background: #f5b45522; color: var(--amber); }
   .st-delivered, .st-awaiting_merge { background: #b48cff22; color: var(--purple); }
   .st-merged, .st-deployed, .st-verifying { background: #4fd8e022; color: var(--cyan); }
+  .st-awaiting_business_evidence { background: #f5b45522; color: var(--amber); }
   .st-verified, .st-frontend_accepted { background: #34c98e22; color: var(--green); }
   .st-failed { background: #ff6b6b22; color: var(--red); }
   .pager { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
@@ -245,6 +248,10 @@
         <select id="task-environment"></select>
       </div>
       <div class="form-row">
+        <label><input type="checkbox" id="task-require-business-evidence" aria-describedby="task-business-evidence-hint"> 必须提供业务验收证据</label>
+        <div class="hint" id="task-business-evidence-hint">默认不启用。勾选后，自动检查通过仍需本轮脱敏业务证据，任务才可完成验收。</div>
+      </div>
+      <div class="form-row">
         <label for="task-source-repo">来源项目（必选，必须是前端项目）</label>
         <select id="task-source-repo"></select>
         <div class="hint">任务来源必须是一个真实的前端项目；服务端会读取它的本地 HEAD 作为真实来源提交，不接受全零 SHA。</div>
@@ -300,6 +307,16 @@ const byId = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 })[char]);
+
+const AWAITING_BUSINESS_EVIDENCE = "awaiting_business_evidence";
+const AWAITING_BUSINESS_EVIDENCE_LABEL = "自动检查通过，待补证据";
+const isAwaitingBusinessEvidence = (task) => task.status === "deployed" &&
+  (task.verification_outcome ?? task.result?.verification_outcome) === AWAITING_BUSINESS_EVIDENCE;
+const reportSourceLabels = new Map([
+  ["runner", "执行器提交"],
+  ["submitted", "交付方补交"],
+  ["engine", "引擎自动摘要（不算业务证据）"],
+]);
 
 const knownStatuses = new Set([
   "open", "claimed", "in_progress", "delivered", "awaiting_merge", "merged",
@@ -413,6 +430,8 @@ async function refreshState() {
     const delivery = panelState.deliver;
     if (delivery && !delivery.done) {
       byId("state-health").innerHTML = `<span class="dot"></span>正在验收 ${escapeHtml(delivery.task_id || "")}`;
+    } else if (delivery?.result?.result === AWAITING_BUSINESS_EVIDENCE) {
+      byId("state-health").innerHTML = `<span class="dot waiting"></span>${AWAITING_BUSINESS_EVIDENCE_LABEL} · ${escapeHtml(delivery.task_id || "")}`;
     } else {
       const when = panelState.now ? new Date(panelState.now).toLocaleTimeString() : "刚刚";
       byId("state-health").innerHTML = `<span class="dot"></span>状态已更新 · ${escapeHtml(when)}`;
@@ -500,7 +519,9 @@ function renderTasks() {
     const pr = safeHttpUrl(task.pr_url) ? externalLink(task.pr_url, "PR") : "—";
     const selected = selectedTask && selectedTask.id === task.id ? "selected" : "";
     return `<tr data-task-id="${escapeHtml(task.id)}" class="${selected}">
-      <td><span class="chip ${statusClass(task.status)}">${escapeHtml(task.status || "—")}</span></td>
+      <td>${isAwaitingBusinessEvidence(task)
+        ? `<span class="chip st-awaiting_business_evidence" title="deployed">${AWAITING_BUSINESS_EVIDENCE_LABEL}</span>`
+        : `<span class="chip ${statusClass(task.status)}">${escapeHtml(task.status || "—")}</span>`}</td>
       <td class="task-title">${highlight(task.title || "（无标题）", terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
       <td class="mono"><span class="task-id" data-copy-id="${escapeHtml(task.id)}" title="点击复制">${highlight(task.id, terms)}</span></td>
       <td class="mono" title="${escapeHtml(task.frontend_repo || "")}">${highlight(shortRepo(task.frontend_repo), terms)}</td>
@@ -606,8 +627,11 @@ function renderDrawer() {
   const canCancel = task.status === "failed";
 
   byId("drawer-title").textContent = task.title || task.id;
-  byId("drawer-status").textContent = task.status || "—";
-  byId("drawer-status").className = `chip ${statusClass(task.status)}`;
+  const status = byId("drawer-status");
+  const awaitingEvidence = isAwaitingBusinessEvidence(task);
+  status.textContent = awaitingEvidence ? AWAITING_BUSINESS_EVIDENCE_LABEL : task.status || "—";
+  status.className = `chip ${awaitingEvidence ? "st-awaiting_business_evidence" : statusClass(task.status)}`;
+  status.title = awaitingEvidence ? task.status : "";
 
   const sections = [];
   sections.push(`<section class="section"><h3>概况</h3><div class="kv">
@@ -636,7 +660,10 @@ function renderDrawer() {
   const report = result.report?.attempt === task.attempt ? result.report : null;
   if (acceptance.report || report) {
     const instructions = acceptance.report ? `<div class="action-note">要求：${escapeHtml(acceptance.report)}</div>` : "";
-    sections.push(`<section class="section"><h3>共享验收报告</h3>${instructions}<div class="pre">${escapeHtml(report?.body || "本轮尚未交付报告")}</div></section>`);
+    const provenance = report?.body
+      ? `<div class="action-note">来源：${reportSourceLabels.get(report.source) ?? "来源未标记"}</div>`
+      : "";
+    sections.push(`<section class="section"><h3>共享验收报告</h3>${instructions}${provenance}<div class="pre">${escapeHtml(report?.body || "本轮尚未交付报告")}</div></section>`);
   }
 
   const requiredSecrets = Array.isArray(task.required_secrets) ? task.required_secrets : [];
@@ -661,7 +688,9 @@ function renderDrawer() {
     const notes = [];
     if (canDeliver) {
       buttons.push('<button class="primary" id="deliver-button">拉取交付并验收</button>');
-      notes.push("验收仅适用于 merged / deployed / verifying");
+      notes.push(awaitingEvidence
+        ? "用 <code>handoffctl submit-evidence</code> 提交本轮脱敏证据，再重新验收"
+        : "验收仅适用于 merged / deployed / verifying");
     }
     if (canAccept) {
       buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
@@ -857,6 +886,7 @@ function openNewTask() {
   byId("task-report").value = "";
   byId("task-out-of-scope").value = "";
   byId("task-source-sha").value = "";
+  byId("task-require-business-evidence").checked = false;
   renderBaseRefs();
   renderScopeProfiles();
   byId("new-task-overlay").classList.add("show");
@@ -910,6 +940,7 @@ async function submitNewTask() {
     scope_profile: byId("task-scope-profile").value,
     out_of_scope: byId("task-out-of-scope").value,
     environment: byId("task-environment").value,
+    require_business_evidence: byId("task-require-business-evidence").checked,
     source_repo: byId("task-source-repo").value,
     source_sha: byId("task-source-sha").value.trim()
   };

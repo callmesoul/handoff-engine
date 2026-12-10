@@ -36,6 +36,15 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 - 哪个接口、什么方法、请求/响应长什么样
 - 已知的边界情况（空值、历史数据、权限）
 - 怎么算做完（能写成结构化检查吗）
+- 需要 dev 真实场景联调时，测试数据由谁负责、如何获授权、谁负责前端验收、具体由谁执行
+
+### dev 联调安排
+
+在 `requirement` 写清以下安排，发单前与相关人员确认；不增设自造的任务字段：
+
+- **数据负责人**：谁准备、重置并维护 dev 联调数据；注明环境、非敏感数据别名和必要前置条件。
+- **授权流程**：向谁、通过哪个批准渠道申请何种最小权限，获批后如何通过团队密钥管理或本机 secret 配置取用。任务单、契约、附件、报告和日志中只允许非敏感引用；禁止记录 token、Cookie、签名 URL 或原始业务数据。
+- **前端验收负责人及执行人**：谁负责复核及确认前端验收、谁实际执行哪些场景；可以是同一人，但两项都要写清。
 
 ### 创建前的验收环境预检
 
@@ -55,8 +64,8 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
    - `repo_script`：`repo` + `name`（必须已在 `config/checks.yaml` 登记）
    - `test_suite`：`repo` + `name`（同上）
 
-   不要写 shell 字符串，schema 会拒绝。调查任务不必凑检查项；`/version` 不是调查证据。
-3. **acceptance.report**：新前端→后端任务默认要求共享验收报告。调查、复盘或需人工核对证据的任务，请逐条写明需回答的问题、证据与限制。不能只将报告留在后端私有仓；交付后用 `$CTL report <id>` 阅读。不要把凭据、原始日志或个人数据放进交接仓。
+   可自动化的业务回归应由项目维护者在业务仓落实并审核，在交接仓 `config/checks.yaml` 的 `repo_scripts` 或 `test_suites` 中登记，任务在 `acceptance.checks` 按对应类型和 `repo` / `name` 引用并显式设 `severity: "blocking"`。不要写任意 shell 或虚构登记项；调查任务不必凑检查项，`/version` 不是业务证据。
+3. **`require_business_evidence` / `acceptance.report`**：确需业务实测证据才能关闭结构化验收时，在草稿顶层显式写 `"require_business_evidence": true`（可选布尔值，缺省为 `false`），并在 `acceptance.report` 写明场景、预期、应提交的脱敏证据和未覆盖项。报告应注明本轮 attempt、验收环境及观测版本；不要只留在业务私有仓，也不要把凭据、签名 URL、原始日志或个人数据放进交接仓。用 `$CTL report <id>` 阅读。自动检查通过但证据待补时，结果为 `awaiting_business_evidence`、状态仍为 `deployed`；按 [deliver 指引](../deliver/SKILL.md) 补证并重跑，不要报验收已通过。
 4. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
 5. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。
 
@@ -130,7 +139,8 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 
 ## 后端跑完之后
 
-- 配置了双向通知时，任务进入 `verified` 或 `failed` 后，前端 `frontend-listener` 会把消息排回创建任务的原会话。收到该消息后必须先 `$CTL show <id> --json` 拉取并核对通知里的 revision/store commit；`verified` 才转入当前前端仓的契约对齐和 dev 联调，`failed` 则报告 failure/checks，不得直接开始联调。前端验收通过后执行 `$CTL accept <id> --reason '前端验收通过'`，把任务标记为 `frontend_accepted`（前端已验收）终态。
+- 若 `deliver` 返回 `awaiting_business_evidence`，按建单时确认的数据和授权安排，由指定执行人完成 dev 联调并提供脱敏实测结果，交目标侧提交。不要把仍为 `deployed` 的任务当作 `verified`，也不要先执行 `accept`。
+- 配置了双向通知时，任务进入 `verified` 或 `failed` 后，前端 `frontend-listener` 会把消息排回创建任务的原会话。收到该消息后必须先 `$CTL show <id> --json` 拉取并核对通知里的 revision/store commit；`verified` 后按契约完成剩余联调和前端验收，`failed` 则报告 failure/checks，不得当作可验收交付。前端验收负责人确认通过后执行 `$CTL accept <id> --reason '前端验收通过'`，把任务标记为 `frontend_accepted`（前端已验收）终态。
 - 没有自动登记或要纠正映射时，用 `$CTL register-session <id> --thread <thread-id> --workspace <前端仓>`；DSH 会话再加 `--executor dsh`（通常能从 `session-` 前缀自动推断）；不要直接改 SQLite。
 - 想知道后端 Codex 会话在哪：`$CTL session <id>`，里面有 thread id、worktree、`codex resume` 命令。
 - 想把一句话推回某个还在运行的 Codex 会话：`$CTL notify --thread <id> --message "..."`（需要同一台机器的 app-server）。`notify` 只支持 Codex；DSH 会话的回推走 `dsh-handoff-bridge` 插件，由 `frontend-listener` 自动完成，没有手敲命令。桥接地址由插件自己公布到 `$DSH_HOME/handoff-bridge.json`，**不要手写 `notifications.dsh_bridge_url`**——DSH 端口每次重启都变，写死会失效。回推不工作时先跑 `$CTL doctor --role frontend`，看 `dsh:bridge` / `dsh:bridge-token` / `dsh:bridge-live` 三条。

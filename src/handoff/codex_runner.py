@@ -278,6 +278,8 @@ def build_prompt(task: dict, worktree: str | Path, contract_text: str | None = N
             checks.append(f"  - {kind} {check.get('repo')}:{check.get('name')}")
     checks_text = "\n".join(checks) or "  - （无）"
     report_requirement = task["acceptance"].get("report")
+    if not report_requirement and task.get("require_business_evidence") is True:
+        report_requirement = "写明本轮实际业务验证的输入、预期、观测结果、适用版本及未验证项。"
     report_text = (
         f"本任务必须提供共享报告，要求：{report_requirement}"
         if report_requirement else "若需求包含调查结论、复盘或验收报告，也要提供共享报告；否则填 null。"

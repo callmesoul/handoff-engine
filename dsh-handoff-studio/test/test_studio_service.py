@@ -66,6 +66,20 @@ def service(store_root: Path, monkeypatch, tmp_path):
     return studio.StudioService(store_root, config)
 
 
+def test_task_list_brief_preserves_pending_evidence_without_changing_status():
+    task = {
+        "id": "ho-x",
+        "status": "deployed",
+        "require_business_evidence": True,
+        "result": {"verification_outcome": "awaiting_business_evidence"},
+    }
+    service = object.__new__(studio.StudioService)
+    brief = service._brief(task)
+    assert brief["status"] == "deployed"
+    assert brief["verification_outcome"] == "awaiting_business_evidence"
+    assert service._brief({"id": "ho-legacy", "status": "verified"})["verification_outcome"] is None
+
+
 def test_studio_uses_its_own_state_file(service):
     """不能与原面板共用 panel-state.json：那边的 auto.executor 是 codex。"""
     assert service.state_path.name == "studio-state.json"
@@ -1208,6 +1222,45 @@ def test_force_deliver_normalizes_merged_pr_before_the_real_pipeline(monkeypatch
     assert svc._store_obj.updates[0]["metadata"]["to_status"] == "merged"
 
 
+def test_force_deliver_rejects_evidence_required_before_first_attempt(monkeypatch):
+    task = {
+        "id": "ho-x",
+        "status": "open",
+        "revision": 1,
+        "attempt": 0,
+        "require_business_evidence": True,
+        "result": {"merge_sha": "c" * 40},
+    }
+    _stub_base_deliver(monkeypatch)
+    service = _force_service(task)
+    with pytest.raises(panel_service.ConflictError, match="必须先由交付方认领"):
+        service.deliver(task["id"], force=True)
+    assert service._store_obj.task == task
+    assert service._store_obj.updates == []
+    assert service.base_calls == []
+
+
+def test_force_deliver_leaves_pending_evidence_to_core(monkeypatch):
+    task = {
+        "id": "ho-x",
+        "status": "deployed",
+        "revision": 3,
+        "attempt": 1,
+        "require_business_evidence": True,
+        "result": {"verification_outcome": "awaiting_business_evidence"},
+    }
+    service = _force_service(task)
+
+    def base_deliver(self, task_id, force=False):
+        assert force is True
+        assert self._store_obj.peek(task_id) == task
+        return {"done": True, "result": {"result": "awaiting_business_evidence"}}
+
+    monkeypatch.setattr(panel_service.PanelService, "deliver", base_deliver)
+    assert service.deliver(task["id"], force=True)["result"]["result"] == "awaiting_business_evidence"
+    assert service._store_obj.updates == []
+
+
 def test_force_deliver_normalizes_failed_with_head_sha_to_delivered(monkeypatch):
     """没有 merge_sha 但有可部署 head_sha 的任务归一到 delivered，而不是 merged。
 
@@ -1387,7 +1440,7 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
 
     假 store 不校验，所以以前那个「open 任务一律变 merged」的测试反而把 bug 钉成了
     预期。覆盖：有 merge_sha → merged；只有 head_sha → delivered；无交付物 → 不动
-    状态（交给 cmd_deliver 的 force-no-target 分支）；缺共享报告 → 拒绝写入。
+    状态（交给 cmd_deliver 的 force-no-target 分支）；仅有旧版共享报告说明 → 仍可归一。
     """
     from handoff import ids
 
@@ -1430,10 +1483,9 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
             result={"merge_sha": "c" * 40},
             acceptance={"environment": "dev", "checks": [], "report": "说明排查结论"},
         ))
-        with pytest.raises(studio.ConflictError, match="共享验收报告"):
-            service._force_to_deliverable(report_id)
-        assert store.peek(report_id)["status"] == "failed"
-        assert store.peek(report_id)["revision"] == 1
+        service._force_to_deliverable(report_id)
+        assert store.peek(report_id)["status"] == "merged"
+        assert store.peek(report_id)["revision"] == 2
     finally:
         service.shutdown()
 

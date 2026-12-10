@@ -75,7 +75,7 @@ failed → claimed（attempt + 1）
 - `delivered` 只表示分支已推送且 PR 已创建。
 - `merged` 只表示 PR 平台确认已经合入，并已得到 `merge_sha`。
 - `deployed` 只表示环境版本已经对齐。
-- `verified` 只表示所有验收检查通过。
+- `verified` 表示结构化验收没有阻断失败，且满足任务启用的业务证据门禁；不代表前端已验收。
 
 #### 5. prompt 引用的任务单定义并不存在
 
@@ -484,7 +484,7 @@ Codex 返回成功后，worker 按以下顺序检查：
 4. 在隔离 verifier 中逐条执行结构化检查；每项记录开始时间、持续时间、退出码和截断后的脱敏输出。
 5. 检查之间可按声明并行，但同一有状态测试组必须串行。
 6. 验收结束时再次读取版本接口；若 SHA 变化，结果标记为环境漂移，不自动写 `verified`。
-7. 全部通过且版本未漂移时转为 `verified`。
+7. 版本未漂移且没有阻断失败时，若顶层 `require_business_evidence: true` 且缺少当前 attempt 的合格业务证据，保留检查结果，返回 `awaiting_business_evidence` 并留在 `deployed`；否则转为 `verified`。证据来源及补交流程见 [交接协议](HANDOFF-SPEC.md#dev-联调和业务证据门禁)。
 8. 失败时写 `failure.stage=verification`、失败检查 ID 和 observed SHA；不要自动修改后端或前端业务代码。
 
 完成标准：验收报告可以回答“检查了什么、在哪个 URL、对应哪个 SHA、何时检查、输出是什么”。

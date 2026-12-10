@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ..acceptance_report import AWAITING_BUSINESS_EVIDENCE
 from ..errors import ConflictError, HandoffError, TaskNotFound
 from .service import PanelService
 
@@ -415,7 +416,7 @@ def _brief(task: dict, frontend: dict[str, dict] | None = None) -> dict:
     claim = task.get("claim") or {}
     source = task.get("source") or {}
     session = (frontend or {}).get(task["id"]) or {}
-    return {
+    brief = {
         "id": task["id"],
         "title": task.get("title", ""),
         "status": task["status"],
@@ -433,3 +434,6 @@ def _brief(task: dict, frontend: dict[str, dict] | None = None) -> dict:
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
     }
+    if task["status"] == "deployed" and result.get("verification_outcome") == AWAITING_BUSINESS_EVIDENCE:
+        brief["verification_outcome"] = AWAITING_BUSINESS_EVIDENCE
+    return brief
