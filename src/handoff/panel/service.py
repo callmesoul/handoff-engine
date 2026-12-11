@@ -2566,7 +2566,19 @@ class PanelService:
 
             # 1) 断在合并前：有 PR 走自动合并；目录模式（无 PR）没有合并环节，直接部署验收
             if status in ("delivered", "awaiting_merge"):
-                pr_number = (task.get("result") or {}).get("pr_number")
+                result = task.get("result") or {}
+                pr_number = result.get("pr_number")
+                # 「有分支、有已推送提交、却没有 pr_number」不是目录模式，而是交付事实
+                # 缺了一块（典型：执行器中途失败，人补了提交推送和 PR，但回填时只写了
+                # head_sha/branch）。此时按目录模式走会去要 result.worktree 并报
+                # 「任务没有可用的工作目录，无法重新推送」——把一个已经有 PR 的任务
+                # 卡死在 delivered。这里直接说明缺的是什么，人能一步补上。
+                if not pr_number and result.get("branch") and result.get("head_sha") and not result.get("worktree"):
+                    raise ExecutionError(
+                        "任务有已推送分支却没有 PR 记录（result.pr_number 为空），"
+                        "恢复推进无法判断该合并还是直接部署。请先回填 PR："
+                        f"handoffctl record-result {task_id} --pr <PR 链接>"
+                    )
                 if pr_number:
                     if not self._advance_merge(task_id, pr_number, steps):
                         self._advance.update(
@@ -2582,7 +2594,7 @@ class PanelService:
                     # 已经写在 deployment.target_sha 里；它没有东西可推，也不能因为
                     # head_sha 为空就判死，否则这类任务永远推进不下去。
                     no_change_target = (task.get("deployment") or {}).get("target_sha")
-                    if not (task.get("result") or {}).get("head_sha"):
+                    if not result.get("head_sha"):
                         if not no_change_target:
                             raise ExecutionError(
                                 "任务缺少 head_sha（改动尚未提交），无法部署验收；请先在工作目录提交改动"

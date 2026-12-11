@@ -9,6 +9,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -606,8 +607,15 @@ def cmd_record_result(args, config: Config) -> dict:
     head_sha = (args.head_sha or "").strip()
     if head_sha and (len(head_sha) != 40 or any(c not in "0123456789abcdef" for c in head_sha.lower())):
         raise SchemaError(f"--head-sha 必须是 40 位十六进制提交，得到 {head_sha!r}")
-    if not head_sha and not args.branch:
-        raise SchemaError("至少要给 --head-sha 或 --branch")
+    pr_url = (getattr(args, "pr", None) or "").strip()
+    pr_number = None
+    if pr_url:
+        match = re.search(r"/pull/(\d+)", pr_url)
+        if not match:
+            raise SchemaError(f"--pr 必须是 PR 链接（形如 https://github.com/o/r/pull/58），得到 {pr_url!r}")
+        pr_number = int(match.group(1))
+    if not head_sha and not args.branch and not pr_url:
+        raise SchemaError("至少要给 --head-sha、--branch 或 --pr")
 
     status = task["status"]
     allowed = ("delivered", "awaiting_merge", "merged", "deployed", "verifying", "failed")
@@ -622,6 +630,11 @@ def cmd_record_result(args, config: Config) -> dict:
             result["head_sha"] = head_sha
         if args.branch:
             result["branch"] = args.branch.strip()
+        if pr_url:
+            # pr_number 是「恢复推进」判断走合并还是目录模式的唯一依据，
+            # 只写 pr_url 不写它等于没写。
+            result["pr_url"] = pr_url
+            result["pr_number"] = pr_number
         notes = clean(args.note or "", 3600)
         if notes:
             result["notes"] = notes
@@ -636,9 +649,12 @@ def cmd_record_result(args, config: Config) -> dict:
         # 没必要为它新增一个 schema 枚举值去扩大契约面。
         event_type="audit.correction_recorded",
         summary=args.reason
-        or f"回填交付结果：head_sha={head_sha[:12] or '-'} branch={args.branch or '-'}",
+        or (
+            f"回填交付结果：head_sha={head_sha[:12] or '-'} "
+            f"branch={args.branch or '-'} pr={pr_number or '-'}"
+        ),
         actor=Actor("user", args.actor or "cli"),
-        metadata={"head_sha": head_sha, "branch": args.branch},
+        metadata={"head_sha": head_sha, "branch": args.branch, "pr_url": pr_url},
     )
     return {
         "id": updated["id"],
@@ -647,6 +663,8 @@ def cmd_record_result(args, config: Config) -> dict:
         "result": {
             "branch": (updated.get("result") or {}).get("branch"),
             "head_sha": (updated.get("result") or {}).get("head_sha"),
+            "pr_url": (updated.get("result") or {}).get("pr_url"),
+            "pr_number": (updated.get("result") or {}).get("pr_number"),
         },
     }
 
@@ -1148,8 +1166,14 @@ def cmd_deliver(args, config: Config) -> dict:
         contains_target, relation_error = (True, None) if observed == proven_observed else contains(target_sha, observed)
     if contains_target and task["status"] == "verified":
         require_snapshot(store.get(task_id), task)
-        if acceptance_report.needs_business_evidence(task):
-            raise ConflictError("已验收快照缺少本轮业务证据，请先运行 reverify")
+        # 已 verified 的快照也要按内容复核：历史上有过「报告没拿到观测却判通过」
+        # 的单子，重新 deliver 时不能因为状态已经是 verified 就放行。
+        if acceptance_report.lacks_observed_evidence(task):
+            raise ConflictError(
+                "已验收快照缺少本轮业务证据（"
+                + acceptance_report.missing_evidence_reason(task)
+                + "），请先运行 reverify"
+            )
         return {
             "id": task_id, "result": "already_verified", "checks": task["result"]["checks"],
             "target_sha": target_sha, "observed_sha": observed,
@@ -1413,8 +1437,11 @@ def cmd_deliver(args, config: Config) -> dict:
             "failure": failure,
         }
 
-    if acceptance_report.needs_business_evidence(task):
+    if acceptance_report.lacks_observed_evidence(task):
         waiting = acceptance_report.AWAITING_BUSINESS_EVIDENCE
+        # 说清楚**为什么**还缺：光是「待补证据」会让人以为是没交报告，
+        # 而真实情况往往是交了、但自述没拿到真实观测。
+        reason = acceptance_report.missing_evidence_reason(task)
 
         def await_evidence(t: dict) -> None:
             mutate(t)
@@ -1424,13 +1451,17 @@ def cmd_deliver(args, config: Config) -> dict:
         store.transition(
             task_id, "deployed", expected_revision=base_revision, mutate=await_evidence,
             event_type="verification.deferred", summary=acceptance_report.AWAITING_MESSAGE,
-            metadata={"outcome": waiting, "observed_sha": observed, "warning_count": len(warnings)},
+            metadata={"outcome": waiting, "observed_sha": observed,
+                      "warning_count": len(warnings), "evidence_gap": reason},
         )
         return {
             "id": task_id, "result": waiting, "status": "deployed",
             "summary": check_summary, "checks": checks, "warning_count": len(warnings),
             "target_sha": target_sha, "observed_sha": observed,
+            # message 保持既有文案（前端与测试都按它判断），原因另放 evidence_gap：
+            # 改掉 message 会让既有对接方「看不出这是什么状态」。
             "message": acceptance_report.AWAITING_MESSAGE,
+            "evidence_gap": reason,
         }
 
     written = store._write(
@@ -2017,6 +2048,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--head-sha", help="已推送的提交（40 位十六进制）")
     p.add_argument("--branch", help="提交所在分支（如 develop）")
+    p.add_argument(
+        "--pr",
+        help=(
+            "已创建的 PR 链接。人工补齐交付（例如执行器中途失败、由人提交推送建 PR）时"
+            "必须给：恢复推进靠 result.pr_number 区分「PR 模式」与「目录模式」，"
+            "缺了它会把有分支有提交的 PR 任务当成目录模式，进而索要 result.worktree 并报"
+            "「任务没有可用的工作目录」。"
+        ),
+    )
     p.add_argument("--note", help="写进 result.notes 的说明")
     p.add_argument("--reason", help="事件摘要")
     p.add_argument("--expected-revision", type=int)

@@ -334,7 +334,75 @@ def test_a_rejected_fallback_chain_leaves_the_old_one_intact(service):
     assert service.state()["auto"]["fallback_models"] == [{"provider": None, "model": "m1", "effort": None}]
 
 
-def test_fallback_chain_drops_models_that_left_the_catalog(service):
+def test_auto_mode_keeps_the_provider_of_its_model(service):
+    """`auto.provider` 必须能存下来：父类白名单不认识它，不自己兜底就会被丢掉。
+
+    丢掉之后的后果不是「少一个字段」，而是自动派单只带 model、没有 provider，
+    同名多路由时每一单都会撞上「不属于 provider」。
+    """
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    state = service.set_mode(
+        {
+            "mode": "auto",
+            "auto": {"executor": "dsh", "model": "gpt-6.1-terra", "provider": "openai-codex"},
+        }
+    )
+    assert state["auto"]["provider"] == "openai-codex"
+
+    # 清空也要能落库：改成 null 表示「不指定，交宿主按 model 路由」
+    cleared = service.set_mode({"mode": "auto", "auto": {"provider": ""}})
+    assert cleared["auto"]["provider"] is None
+
+
+def test_auto_mode_provider_survives_a_restart(store_root, monkeypatch):
+    monkeypatch.setenv("HANDOFF_STUDIO_URL", "http://127.0.0.1:59999/handoff-studio")
+    config = Config.load(store_root)
+    first = studio.StudioService(store_root, config)
+    first.remember_catalog(CATALOG_SHARED_MODEL)
+    first.set_mode(
+        {
+            "mode": "auto",
+            "auto": {"executor": "dsh", "model": "gpt-6.1-terra", "provider": "workbuddy-global"},
+        }
+    )
+
+    second = studio.StudioService(store_root, config)
+    # 父类只合并它认识的 auto 键，studio 必须自己把它读回来
+    assert second.state()["auto"]["provider"] == "workbuddy-global"
+
+
+def test_auto_dispatch_of_a_shared_model_does_not_fail_the_run(service):
+    """自动派单只传 model：同名多路由时不能整单判死，也不能留空 provider。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    runner = service._build_runner("dsh", model="gpt-6.1-terra", effort=None)
+    assert runner.model == "gpt-6.1-terra"
+    assert runner.provider, "自动派单也必须落成一条具体路由"
+
+    # 但目录里根本没有的模型仍要明确失败，不能静默跑一个不存在的名字
+    with pytest.raises(Exception):
+        service.run_task("ho-test", executor="dsh", model="no-such-model")
+
+
+def test_fallback_chain_never_carries_an_empty_provider(service):
+    """候选链里的空 provider 会在「主模型刚失败、最需要接上」的时候炸掉。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    service.set_mode(
+        {
+            "mode": "auto",
+            "auto": {
+                "executor": "dsh",
+                "model": "deepseek-v4.1-flash",
+                # 同名多路由且没指定：保存时允许，构造链时必须补成具体路由
+                "fallback_models": [{"model": "gpt-6.1-terra"}],
+            },
+        }
+    )
+    chain = service._fallback_chain()
+    assert [item["model"] for item in chain] == ["gpt-6.1-terra"]
+    assert chain[0]["provider"], "a fallback entry must resolve to a concrete provider"
+
+
+
     service.remember_catalog(CATALOG)
     service.set_mode(
         {
@@ -485,6 +553,100 @@ def test_an_unknown_model_keeps_the_effort(service):
     service._pending.provider = "p9"
     runner = service._build_runner("dsh", model="not-in-catalog", effort="high")
     assert runner.effort == "high"
+
+
+#: 复刻真机目录里 `gpt-6.1-terra` 的处境：它在 openai-codex 与 workbuddy-global
+#: 下都存在，唯独不在 workbuddy 下。选它时若还带着上一个模型留下的
+#: provider=workbuddy，旧逻辑就报「不属于 provider」并把人挡回去。
+CATALOG_SHARED_MODEL = {
+    "groups": [
+        {
+            "id": "workbuddy",
+            "name": "WorkBuddy",
+            "models": [
+                {"id": "deepseek-v4.1-flash", "reasoning": {"efforts": [{"id": "high"}]}},
+            ],
+        },
+        {
+            "id": "openai-codex",
+            "name": "ChatGPT subscription",
+            "models": [
+                {"id": "gpt-6.1-terra", "reasoning": {"efforts": [{"id": "low"}, {"id": "high"}]}},
+            ],
+        },
+        {
+            "id": "workbuddy-global",
+            "name": "WorkBuddy Global",
+            "models": [
+                {"id": "gpt-6.1-terra", "reasoning": {"efforts": [{"id": "max"}]}},
+            ],
+        },
+    ]
+}
+
+
+def test_a_model_shared_by_several_providers_can_be_dispatched(service):
+    """真机 bug：gpt-6.1-terra + workbuddy 被整单拒掉，而它其实跑得通。
+
+    同名模型挂在多个 provider 下时，旧逻辑既纠正不了也拒绝，于是「目录里明明
+    选得到」的模型永远派不出去。正确做法是**明确选中的那条路由**能直接用。
+    """
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+
+    runner = service._build_runner("dsh", model="gpt-6.1-terra", effort=None)
+    assert runner.model == "gpt-6.1-terra"
+    # 没给 provider 时也不能留空：宿主的 AgentModel.current() 是
+    # `provider && model ? ... : undefined`，provider 为空第一条 turn 就抛
+    # 「agent ... has no provider/model」。按目录顺序挑第一条可用路由。
+    assert runner.provider == "openai-codex"
+
+    # 面板带上 provider 后必须原样落到 runner 上，这是能跑通的那条路
+    service._pending.provider = "openai-codex"
+    picked = service._build_runner("dsh", model="gpt-6.1-terra", effort="low")
+    assert picked.model == "gpt-6.1-terra"
+    assert picked.provider == "openai-codex"
+    # 档位按选中那条路由声明的那组校验：openai-codex 声明了 low
+    assert picked.effort == "low"
+
+
+def test_dispatch_never_leaves_the_provider_empty(service):
+    """带 model 派单时 provider 必须非空，否则宿主整单在开工前就死了。
+
+    这是「agent ... has no provider/model: set AgentOptions.provider and
+    AgentOptions.model」的直接成因：空 provider 不是「跟随配置」，是必炸。
+    """
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    for given in (None, "workbuddy", "openai-codex", "workbuddy-global", "p-不存在"):
+        model, provider, _effort = service._dispatch_target("gpt-6.1-terra", given, None)
+        assert model == "gpt-6.1-terra"
+        assert provider, f"provider must never be empty (given {given!r})"
+        assert provider in ("openai-codex", "workbuddy-global")
+
+
+def test_efforts_follow_the_provider_that_actually_serves_the_model(service):
+    """同一个模型在两条路由下档位不同，档位候选必须按选中的那条取。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    assert service._efforts_for("gpt-6.1-terra", "openai-codex") == ["low", "high"]
+    assert service._efforts_for("gpt-6.1-terra", "workbuddy-global") == ["max"]
+
+
+def test_a_genuinely_unknown_provider_is_still_rejected(service):
+    """纠正只对「模型确实在别处」生效；目录里根本没有的模型仍要明确拒绝。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    with pytest.raises(Exception) as exc:
+        service.run_task("ho-test", executor="dsh", model="no-such-model", provider="workbuddy")
+    assert "不在当前可用模型目录里" in str(exc.value)
+
+
+def test_run_options_reports_the_provider_of_the_saved_model(service):
+    """弹窗要能把已保存的选择还原成 `provider/model` 键，少了 provider 就对不上。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    service.select_model({"provider": "openai-codex", "model": "gpt-6.1-terra"})
+    dsh = service.run_options()["executors"][0]
+    assert dsh["selected_model"] == "gpt-6.1-terra"
+    assert dsh["selected_provider"] == "openai-codex"
+    # 档位候选来自 openai-codex 那一行，而不是 workbuddy-global 的 max
+    assert dsh["efforts"] == ["low", "high"]
 
 
 def test_fallback_chain_is_deduped(service):
