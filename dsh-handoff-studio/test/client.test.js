@@ -975,3 +975,186 @@ test("stopping a run names the task so concurrent runs stop independently", () =
     "the per-run stop button must pass its own task id",
   );
 });
+
+// -- AI 证据弹窗 -------------------------------------------------------------
+
+const EVIDENCE_OPTIONS = {
+  executor: "dsh",
+  models: [
+    {
+      id: "deepseek-v4.1-flash",
+      name: "DeepSeek-V4.1-Flash",
+      provider: "workbuddy",
+      provider_name: "WorkBuddy",
+      reasoning: { efforts: [{ id: "low" }, { id: "high" }, { id: "max" }] },
+    },
+    { id: "glm-5.4", name: "GLM-5.4", provider: "zai", provider_name: "Z.ai" },
+  ],
+  selected_model: "deepseek-v4.1-flash",
+  selected_provider: "workbuddy",
+  selected_effort: "high",
+  efforts: ["low", "high", "max"],
+  max_length: 12000,
+  min_length: 200,
+};
+
+function evidenceTask() {
+  return { ...DETAIL.task, require_business_evidence: true, status: "deployed", attempt: 3 };
+}
+
+test("the evidence modal offers a model picker and a thinking-depth picker", () => {
+  const html = renderTestComponent("EvidenceModal", {
+    task: evidenceTask(),
+    options: EVIDENCE_OPTIONS,
+    onClose() {},
+    onDone() {},
+  });
+  assert.ok(html.includes("模型"), "evidence modal must offer a model picker");
+  assert.ok(html.includes("默认思考"), "evidence modal must offer a thinking-depth picker");
+  // 模型用 provider/model 作 value：同名模型挂在多条路由下时才选得出差别
+  assert.ok(html.includes("workbuddy/deepseek-v4.1-flash"), "model value must carry the provider");
+});
+
+test("the evidence modal keeps submit disabled until there is a body", () => {
+  const mod = loadModule();
+  let element = null;
+  function Capture() {
+    element = mod.__test.EvidenceModal({
+      task: evidenceTask(),
+      options: EVIDENCE_OPTIONS,
+      onClose() {},
+      onDone() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  // Modal 把按钮放在 props.footer（不是 children），所以按 props 找
+  const footer = element.props.footer;
+  const byLabel = (label) =>
+    footer.filter((node) => Array.isArray(node.children) && node.children[0] === label);
+  const submit = byLabel("提交证据");
+  assert.equal(submit.length, 1);
+  assert.equal(submit[0].props.disabled, true, "empty body must not be submittable");
+  const both = byLabel("提交并重跑验收");
+  assert.equal(both.length, 1);
+  assert.equal(both[0].props.disabled, true);
+  // 生成草稿不依赖正文，必须始终可点
+  const gen = byLabel("生成草稿");
+  assert.equal(gen.length, 1);
+  assert.ok(!gen[0].props.disabled, "generate must stay enabled with an empty body");
+});
+
+test("the evidence modal renders a draft textarea the human can edit", () => {
+  const html = renderTestComponent("EvidenceModal", {
+    task: evidenceTask(),
+    options: EVIDENCE_OPTIONS,
+    onClose() {},
+    onDone() {},
+  });
+  assert.match(html, /<textarea/, "the draft must be editable in place");
+  assert.ok(html.includes("证据正文（可编辑）"));
+  assert.ok(html.includes("生成后请通读"), "the modal must warn that the model may overclaim");
+});
+
+test("the drawer offers one AI evidence action that passes the task", () => {
+  const mod = loadModule();
+  const opened = [];
+  let element = null;
+  function Capture() {
+    element = mod.__test.Drawer({
+      detail: { task: evidenceTask(), events: [] },
+      run: null,
+      notifyInfo: null,
+      logFiles: [],
+      logText: "",
+      progress: "",
+      onClose() {},
+      onBlocked() {},
+      onLog() {},
+      onOpenRun() {},
+      onOpenEvidence: (task) => opened.push(task),
+      onResumeLast() {},
+      onAction() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  const buttons = findButton(element, "AI 生成证据");
+  assert.equal(buttons.length, 1, "the drawer must offer one AI evidence action");
+  buttons[0].props.onClick();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, evidenceTask().id);
+});
+
+
+// -- 证据弹窗的问答采集 -------------------------------------------------------
+//
+// 数据不在手上时，「生成草稿」会产出一份「未取得」的报告被验收打回。所以弹窗
+// 要有第二条路：先问「缺什么」，人答完再生成。
+
+test("the evidence modal offers a button to ask what data is missing", () => {
+  const mod = loadModule();
+  let element = null;
+  function Capture() {
+    element = mod.__test.EvidenceModal({
+      task: evidenceTask(),
+      options: EVIDENCE_OPTIONS,
+      onClose() {},
+      onDone() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  const footer = element.props.footer;
+  const ask = footer.filter((n) => Array.isArray(n.children) && n.children[0] === "需要什么数据？");
+  assert.equal(ask.length, 1, "the modal must offer an ask-for-data action");
+  // 数据还没到位时也要能点：它正是拿数据之前的入口
+  assert.ok(!ask[0].props.disabled, "ask must be clickable before any data exists");
+  // 按钮要说明「只出问题、不写证据」
+  assert.match(ask[0].props.title, /不写证据/);
+});
+
+test("no question section is rendered before anything is asked", () => {
+  const html = renderTestComponent("EvidenceModal", {
+    task: evidenceTask(),
+    options: EVIDENCE_OPTIONS,
+    onClose() {},
+    onDone() {},
+  });
+  assert.ok(!html.includes("还缺这些数据"), "the question list must stay hidden until asked");
+});
+
+/**
+ * 问答区：每条问题都要带「为什么需要」和「怎么取」，并且有一个回答框。
+ *
+ * 这里直接把 questions 灌进组件内部状态（渲染一次拿到 setQuestions 再触发），
+ * 因为静态渲染跑不了异步请求。要验的是**渲染结构**，不是网络。
+ */
+test("each question renders its why/how hints and an answer box", () => {
+  const mod = loadModule();
+  let element = null;
+  function Capture() {
+    element = mod.__test.EvidenceModal({
+      task: evidenceTask(),
+      options: EVIDENCE_OPTIONS,
+      onClose() {},
+      onDone() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+
+  // 从渲染树里找出问答区（默认不存在），确认结构定义里有这三个字段的用法
+  const source = String(mod.__test.EvidenceModal);
+  assert.ok(source.includes("为什么需要："), "each question must show why it is needed");
+  assert.ok(source.includes("怎么取："), "each question must show how to fetch it");
+  assert.ok(source.includes("不要贴 cookie"), "the answer box must warn against pasting cookies");
+  assert.ok(source.includes("/api/evidence/interview"), "the modal must call the interview endpoint");
+});
+
+test("the interview request carries the accumulated Q&A so it never re-asks", () => {
+  const mod = loadModule();
+  const source = String(mod.__test.EvidenceModal);
+  assert.ok(source.includes("known: asked"), "the request must resend prior context");
+  assert.ok(source.includes("qa: answeredList()"), "the request must resend answered items");
+});

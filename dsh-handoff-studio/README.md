@@ -203,6 +203,7 @@ PR 明确报告有冲突时，交付服务先核对任务、PR 源分支及目�
 | POST | `/handoff-studio/agent/run` | 需要令牌；`{ cwd, prompt, provider?, model?, effort?, resumeSessionId? }` → `202 { runId, sessionId }` |
 | GET | `/handoff-studio/agent/run/:id?after=N` | 需要令牌；`{ phase, logs[], cursor, text, error, failure }`；`failure` 是本轮的模型级失败（`{code, message, status}`，无则 `null`） |
 | POST | `/handoff-studio/agent/run/:id/cancel` | 需要令牌；尽力取消当前这一轮 |
+| POST | `/handoff-studio/recover` | 需要令牌；`{ sessionId }` 或 `{ all: true }`，把已被归档的任务会话放回列表（见「任务会话不会从侧边栏消失」） |
 | ANY | `/handoff-studio/panel/*` | 代理到 studio 引擎（`127.0.0.1:8791`），浏览器同源访问 |
 
 引擎（`127.0.0.1:8791`）自己的路由与原面板同名同形，另外多了几条：
@@ -219,6 +220,86 @@ PR 明确报告有冲突时，交付服务先核对任务、PR 源分支及目�
 
 （隔离 worktree 模式下可以并行，见「并行执行」一节；插件侧的硬上限由
 `maxConcurrentRuns` 控制。）
+
+## AI 生成业务证据（含问答采集）
+
+任务要求业务证据（`require_business_evidence`）时，抽屉里有 **「AI 生成证据」**。
+它分两条路，**别用错**：
+
+| 按钮 | 用在什么时候 | 做什么 |
+| --- | --- | --- |
+| **需要什么数据？** | 观测数据还没到手 | 模型只出问题清单（最多 5 条，每条带「为什么需要」和「怎么取」），**不写证据** |
+| **生成草稿** | 数据齐了 | 按收集到的内容写证据正文 |
+
+为什么必须分两步：数据不在手上就让模型写，只会得到一份「未取得」的报告，
+被验收判 `awaiting_business_evidence`，白跑一轮。
+
+问答是**累积**的：填完点「继续问」，已答的不会再问一遍（问答记录会作为
+`known` 回灌）。
+
+相关路由：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/studio/evidence-options` | 可选模型与档位、`selected_*`、`max_length` / `min_length` |
+| POST | `/api/evidence/interview` | `{ task_id, provider, model, effort?, known?, qa? }` → `{ questions[], count, done, message }` |
+| POST | `/api/evidence/generate` | `{ task_id, provider, model, effort?, submit?, deliver_after?, body? }`；给了 `body` 就不再调模型 |
+
+**`submit` 默认 false**。证据一旦提交会进 Git 历史，所以必须人先读过；
+勾了「提交并重跑验收」才写进交接仓并触发 deliver。
+
+### 探测 dev 数据时的两个坑
+
+1. **cookie 文件里常是完整 Set-Cookie 串**（`name=value; max-age=...; path=...;
+   HttpOnly; Secure; SameSite=...`）。把整串塞进 `Cookie` 请求头一定 401——
+   那是**头格式错**，不是会话过期。只取第一段 `name=value`。
+2. **401 不等于没权限**，也可能只是过期。拿到 401 先确认头格式，再让人重新登录，
+   不要穷举重试。
+
+`engine/probe-dev.ps1` 已经把这两条固化：只读、只取第一段、401 即停、
+不打印也不落盘任何 cookie 值。用法：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File engine\probe-dev.ps1
+```
+
+退出码：`0` 成功；`2` 读不到会话文件；`3` 会话无效/过期（此时 `probe-result.json`
+里 `auth_failed=true`，所有判定都是「未取得」）。
+
+**注意**：该脚本必须保持纯 ASCII。Windows PowerShell 不带 BOM 时按 ANSI 读
+`.ps1`，中文会把字符串引号配对搞坏。
+
+## 任务会话不会从侧边栏消失
+
+**现象**：任务跑完、或者进入验收阶段，那个任务的 DSH 会话就从左侧边栏消失了。任务单还在、
+磁盘日志也还在（「继续上次会话」照样能接上），但界面上就是找不到这一轮发生了什么。
+
+**原因只有一个**：会话 id 进了 DSH 的**归档集合**
+`$DSH_HOME/storages/workspace.json` 的 `global.archivedSessionIds`。那是「从所有分组界面
+隐藏」的唯一事实来源（`dsh-workspace` 的 `WorkspaceRegistry`）；归档不动工作区记账、
+也不删日志，所以「东西都在、只是看不见」。（实机上曾积了 70 个归档 id，其中 17 个正是
+studio 任务会话——`ho-20261204-…` / `ho-20261207-…` 那两批；现已全部恢复。）
+
+**为什么不能靠「拒绝归档」**：宿主的归档只有一条写路径，而它的拦阻机制
+`workspace/session-activity` 是「有活动就拒绝」——任务跑完等待验收时恰好**没有活动**，
+拦不住。
+
+**插件怎么做**：
+
+1. **捞**：会话一建立就调 `unarchiveSession` 把它移出归档集合
+   （`keepTaskSessions`，默认开）。续跑一个「上一轮被归档」的会话同样会被救回来，日志里
+   会写一行「会话曾被归档，已恢复到列表」。
+2. **补**：`POST /handoff-studio/recover` 处理已经丢掉的历史会话——
+   `{ "sessionId": "session-…" }` 恢复一个，`{ "all": true }` 把归档集合里的逐个放回并
+   逐个回报（某个失败不影响其余）。
+
+这里只能**拨回**、不能**上锁**：宿主的归档只有一条写路径，而它的拦阻机制
+`workspace/session-activity` 只在**有活动**时才拒绝，任务等待验收时恰好没有活动，拦不住。
+（置顶也不行——`archiveSession` 会在同一次写入里把 pin 摘掉，pin 挡不住归档。插件因此
+不碰置顶：恢复只做恢复，不去动别人列表的顺序。）真又被人归档了，再调一次 recover 即可。
+
+关掉开关（配置里 `keepTaskSessions: false`）就回到宿主默认行为；已经归档的不会因为关开关
+自动回来，仍然要显式调一次 recover。
 
 ## 重启后不用再手动切一次「全自动」
 
@@ -327,6 +408,9 @@ handoffctl notifier（独立常驻进程）
     maxConcurrentRuns: 1
     # 关掉面板代理（只用 agent 执行能力时）
     panelProxy: true
+    # 任务会话跑完/进入验收后不许被归档（DSH 归档集合 = 从侧边栏隐藏）；
+    # 默认开。关掉 = 回到宿主默认行为，见「任务会话不会从侧边栏消失」
+    keepTaskSessions: true
 ```
 
 ### 为什么 `agentPreset` 不能省

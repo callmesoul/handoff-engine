@@ -158,6 +158,18 @@ window.__ModuleLoader__.load({
       ".hs-btnrow{display:flex;gap:8px;flex-wrap:wrap;}",
       ".hs-err{color:var(--dsw-alias-state-error-primary);font-size:12px;}",
       ".hs-hint{color:var(--dsw-alias-label-secondary);font-size:11.5px;margin-top:5px;line-height:1.5;}",
+      ".hs-qa{display:flex;flex-direction:column;gap:12px;}",
+      ".hs-probe{display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:1.6;}",
+      ".hs-probe-row{display:flex;gap:6px;align-items:center;}",
+      ".hs-probe-dot{width:14px;text-align:center;font-weight:700;}",
+      ".hs-probe-dot.ok{color:var(--dsw-alias-state-success-primary);}",
+      ".hs-probe-dot.bad{color:var(--dsw-alias-state-error-primary);}",
+      ".hs-probe-dot.unk{color:var(--dsw-alias-label-secondary);}",
+      ".hs-findings{display:flex;flex-direction:column;gap:10px;margin-top:8px;}",
+      ".hs-finding{border-left:3px solid var(--dsw-alias-border-l2);padding-left:10px;display:flex;flex-direction:column;gap:2px;}",
+      ".hs-finding-head{display:flex;gap:6px;align-items:center;font-size:12.5px;}",
+      ".hs-qa-item{border-left:3px solid var(--dsw-alias-brand-primary);padding-left:10px;display:flex;flex-direction:column;gap:4px;}",
+      ".hs-qa-q{font-size:12.5px;font-weight:600;line-height:1.5;}",
       ".hs-steer{display:flex;gap:8px;margin-top:8px;align-items:center;}",
       ".hs-steer .hs-input{flex:1 1 auto;}",
 
@@ -1251,6 +1263,794 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // -- AI 证据弹窗 ---------------------------------------------------------
+    /**
+     * 「AI 生成证据」：选模型 + 思考档位，让模型读任务事实写一版业务证据。
+     *
+     * 刻意分成两步：
+     *   1. 生成草稿（submit=false）：只回填到文本框，可改。
+     *   2. 提交（submit=true）：写进交接仓，可选顺带重跑验收。
+     *
+     * 不能合成一步。证据提交后会进 Git 历史，而模型很容易把「测试通过」
+     * 写成「已修复」——先把草稿摆给人读，是这一层唯一的意义。
+     *
+     * 模型下拉的 value 用 `provider/model`：同一个 model id 会挂在多个
+     * provider 下（档位还可能不同），只写裸 id 就把「选了哪条路由」丢了。
+     */
+    function EvidenceModal(props) {
+      var task = props.task || {};
+      var options = props.options || { models: [] };
+      var models = options.models || [];
+      var modelState = useState("");
+      var model = modelState[0];
+      var setModel = modelState[1];
+      var effortState = useState("");
+      var effort = effortState[0];
+      var setEffort = effortState[1];
+      var bodyState = useState("");
+      var body = bodyState[0];
+      var setBody = bodyState[1];
+      var busyState = useState(false);
+      var busy = busyState[0];
+      var setBusy = busyState[1];
+      var errorState = useState("");
+      var error = errorState[0];
+      var setError = errorState[1];
+      var warnState = useState([]);
+      var warnings = warnState[0];
+      var setWarnings = warnState[1];
+      var infoState = useState("");
+      var info = infoState[0];
+      var setInfo = infoState[1];
+      // 问答采集：数据不在手上时，先让模型问「缺什么」，人逐条答。
+      // 答完的 qa 会连问题和答案一起回灌，第二轮只问还没答的。
+      var questionsState = useState([]);
+      var questions = questionsState[0];
+      var setQuestions = questionsState[1];
+      var answersState = useState({});
+      var answers = answersState[0];
+      var setAnswers = answersState[1];
+      var askedState = useState("");
+      var asked = askedState[0];
+      var setAsked = askedState[1];
+      // 服务端只读探测结果：会话 cookie 在交接仓本地，由后端去 dev 取数，
+      // 面板只显示。这样人不用开 DevTools 复制 JSON。
+      var probeState = useState(null);
+      var probe = probeState[0];
+      var setProbe = probeState[1];
+      // 会话填写：默认收起。不收起会让一个偶发操作占满整个弹窗。
+      var sessionOpenState = useState(false);
+      var sessionOpen = sessionOpenState[0];
+      var setSessionOpen = sessionOpenState[1];
+      var sessionTextState = useState("");
+      var sessionText = sessionTextState[0];
+      var setSessionText = sessionTextState[1];
+      var sessionNoteState = useState("");
+      var sessionNote = sessionNoteState[0];
+      var setSessionNote = sessionNoteState[1];
+      // 详细解析 + 给 AI 的修复指令：验证后展开，可复制
+      var detailOpenState = useState(false);
+      var detailOpen = detailOpenState[0];
+      var setDetailOpen = detailOpenState[1];
+      var copyNoteState = useState("");
+      var copyNote = copyNoteState[0];
+      var setCopyNote = copyNoteState[1];
+
+      function keyOf(provider, id) {
+        return (provider ? provider + "/" : "") + (id || "");
+      }
+
+      function split(raw) {
+        var text = typeof raw === "string" ? raw : "";
+        var cut = text.indexOf("/");
+        if (cut < 0) return { provider: null, model: text };
+        return { provider: text.slice(0, cut) || null, model: text.slice(cut + 1) };
+      }
+
+      /** 该模型自己声明的档位；目录里没有就返回空（不拿执行器全集冒充）。 */
+      function effortsOf(provider, id) {
+        for (var i = 0; i < models.length; i += 1) {
+          if (models[i].id !== id) continue;
+          if (provider && models[i].provider && models[i].provider !== provider) continue;
+          return ((models[i].reasoning || {}).efforts || [])
+            .map(function (item) {
+              return item && item.id;
+            })
+            .filter(Boolean);
+        }
+        return [];
+      }
+
+      // 打开时带入面板当前选的模型/档位
+      useEffect(
+        function () {
+          if (models.length === 0 || model) return;
+          if (options.selected_model) {
+            setModel(keyOf(options.selected_provider, options.selected_model));
+          } else {
+            setModel(keyOf(models[0].provider, models[0].id));
+          }
+          if (options.selected_effort) setEffort(options.selected_effort);
+        },
+        [models],
+      );
+
+      // 换模型后旧档位可能不被新模型接受，按新 (provider, model) 重算
+      useEffect(
+        function () {
+          if (!effort || !model) return;
+          var picked = split(model);
+          var allowed = effortsOf(picked.provider, picked.model);
+          if (allowed.length && allowed.indexOf(effort) < 0) setEffort(allowed[0]);
+        },
+        [model],
+      );
+
+      var pickedNow = split(model);
+      var allowedEfforts = model ? effortsOf(pickedNow.provider, pickedNow.model) : [];
+
+      function payloadFor(doSubmit, alsoDeliver) {
+        var picked = split(model);
+        return {
+          task_id: task.id,
+          // provider 与 model 必须成对：宿主侧缺一个就整轮拒掉
+          provider: picked.provider || null,
+          model: picked.model || null,
+          effort: effort || null,
+          submit: doSubmit === true,
+          deliver_after: alsoDeliver === true,
+        };
+      }
+
+      function fail(exc) {
+        setError((exc && exc.message) || String(exc));
+      }
+
+      function generate() {
+        if (!model) {
+          setError("请先选择模型");
+          return;
+        }
+        setBusy(true);
+        setError("");
+        setInfo("");
+        apiPost("/api/evidence/generate", payloadFor(false, false))
+          .then(function (result) {
+            setBody(result.body || "");
+            setWarnings(result.warnings || []);
+            if (!result.ok) {
+              setError(result.error || "生成结果不可提交");
+              return;
+            }
+            setInfo(
+              "已生成草稿（" +
+                (result.length || 0) +
+                " 字符，" +
+                (result.provider || "") +
+                "/" +
+                (result.model || "") +
+                (result.effort ? " · " + result.effort : "") +
+                "）。请先通读再决定是否提交。",
+            );
+          })
+          .catch(fail)
+          .then(function () {
+            setBusy(false);
+          });
+      }
+
+      /** 把已答的问答收集成 [{question, answer}]，空答案不收。 */
+      function answeredList() {
+        var out = [];
+        for (var i = 0; i < questions.length; i += 1) {
+          var answer = (answers[i] || "").trim();
+          if (!answer) continue;
+          out.push({ question: questions[i].question, answer: answer });
+        }
+        return out;
+      }
+
+      /**
+       * 问「还缺什么数据」。
+       *
+       * 和「生成草稿」是两条路：生成假设数据已在手上，提问假设数据不在手上。
+       * 数据没拿到就生成，只会得到一份「未取得」的报告，被验收判待补证据。
+       */
+      function ask() {
+        if (!model) {
+          setError("请先选择模型");
+          return;
+        }
+        setBusy(true);
+        setError("");
+        setInfo("");
+        var picked = split(model);
+        apiPost("/api/evidence/interview", {
+          task_id: task.id,
+          provider: picked.provider || null,
+          model: picked.model || null,
+          effort: effort || null,
+          known: asked,
+          qa: answeredList(),
+        })
+          .then(function (result) {
+            setQuestions(result.questions || []);
+            setAsked(result.answered || "");
+            if (result.done) {
+              setInfo("所需数据已齐备，可以点「生成草稿」了");
+            } else {
+              setInfo(
+                (result.message || "") +
+                  "（" +
+                  (result.provider || "") +
+                  "/" +
+                  (result.model || "") +
+                  "）",
+              );
+            }
+          })
+          .catch(fail)
+          .then(function () {
+            setBusy(false);
+          });
+      }
+
+      /** 把问答记录并进提示词并要求重新出题：已答的不会再问一遍。 */
+      function regenerate() {
+        setQuestions([]);
+        setAnswers({});
+        ask();
+      }
+
+      /**
+       * 自动取数：让服务端用本地会话 cookie 去 dev 跑只读探测。
+       *
+       * 这是「人肉复制 JSON」的替代品。会话本来就在交接仓里，没道理让人去浏览器
+       * 里找请求再贴回来——那一步既费事，又常把整串 Set-Cookie 当成请求头贴错。
+       */
+      function runProbe() {
+        setBusy(true);
+        setError("");
+        setInfo("");
+        apiPost("/api/evidence/probe", { task_id: task.id, payment_id: 86 })
+          .then(function (result) {
+            setProbe(result);
+            if (result.auth_failed) {
+              setError(
+                (result.error || "会话无效或已过期") +
+                  " 请重新登录 dev，把新的会话写到 .handoff-run/secrets/saas-test-session。",
+              );
+              return;
+            }
+            var passed = 0;
+            var failed = [];
+            var checks = result.checks || {};
+            Object.keys(checks).forEach(function (key) {
+              if (checks[key] === "pass") passed += 1;
+              else failed.push(key);
+            });
+            setInfo(
+              "已取到 dev 真实数据（" +
+                (result.version && result.version.sha
+                  ? result.version.sha.slice(0, 7)
+                  : "?") +
+                "）：" +
+                passed +
+                " 项符合" +
+                (failed.length ? "，" + failed.length + " 项不符合/未取得：" + failed.join("、") : "，全部符合"),
+            );
+            // 取到的真实观测直接并进回答区，省得人再手工整理一遍
+            var lines = [];
+            var d = (result.detail || {}).data || {};
+            if (d && Object.keys(d).length) {
+              lines.push(
+                "detail: " + JSON.stringify({
+                  status: d.status,
+                  coverage: d.coverage,
+                  allowedActions: d.allowedActions,
+                  bankReceipts: d.bankReceipts,
+                }),
+              );
+            }
+            var lists = result.lists || {};
+            ["pending", "paid"].forEach(function (name) {
+              var node = lists[name] || {};
+              lines.push(
+                name + " 列表: http=" + node.http + " count=" + (node.count == null ? "?" : node.count),
+              );
+            });
+            if (lines.length) setAsked((asked ? asked + "\n\n" : "") + lines.join("\n"));
+          })
+          .catch(fail)
+          .then(function () {
+            setBusy(false);
+          });
+      }
+
+      /**
+       * 保存用户贴进来的会话 cookie。
+       *
+       * 刻意做一次「保存后立刻探测」：贴错格式（比如把整串 Set-Cookie 当请求头）
+       * 和会话真过期，报错都是 401，光看保存成功分不出来。这里顺手跑一次，
+       * 当场告诉他是哪一种。
+       */
+      function saveSession() {
+        var text = (sessionText || "").trim();
+        if (!text) {
+          setSessionNote("还没有贴内容");
+          return;
+        }
+        setBusy(true);
+        setSessionNote("");
+        setError("");
+        apiPost("/api/evidence/session", { cookie: text })
+          .then(function (result) {
+            if (!result.ok) {
+              setSessionNote("保存失败：" + (result.error || "内容为空"));
+              return;
+            }
+            setSessionNote(
+              "已保存（" + result.name + "，" + result.length + " 字符）。正在验证…",
+            );
+            // 保存后立刻验一次，省得人以为存好就完事
+            return apiPost("/api/evidence/probe", { task_id: task.id, payment_id: 86 }).then(
+              function (probed) {
+                setProbe(probed);
+                if (probed.auth_failed) {
+                  setSessionNote(
+                    "已保存，但会话无效（" + (probed.error || "401") + "）。请确认复制的是最新值。",
+                  );
+                } else {
+                  setSessionNote("已保存并验证通过，可以点「生成草稿」了");
+                  setSessionText("");
+                }
+              },
+            );
+          })
+          .catch(function (exc) {
+            setSessionNote("保存失败：" + ((exc && exc.message) || String(exc)));
+          })
+          .then(function () {
+            setBusy(false);
+          });
+      }
+
+      /** 复制到剪贴板；失败时把文本选中让人手动复制，不要静默失败。 */
+      function copyText(text, label) {
+        if (!text) {
+          setCopyNote("没有可复制的内容");
+          return;
+        }
+        function fallback() {
+          setCopyNote("自动复制被拒，请手动全选文本框内容复制");
+        }
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(
+              function () {
+                setCopyNote("已复制" + (label ? "：" + label : ""));
+              },
+              fallback,
+            );
+            return;
+          }
+        } catch (exc) {
+          fallback();
+          return;
+        }
+        fallback();
+      }
+
+      function submit(alsoDeliver) {
+        if (!body.trim()) {
+          setError("还没有正文可提交，请先生成或粘贴");
+          return;
+        }
+        setBusy(true);
+        setError("");
+        setInfo("");
+        var payload = payloadFor(true, alsoDeliver);
+        // 提交的是文本框里的最终文本：人可能已经改过，
+        // 让后端重新生成会把那些修改冲掉。
+        payload.body = body;
+        apiPost("/api/evidence/generate", payload)
+          .then(function (result) {
+            setWarnings(result.warnings || []);
+            setInfo(
+              "已提交 attempt " +
+                result.attempt +
+                " 的证据；revision " +
+                ((result.submit && result.submit.revision) || "?") +
+                (alsoDeliver ? "。验收已启动，稍后刷新看结果。" : "。"),
+            );
+            props.onDone(result);
+          })
+          .catch(fail)
+          .then(function () {
+            setBusy(false);
+          });
+      }
+
+      return h(
+        Modal,
+        {
+          title: "AI 生成业务证据",
+          wide: true,
+          onClose: props.onClose,
+          footer: [
+            h("button", { key: "c", type: "button", className: "hs-btn", onClick: props.onClose }, "关闭"),
+            h(
+              "button",
+              {
+                key: "p",
+                type: "button",
+                className: "hs-btn",
+                disabled: busy,
+                title:
+                  "用交接仓里的会话 cookie，服务端直接去 dev 跑只读探测（version / detail / pending / paid）。不用开 DevTools 复制 JSON。",
+                onClick: runProbe,
+              },
+              probe ? "重新取数" : "自动取数",
+            ),
+            h(
+              "button",
+              {
+                key: "k",
+                type: "button",
+                className: "hs-btn",
+                disabled: busy,
+                title: "填 dev 的会话 cookie。保存后会立刻验证它是否有效。",
+                onClick: function () {
+                  setSessionOpen(!sessionOpen);
+                },
+              },
+              sessionOpen ? "收起填会话" : "填会话",
+            ),
+            h(
+              "button",
+              {
+                key: "a",
+                type: "button",
+                className: "hs-btn",
+                disabled: busy,
+                title:
+                  "数据还没拿到时先点这个：模型只出问题清单，不写证据。按清单去取数据再回来生成。",
+                onClick: ask,
+              },
+              questions.length ? "继续问" : "需要什么数据？",
+            ),
+            h(
+              "button",
+              { key: "g", type: "button", className: "hs-btn", disabled: busy, onClick: generate },
+              busy ? "生成中…" : "生成草稿",
+            ),
+            h(
+              "button",
+              {
+                key: "s",
+                type: "button",
+                className: "hs-btn",
+                disabled: busy || !body.trim(),
+                onClick: function () {
+                  submit(false);
+                },
+              },
+              "提交证据",
+            ),
+            h(
+              "button",
+              {
+                key: "d",
+                type: "button",
+                className: "hs-btn primary",
+                disabled: busy || !body.trim(),
+                onClick: function () {
+                  submit(true);
+                },
+              },
+              "提交并重跑验收",
+            ),
+          ],
+        },
+        h(
+          Field,
+          {
+            label: "模型",
+            hint: models.length
+              ? "来自 DSH 当前可路由的模型。选模型后档位换成该模型自己声明的那组。"
+              : "目录里没有模型，可手输 provider/model。",
+          },
+          h(
+            "div",
+            { className: "hs-row" },
+            models.length
+              ? h(
+                  "select",
+                  {
+                    className: "hs-select",
+                    style: { flex: "1 1 auto" },
+                    value: model,
+                    onChange: function (event) {
+                      setModel(event.target.value);
+                    },
+                  },
+                  h("option", { value: "" }, "请选择模型"),
+                  models.map(function (item) {
+                    var key = keyOf(item.provider, item.id);
+                    var label = item.name || item.id;
+                    if (item.provider_name) label += " · " + item.provider_name;
+                    return h("option", { key: key, value: key }, label);
+                  }),
+                )
+              : h("input", {
+                  className: "hs-input",
+                  style: { flex: "1 1 auto" },
+                  placeholder: "provider/model",
+                  value: model,
+                  onChange: function (event) {
+                    setModel(event.target.value);
+                  },
+                }),
+            h(
+              "select",
+              {
+                className: "hs-select",
+                style: { width: 170 },
+                value: effort,
+                onChange: function (event) {
+                  setEffort(event.target.value);
+                },
+              },
+              h("option", { value: "" }, "默认思考"),
+              allowedEfforts.map(function (id) {
+                return h("option", { key: id, value: id }, id);
+              }),
+            ),
+          ),
+        ),
+        sessionOpen
+          ? h(
+              Field,
+              {
+                label: "填 dev 会话 cookie",
+                hint: "把 dropspot_saas_session 的值贴进来就行。裸值、name=value、整串 Set-Cookie 都能识别；属性部分会自动剥掉。",
+              },
+              h(
+                "div",
+                { className: "hs-session" },
+                h("textarea", {
+                  className: "hs-input",
+                  style: { minHeight: 72, fontFamily: "monospace" },
+                  placeholder: "粘贴 dropspot_saas_session 的值（64 个字符），或整行 name=value",
+                  value: sessionText,
+                  onChange: function (event) {
+                    setSessionText(event.target.value);
+                  },
+                }),
+                h(
+                  "div",
+                  { className: "hs-hint" },
+                  "怎么拿：登录 dev → F12 → Application → Cookies → api.dropspot.lunaxtech.dev → 复制 dropspot_saas_session 的 Value。",
+                ),
+                h(
+                  "div",
+                  { className: "hs-row", style: { marginTop: 8 } },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "hs-btn primary",
+                      disabled: busy,
+                      onClick: saveSession,
+                    },
+                    busy ? "验证中…" : "保存并验证",
+                  ),
+                ),
+                sessionNote ? h("div", { className: "hs-hint" }, sessionNote) : null,
+                h(
+                  "div",
+                  { className: "hs-hint" },
+                  "保存位置：.handoff-run/secrets/saas-test-session。值不会写进证据正文。",
+                ),
+              ),
+            )
+          : null,
+        probe
+          ? h(
+              Field,
+              {
+                label: "dev 只读探测结果",
+                hint: "服务端用本地会话直接取的。pass=符合期望，fail=与期望不符，missing=没取到（不等于不符）。",
+              },
+              h(
+                "div",
+                { className: "hs-probe" },
+                h(
+                  "div",
+                  { className: "hs-hint" },
+                  "版本：" +
+                    ((probe.version && probe.version.sha) || "?") +
+                    "（HTTP " +
+                    ((probe.version && probe.version.http) || "?") +
+                    "）",
+                ),
+                probe.auth_failed
+                  ? h("div", { className: "hs-err" }, "会话无效：" + (probe.error || "401"))
+                  : null,
+                Object.keys(probe.checks || {}).map(function (key) {
+                  var state = probe.checks[key];
+                  return h(
+                    "div",
+                    { key: key, className: "hs-probe-row" },
+                    h(
+                      "span",
+                      {
+                        className:
+                          "hs-probe-dot " +
+                          (state === "pass" ? "ok" : state === "fail" ? "bad" : "unk"),
+                      },
+                      state === "pass" ? "✓" : state === "fail" ? "✗" : "?",
+                    ),
+                    h("span", null, key + "：" + state),
+                  );
+                }),
+                h(
+                  "div",
+                  { className: "hs-row", style: { marginTop: 8 } },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "hs-btn sm",
+                      onClick: function () {
+                        setDetailOpen(!detailOpen);
+                      },
+                    },
+                    detailOpen ? "收起详细解析" : "查看详细解析",
+                  ),
+                  probe.repair_prompt
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "hs-btn sm primary",
+                          onClick: function () {
+                            copyText(probe.repair_prompt, "给 AI 的修复指令");
+                          },
+                        },
+                        "复制修复指令",
+                      )
+                    : null,
+                ),
+                copyNote ? h("div", { className: "hs-hint" }, copyNote) : null,
+                detailOpen
+                  ? h(
+                      "div",
+                      { className: "hs-findings" },
+                      (probe.findings || []).map(function (item) {
+                        return h(
+                          "div",
+                          { key: item.key, className: "hs-finding" },
+                          h(
+                            "div",
+                            { className: "hs-finding-head" },
+                            h(
+                              "span",
+                              {
+                                className:
+                                  "hs-probe-dot " +
+                                  (item.state === "pass" ? "ok" : item.state === "fail" ? "bad" : "unk"),
+                              },
+                              item.state === "pass" ? "✓" : item.state === "fail" ? "✗" : "?",
+                            ),
+                            h("strong", null, item.title),
+                          ),
+                          h("div", { className: "hs-hint" }, "期望：" + item.expected),
+                          item.actual !== null && item.actual !== undefined
+                            ? h(
+                                "div",
+                                { className: "hs-hint" },
+                                "实际：" +
+                                  (typeof item.actual === "string"
+                                    ? item.actual
+                                    : JSON.stringify(item.actual)),
+                              )
+                            : null,
+                          item.state !== "pass" && item.consequence
+                            ? h("div", { className: "hs-hint" }, "影响：" + item.consequence)
+                            : null,
+                        );
+                      }),
+                      probe.repair_prompt
+                        ? h(
+                            "div",
+                            { style: { marginTop: 10 } },
+                            h("div", { className: "hs-hint" }, "给 AI 的修复指令（可直接复制）："),
+                            h("textarea", {
+                              className: "hs-input",
+                              readOnly: true,
+                              style: { minHeight: 220, fontFamily: "monospace" },
+                              value: probe.repair_prompt,
+                            }),
+                          )
+                        : null,
+                    )
+                  : null,
+              ),
+            )
+          : null,
+        questions.length
+          ? h(
+              Field,
+              {
+                label: "还缺这些数据（模型提问）",
+                hint: "按「怎么取」去拿数据，填在下面。填完点「继续问」，已答的不会再问一遍；齐了再生成草稿。",
+              },
+              h(
+                "div",
+                { className: "hs-qa" },
+                questions.map(function (item, index) {
+                  return h(
+                    "div",
+                    { key: index, className: "hs-qa-item" },
+                    h("div", { className: "hs-qa-q" }, index + 1 + ". " + (item.question || "")),
+                    item.why ? h("div", { className: "hs-hint" }, "为什么需要：" + item.why) : null,
+                    item.how ? h("div", { className: "hs-hint" }, "怎么取：" + item.how) : null,
+                    h("textarea", {
+                      className: "hs-input",
+                      style: { minHeight: 72, fontFamily: "monospace" },
+                      placeholder: "把取到的响应/结果原样贴这里（不要贴 cookie / token）",
+                      value: answers[index] || "",
+                      onChange: function (event) {
+                        var next = Object.assign({}, answers);
+                        next[index] = event.target.value;
+                        setAnswers(next);
+                      },
+                    }),
+                  );
+                }),
+              ),
+              h(
+                "div",
+                { className: "hs-row", style: { marginTop: 8 } },
+                h(
+                  "button",
+                  { type: "button", className: "hs-btn", disabled: busy, onClick: regenerate },
+                  "继续问（按已答内容）",
+                ),
+              ),
+            )
+          : null,
+        h(
+          Field,
+          {
+            label: "证据正文（可编辑）",
+            hint: "生成后请通读。模型可能把推断写成已确认事实；提交会进 Git 历史并向验收方展示。",
+          },
+          h("textarea", {
+            className: "hs-input",
+            style: { minHeight: 320, fontFamily: "monospace" },
+            value: body,
+            placeholder: "点「生成草稿」，或直接把已验证的证据粘贴进来。",
+            onChange: function (event) {
+              setBody(event.target.value);
+            },
+          }),
+        ),
+        warnings.length
+          ? h(
+              "div",
+              { className: "hs-hint" },
+              warnings.map(function (item, index) {
+                return h("div", { key: index }, "⚠ " + item);
+              }),
+            )
+          : null,
+        info ? h("div", { className: "hs-hint" }, info) : null,
+        error ? h("div", { className: "hs-err" }, error) : null,
+      );
+    }
+
     // -- 新建任务弹窗 --------------------------------------------------------
     function NewTaskModal(props) {
       var options = props.options || {};
@@ -2156,6 +2956,17 @@ window.__ModuleLoader__.load({
                 },
               }),
               h(ActionButton, {
+                label: "AI 生成证据",
+                title:
+                  "选模型和思考档位，让模型读任务事实写一版脱敏业务证据。先生成草稿、通读确认后再提交；提交会进 Git 历史，可顺带重跑验收。",
+                disabled: task.require_business_evidence !== true,
+                reason: "只有要求业务证据（require_business_evidence）的任务需要补交证据。",
+                onBlocked: props.onBlocked,
+                onClick: function () {
+                  props.onOpenEvidence(task);
+                },
+              }),
+              h(ActionButton, {
                 label: "验收（deliver）",
                 disabled: !canDeliver,
                 reason: deliverWhy,
@@ -2421,6 +3232,14 @@ window.__ModuleLoader__.load({
       var runModalState = useState(null);
       var runModal = runModalState[0];
       var setRunModal = runModalState[1];
+      // AI 证据弹窗存整个 task 对象：生成时要拿 require_business_evidence、
+      // attempt、部署 SHA 等字段拼提示词，只存 id 还得再查一次。
+      var evidenceModalState = useState(null);
+      var evidenceModal = evidenceModalState[0];
+      var setEvidenceModal = evidenceModalState[1];
+      var evidenceOptionsState = useState(null);
+      var evidenceOptions = evidenceOptionsState[0];
+      var setEvidenceOptions = evidenceOptionsState[1];
       var newModalState = useState(false);
       var newModal = newModalState[0];
       var setNewModal = newModalState[1];
@@ -3190,6 +4009,20 @@ window.__ModuleLoader__.load({
                   loadOptions();
                   setRunModal(taskId);
                 },
+                onOpenEvidence: function (task) {
+                  // 每次打开都重拉选项：模型目录会随宿主变化，缓存旧的
+                  // 可能让人选到一条已经不可路由的模型。
+                  setEvidenceOptions(null);
+                  setEvidenceModal(task);
+                  apiPost("/api/studio/evidence-options", {})
+                    .then(function (body) {
+                      setEvidenceOptions(body);
+                    })
+                    .catch(function (exc) {
+                      notify((exc && exc.message) || String(exc), true);
+                      setEvidenceOptions({ models: [] });
+                    });
+                },
                 onResumeLast: resumeLast,
                 onAction: postAction,
                 onClose: function () {
@@ -3211,6 +4044,22 @@ window.__ModuleLoader__.load({
                 setRunModal(null);
                 notify("已开始执行", false);
                 setBannerShown(true);
+                refreshAll();
+              },
+            })
+          : null,
+
+        evidenceModal && evidenceOptions
+          ? h(EvidenceModal, {
+              task: evidenceModal,
+              options: evidenceOptions,
+              onClose: function () {
+                setEvidenceModal(null);
+                setEvidenceOptions(null);
+              },
+              onDone: function () {
+                // 不自动关窗：人可能还要看返回的 revision 或改完再提交一次；
+                // 但列表/详情要立刻刷新，让状态变化可见。
                 refreshAll();
               },
             })
@@ -3324,6 +4173,7 @@ window.__ModuleLoader__.load({
     exports.__test = {
       AutoConfigModal: AutoConfigModal,
       RunModal: RunModal,
+      EvidenceModal: EvidenceModal,
       NewTaskModal: NewTaskModal,
       Drawer: Drawer,
       acceptanceProgress: acceptanceProgress,
