@@ -67,7 +67,13 @@
   tbody tr:hover, tbody tr.selected { background: var(--panel-2); }
   tbody tr.selected { box-shadow: inset 3px 0 0 var(--accent); }
   tbody tr:last-child td { border-bottom: 0; }
-  .task-title { min-width: 190px; }
+  .task-title { min-width: 190px; overflow-wrap: anywhere; }
+  .task-actions { position: sticky; right: 0; width: 1%; white-space: nowrap; box-shadow: -1px 0 var(--line); }
+  td.task-actions { background: var(--panel); }
+  tbody tr:hover .task-actions, tbody tr.selected .task-actions { background: var(--panel-2); }
+  .task-session { min-height: 24px; padding: 1px 8px; color: var(--accent-2); font-size: 12px; }
+  #session-dialog { padding: 0; width: min(480px, calc(100vw - 28px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  #session-dialog::backdrop { background: #000a; }
   .task-id { cursor: copy; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
   .empty { padding: 36px 12px !important; color: var(--muted); text-align: center; }
   .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; background: #8b93a722; color: var(--muted); }
@@ -179,9 +185,10 @@
           <th>PR</th>
           <th>部署</th>
           <th>更新</th>
+          <th scope="col" class="task-actions">操作</th>
         </tr>
       </thead>
-      <tbody id="task-rows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      <tbody id="task-rows"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
     </table>
   </div>
 
@@ -298,6 +305,20 @@
   </div>
 </div>
 
+<dialog id="session-dialog" aria-labelledby="session-heading" aria-describedby="session-message">
+  <div class="modal-head" id="session-heading">无法返回会话</div>
+  <div class="modal-body">
+    <div id="session-message"></div>
+    <label for="session-id" class="hint">会话 ID</label>
+    <input id="session-id" class="mono" readonly>
+    <div id="session-copy-status" class="hint" role="status"></div>
+  </div>
+  <form method="dialog" class="modal-foot">
+    <button autofocus>关闭</button>
+    <button type="button" id="session-copy">复制会话 ID</button>
+  </form>
+</dialog>
+
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -381,6 +402,26 @@ let searchQuery = "";
 let searchTimer = null;
 // 打字防抖与 5s 轮询会并发,用序号丢弃过期响应,避免旧结果盖掉新结果
 let tasksRequest = 0;
+
+function dshParentOrigin() {
+  if (window.parent === window) return null;
+  const value = new URLSearchParams(window.location.search).get("dsh_parent_origin");
+  // Electron registers this exact privileged Desktop origin; URL.origin may serialize custom schemes as null.
+  if (value === "dsh-app://app") return value;
+  try {
+    const url = new URL(value);
+    // A remote site must not receive a local session ID by crafting the iframe URL.
+    if (["http:", "https:"].includes(url.protocol) && url.origin === value &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return value;
+  } catch (_) { /* standalone or older host */ }
+  return null;
+}
+
+const parentOrigin = dshParentOrigin();
+let sessionRequest = 0;
+let pendingSession = null;
+let sessionDialogTaskId = null;
+
 async function api(path, body) {
   const options = body === undefined ? undefined : {
     method: "POST",
@@ -421,6 +462,64 @@ async function copyText(value) {
   input.remove();
   return copied;
 }
+
+function sessionFallback(taskId, sessionId, message) {
+  sessionDialogTaskId = taskId;
+  byId("session-message").textContent = message;
+  byId("session-id").value = sessionId;
+  byId("session-copy-status").textContent = "";
+  const dialog = byId("session-dialog");
+  if (!dialog.open) dialog.showModal();
+}
+
+async function returnToSession(event) {
+  event.stopPropagation();
+  const taskId = event.currentTarget.dataset.returnSession;
+  const requestId = ++sessionRequest;
+  clearTimeout(pendingSession?.timer);
+  pendingSession = null;
+
+  // The list identifies the executor; the detail supplies the current local registration.
+  let session;
+  try {
+    session = (await api(`/api/tasks/${encodeURIComponent(taskId)}`)).frontend;
+  } catch (error) {
+    if (requestId === sessionRequest) toast(`读取前端会话失败：${error.message}`, true);
+    return;
+  }
+  if (requestId !== sessionRequest) return;
+  const sessionId = session?.thread_id;
+  if (session?.executor !== "dsh" || typeof sessionId !== "string" || !sessionId.trim()) {
+    toast("该任务没有关联的 DSH 会话", true);
+    return;
+  }
+  const unavailable = "请在支持会话跳转的 DSH 前端任务面板中打开。也可复制会话 ID 手动查找。";
+  if (!parentOrigin) {
+    sessionFallback(taskId, sessionId, unavailable);
+    return;
+  }
+  const timer = setTimeout(() => {
+    pendingSession = null;
+    sessionFallback(taskId, sessionId, unavailable);
+  }, 1500);
+  pendingSession = { requestId, taskId, sessionId, timer, unavailable };
+  window.parent.postMessage({type: "handoff-panel:open-session", requestId, sessionId}, parentOrigin);
+}
+
+window.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!pendingSession || event.source !== window.parent || event.origin !== parentOrigin ||
+      data?.type !== "handoff-panel:open-session-result" || data.requestId !== pendingSession.requestId ||
+      !["opened", "not-found", "unavailable"].includes(data.result)) return;
+  const {taskId, sessionId, timer, unavailable} = pendingSession;
+  clearTimeout(timer);
+  pendingSession = null;
+  if (data.result !== "opened") {
+    sessionFallback(taskId, sessionId, data.result === "not-found"
+      ? "当前 DSH 中无法打开此会话。它可能已删除，或不在当前环境。"
+      : unavailable);
+  }
+});
 
 async function refreshState() {
   try {
@@ -466,7 +565,7 @@ async function refreshTasks(resetPage = false) {
     if (selectedTask) refreshDrawer(false);
   } catch (error) {
     if (requestId !== tasksRequest) return;
-    byId("task-rows").innerHTML = `<tr><td colspan="8" class="empty">加载失败：${escapeHtml(error.message)}</td></tr>`;
+    byId("task-rows").innerHTML = `<tr><td colspan="9" class="empty">加载失败：${escapeHtml(error.message)}</td></tr>`;
   }
 }
 
@@ -500,14 +599,23 @@ function scheduleSearch() {
   searchTimer = setTimeout(() => refreshTasks(true), 220);
 }
 
+function focusSessionButton(taskId) {
+  if (!taskId) return;
+  const button = [...byId("task-rows").querySelectorAll("[data-return-session]")]
+    .find((node) => node.dataset.returnSession === taskId);
+  button?.focus({preventScroll: true});
+}
+
 function renderTasks() {
   const body = byId("task-rows");
+  const focusedTask = body.contains(document.activeElement)
+    ? document.activeElement.dataset.returnSession : null;
   const terms = searchTerms();
   if (!tasks.length) {
     body.innerHTML = searchQuery
-      ? `<tr><td colspan="8" class="empty">没有匹配「${escapeHtml(searchQuery)}」的任务<br>
+      ? `<tr><td colspan="9" class="empty">没有匹配「${escapeHtml(searchQuery)}」的任务<br>
          <button id="empty-clear" type="button">清空搜索</button></td></tr>`
-      : '<tr><td colspan="8" class="empty">暂无任务</td></tr>';
+      : '<tr><td colspan="9" class="empty">暂无任务</td></tr>';
     const clearButton = byId("empty-clear");
     if (clearButton) clearButton.addEventListener("click", () => setSearch(""));
     return;
@@ -518,20 +626,30 @@ function renderTasks() {
       : ((task.deployment || {}).status || "—");
     const pr = safeHttpUrl(task.pr_url) ? externalLink(task.pr_url, "PR") : "—";
     const selected = selectedTask && selectedTask.id === task.id ? "selected" : "";
+    const title = task.title || "（无标题）";
+    const sessionButton = task.frontend_executor === "dsh"
+      ? `<button class="task-session" type="button" data-return-session="${escapeHtml(task.id)}"
+           aria-label="返回会话：${escapeHtml(title)}">返回会话</button>`
+      : '<span class="muted">—</span>';
     return `<tr data-task-id="${escapeHtml(task.id)}" class="${selected}">
       <td>${isAwaitingBusinessEvidence(task)
         ? `<span class="chip st-awaiting_business_evidence" title="deployed">${AWAITING_BUSINESS_EVIDENCE_LABEL}</span>`
         : `<span class="chip ${statusClass(task.status)}">${escapeHtml(task.status || "—")}</span>`}</td>
-      <td class="task-title">${highlight(task.title || "（无标题）", terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
+      <td class="task-title">${highlight(title, terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
       <td class="mono"><span class="task-id" data-copy-id="${escapeHtml(task.id)}" title="点击复制">${highlight(task.id, terms)}</span></td>
       <td class="mono" title="${escapeHtml(task.frontend_repo || "")}">${highlight(shortRepo(task.frontend_repo), terms)}</td>
       <td class="mono">${highlight(task.repo || "—", terms)}</td>
       <td>${pr}</td>
       <td>${highlight(deployment, terms)}</td>
       <td class="muted">${escapeHtml(timeAgo(task.updated_at))}</td>
+      <td class="task-actions">${sessionButton}</td>
     </tr>`;
   }).join("");
 
+  body.querySelectorAll("[data-return-session]").forEach((button) => {
+    button.addEventListener("click", returnToSession);
+  });
+  focusSessionButton(focusedTask);
   body.querySelectorAll("tr[data-task-id]").forEach((row) => {
     row.addEventListener("click", () => openDrawer(row.dataset.taskId));
   });
@@ -985,6 +1103,16 @@ async function syncTasks() {
   }
 }
 
+byId("session-copy").addEventListener("click", async () => {
+  const field = byId("session-id");
+  const copied = await copyText(field.value);
+  if (!copied) { field.focus(); field.select(); }
+  byId("session-copy-status").textContent = copied ? "已复制会话 ID" : "复制失败，请手动复制所选会话 ID";
+});
+byId("session-dialog").addEventListener("close", () => {
+  focusSessionButton(sessionDialogTaskId);
+  sessionDialogTaskId = null;
+});
 byId("status-filter").addEventListener("change", () => refreshTasks(true));
 byId("search-input").addEventListener("input", () => {
   byId("search-clear").hidden = !byId("search-input").value.trim();
@@ -1033,6 +1161,7 @@ byId("cancel-task-overlay").addEventListener("click", (event) => {
   if (event.target === byId("cancel-task-overlay")) closeCancelTask();
 });
 document.addEventListener("keydown", (event) => {
+  if (byId("session-dialog").open) return;
   if (event.key === "Escape") {
     if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
     else if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();

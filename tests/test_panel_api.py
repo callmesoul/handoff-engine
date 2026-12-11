@@ -301,22 +301,24 @@ def test_tasks_brief_shows_frontend_repo_and_without_session(env):
     assert brief["frontend_executor"] is None
 
 
-def test_tasks_brief_shows_frontend_executor_from_session(env):
-    """前端执行 Agent 取本机登记的会话（codex/dsh），不是后端执行器。"""
+def test_tasks_brief_shows_frontend_executor_from_session(env, frontend_env):
+    """前端列表和详情的会话来自本机登记，不是后端执行器。"""
     from handoff.frontend_session import FrontendSessions
 
+    panel = frontend_env
+    task_id = env.task["id"]
     FrontendSessions(env.config.notifications.session_path(env.work)).register(
-        env.task["id"], thread_id="frontend-thread", workspace=env.work, executor="dsh"
+        task_id, thread_id="frontend-thread", workspace=env.work, executor="dsh"
     )
-    env.service._frontend_cache = None  # 丢掉 3 秒缓存，立刻看到新登记
+    panel.service._frontend_cache = None  # 丢掉 3 秒缓存，立刻看到新登记
 
-    brief = _get(f"{env.base_url}/api/tasks")["tasks"][0]
+    brief = _get(f"{panel.base_url}/api/tasks")["tasks"][0]
     assert brief["frontend_executor"] == "dsh"
     assert brief["frontend_repo"] == "org/web"
     # 后端执行器仍是自己那一列，没被前端会话覆盖
     assert brief["executor"] is None
 
-    detail = _get(f"{env.base_url}/api/tasks/{env.task['id']}")
+    detail = _get(f"{panel.base_url}/api/tasks/{task_id}")
     assert detail["frontend"]["executor"] == "dsh"
     assert detail["frontend"]["thread_id"] == "frontend-thread"
 

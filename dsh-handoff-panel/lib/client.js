@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     var useState = React.useState;
     var useEffect = React.useEffect;
     var useCallback = React.useCallback;
+    var useRef = React.useRef;
 
     var PANEL_ID = "handoff-panel";
     var PANEL_LABEL = "前端任务面板";
@@ -140,7 +141,33 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Panel() {
+    function sessionMessageHandler(ctx, frame, origin) {
+      return function (event) {
+        var source = frame.current && frame.current.contentWindow;
+        var data = event.data;
+        if (!source || event.source !== source || event.origin !== origin || !data ||
+            data.type !== "handoff-panel:open-session" || !Number.isSafeInteger(data.requestId) ||
+            typeof data.sessionId !== "string" || !data.sessionId.trim()) return;
+
+        var result = "unavailable";
+        if (ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === "function") {
+          try {
+            ctx.uiWorkspace.openSession(data.sessionId);
+            result = "opened";
+          } catch (_) {
+            result = "not-found";
+          }
+        }
+        source.postMessage({
+          type: "handoff-panel:open-session-result",
+          requestId: data.requestId,
+          result: result,
+        }, origin);
+      };
+    }
+
+    function Panel(props) {
+      var frame = useRef(null);
       var statusState = useState(null);
       var status = statusState[0];
       var setStatus = statusState[1];
@@ -224,6 +251,15 @@ window.__ModuleLoader__.load({
 
       var url = (status && status.url) || DEFAULT_URL;
       var reachable = Boolean(status && status.reachable);
+      var frameUrl = new URL(url.replace(/\/+$/, "") + "/");
+      frameUrl.searchParams.set("dsh_parent_origin", window.location.origin);
+
+      useEffect(function () {
+        if (!reachable) return;
+        var onMessage = sessionMessageHandler(props.ctx, frame, frameUrl.origin);
+        window.addEventListener("message", onMessage);
+        return function () { window.removeEventListener("message", onMessage); };
+      }, [props.ctx, reachable, frameUrl.origin]);
 
       return h(
         "div",
@@ -236,8 +272,10 @@ window.__ModuleLoader__.load({
               h("iframe", {
                 key: "frame-" + nonce,
                 className: "hp-frame",
-                src: url.replace(/\/+$/, "") + "/",
+                ref: frame,
+                src: frameUrl.href,
                 title: PANEL_LABEL,
+                allow: "clipboard-write",
                 referrerPolicy: "no-referrer",
               }),
             )
@@ -262,13 +300,15 @@ window.__ModuleLoader__.load({
       });
       step("main panel", function () {
         ctx.slots.inject("main", function () {
-          return ctx.slots.register({ name: "main", key: PANEL_ID }, Panel);
+          return ctx.slots.register({ name: "main", key: PANEL_ID }, function () {
+            return h(Panel, { ctx: ctx });
+          });
         });
       });
     }
 
     exports.apply = apply;
-    exports.inject = ["slots"];
+    exports.inject = ["slots", "uiWorkspace"];
     exports.name = "dsh-handoff-panel-client";
 
     return module.exports;
