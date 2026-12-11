@@ -1053,6 +1053,8 @@ class StudioService(PanelService):
         # compose 用的是同一份事实（不能一个用专用探测、一个用检查输出）。
         obs = _auto_evidence.observation(probe or {})
         if obs is None:
+            obs = _auto_evidence.observation_from_endpoints(probe)
+        if obs is None:
             obs = _auto_evidence.observation_from_checks(task)
         prose = self._auto_evidence_prose(task, obs)
         body = _auto_evidence.compose(task, obs or {}, prose)
@@ -1082,9 +1084,11 @@ class StudioService(PanelService):
             return {"error": "任务单没有记录部署地址，无法探测", "checks": {}}
         pid = _auto_evidence.payment_id_from(task)
         if pid is None:
-            # 这张单不是 payment/review 域：专用探测器不适用。返回 None 而不是
-            # 一个假 error，让 decide 走「本轮验收 HTTP 检查」这条通用取数通道。
-            return None
+            # 不是 payment/review 域：试「需求声明的只读接口」。这是覆盖
+            # acceptance.checks 只有 version 那类任务的通道；找不到再返回 None，
+            # 让 decide 回退到本轮验收检查观测或如实判 idle。
+            result = self._probe_requirement_endpoints(task, base_url)
+            return result if result is not None else None
         try:
             return _dev_probe.probe(
                 Path(self.config.root),
@@ -1094,6 +1098,82 @@ class StudioService(PanelService):
             )
         except Exception as exc:  # noqa: BLE001 - 探测失败要如实记原因，不能吞
             return {"error": f"探测失败：{str(exc)[:300]}", "checks": {}}
+
+    def _probe_requirement_endpoints(self, task: dict, base_url: str) -> dict | None:
+        """按需求里显式声明的只读接口打 dev，拿真实响应作为观测。
+
+        安全边界（改动前逐条核对）：
+
+        - 接口列表来自 `auto_evidence.interfaces_from_requirement`，只含
+          相对路径、只含 list/detail/query 这类只读语义、最多 6 个；
+        - 只发 GET/POST，body 由 `readonly_body` 生成（最小分页参数），
+          绝不复制需求正文里的示例参数，避免把客户数据发出去；
+        - 用本地会话 cookie（`dev_probe.read_cookie`），只加 Accept / Content-Type，
+          不构造任何凭据；401/403 如实记，不重试、不换账号；
+        - 响应过 `auto_evidence._safe_response` 递归脱敏后才进结果。
+
+        没有任何接口或全部调用失败时返回 None，让上层如实判 idle，不写证据。
+        """
+        endpoints = _auto_evidence.interfaces_from_requirement(task)
+        if not endpoints:
+            return None
+        cookie = _dev_probe.read_cookie(Path(self.config.root))
+        if not cookie:
+            return None
+        from handoff.http_client import HttpClient
+
+        client = HttpClient(
+            timeout=float(self.config.codex.timeout_seconds), allow_private=True, retries=0
+        )
+        # 前缀候选：需求里的路径是 /api/v1/... 完整路径，直接拼到站点根即可。
+        # 若某部署把接口挂在 /api/v1 下但需求只写了 /v1/...，再补一次前缀兜底。
+        roots = [base_url.rstrip("/")]
+        if not base_url.rstrip("/").endswith("/api"):
+            roots.append(base_url.rstrip("/") + "/api")
+        out: dict = {"source": "requirement_probe", "endpoints": [], "observed_sha": None}
+        for spec in endpoints:
+            path = spec["path"]
+            body = _auto_evidence.readonly_body(path)
+            headers = {"Cookie": cookie, "Accept": "application/json"}
+            if body is not None:
+                headers["Content-Type"] = "application/json; charset=utf-8"
+            sent: dict | None = None
+            for root in roots:
+                url = root + path
+                try:
+                    response = client.request(
+                        spec["method"], url, headers=headers,
+                        body=json.dumps(body) if body is not None else None,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 网络异常如实记，不重试
+                    sent = {"method": spec["method"], "path": path, "http": None,
+                            "error": str(exc)[:200]}
+                    continue
+                parsed = None
+                if response.body:
+                    try:
+                        parsed = json.loads(response.body)
+                    except (ValueError, TypeError):
+                        parsed = None
+                data = (parsed or {}).get("data") if isinstance(parsed, dict) else None
+                sent = {
+                    "method": spec["method"], "path": path, "url": url,
+                    "http": response.status,
+                    "code": parsed.get("code") if isinstance(parsed, dict) else None,
+                }
+                if response.status == 200 and isinstance(data, dict) and data:
+                    sent["data"] = _auto_evidence._safe_response(data)
+                    break
+            out["endpoints"].append(sent or {
+                "method": spec["method"], "path": path, "http": None,
+            })
+        if not any(
+            isinstance(e, dict) and e.get("http") == 200 and e.get("data")
+            for e in out["endpoints"]
+        ):
+            return None
+        out["observed_sha"] = (task.get("deployment") or {}).get("observed_sha")
+        return out
 
     def _auto_evidence_prose(self, task: dict, obs: dict | None) -> str | None:
         """让模型写「根因/未覆盖」那部分散文；失败或不一致就返回 None。
