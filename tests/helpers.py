@@ -63,6 +63,11 @@ def make_store_repo(tmp_path: Path, name: str = "handoff") -> tuple[Path, Path]:
     work = tmp_path / name
     work.mkdir()
     git(work, "init", "-b", "main")
+    # 与真实交接仓一致：运行态目录（锁、租约、通知队列、worktree）不进版本库。
+    # 缺了这一条，`store.lock` / `merge.lock` 这类文件会被 `git add -A` 顺手加进
+    # 提交，随后每次 sync 都因为「锁文件被改动」报工作区脏，测试就会撞上现实中
+    # 不存在的故障。
+    (work / ".gitignore").write_text(".handoff-run/\n", encoding="utf-8")
     for rel in ("tasks/.gitkeep", "events/.gitkeep", "contracts/.gitkeep", "artifacts/.gitkeep"):
         path = work / rel
         path.parent.mkdir(parents=True, exist_ok=True)
