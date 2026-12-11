@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -37,11 +38,16 @@ from urllib.parse import urlsplit
 from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
 from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
-from handoff.timeutil import now, parse
+from handoff.timeutil import iso, now, parse
 from handoff.panel import service as panel_service
 from handoff.panel.service import PanelService, _clean_path
+from handoff.sanitize import clean
 from handoff.zcode_runner import PERMISSION_MODES as ZCODE_PERMISSION_MODES
 
+from . import evidence_draft as _evidence
+from . import evidence_interview as _interview
+from . import dev_probe as _dev_probe
+from . import auto_evidence as _auto_evidence
 from .notifier import NotificationPump
 from . import session_index
 from .runner import DEFAULT_ROUTE, DshAgentRunner
@@ -49,6 +55,20 @@ from .secrets_bridge import SecretStatus, discover_docs_key, discover_notify_sec
 
 #: studio 的执行器表。dsh 排第一：默认执行器就是它。
 EXECUTORS = ("dsh", "codex", "zcode")
+
+#: 两个 studio 私有自动开关的默认值。
+#:
+#: 单独提出来是因为它有两个用处，而且**必须是同一份**：
+#:   1. `_default_state()` 写进新状态；
+#:   2. `_remember_studio()` 在磁盘上的 auto 缺这些键时补回来。
+#: 若第 2 处改调 `_default_state()`，它又会去读 `self.config.panel`——一个纯粹
+#: 「补个缺省键」的动作被绑上了整个配置加载，测试和边界都跟着变复杂。
+AUTO_EVIDENCE_DEFAULTS = {
+    # 自动补证据：这一档就是「不用每次手动点」的那一段，默认开。
+    "auto_evidence": True,
+    # 自动前端验收：「前端已验收」是负责人签字的意思，机器不替人签，默认关。
+    "auto_accept": False,
+}
 
 #: 访问权限隔离的三档，与宿主 `@deepseek-ai/dsh-sandbox` 的 SandboxMode 逐字一致。
 #: dsh 走 session 的 sandbox/mode 事件；codex 走 `--sandbox`。同一组取值，两条通路。
@@ -196,6 +216,10 @@ class StudioService(PanelService):
         self._pending = threading.local()
         self._catalog_synced_at = 0.0
         self._catalog_error: str | None = None
+        # 自动补证据的冷却表与最近动作（供 /api/state 展示「刚才做了什么 / 为什么没动」）。
+        # 与父类的 _sweep_cooldown 分开：那个管交付链推进，这个管证据采集。
+        self._auto_evidence_cooldown: dict[str, float] = {}
+        self._auto_evidence_history: list[dict] = []
         self._studio_state_path = Path(root) / ".handoff-run" / "studio-state.json"
         super().__init__(root, config, **kwargs)
         # 父类的 __init__ 会用 panel-state.json 建 self.state_path 并读一次旧状态；
@@ -217,6 +241,16 @@ class StudioService(PanelService):
         # 唤醒监听现在与模式无关(半自动也要常开 8788),这句初值在任何模式下都适用,
         # 构造完到真正 bind 之间只是一瞬,`resume_saved_mode()` 起来后会覆盖成真实地址。
         self._wake_status = {"ok": False, "reason": "重启后尚未启动，等待恢复唤醒监听"}
+        # 自动补证据线程。**刻意不挂在父类的 auto 循环上**：
+        #   * 父类的循环只在 `mode == auto` 时跑「交付链推进」，而任务卡在
+        #     `deployed/awaiting_business_evidence` 是验收阶段的事，与「是否自动
+        #     认领新单」无关；手动模式下它照样应该把已经交付的单收尾。
+        #   * 这一段的动作是只读取数 + 可选的模型调用，不占用执行器槽位，
+        #     不需要跟 delivery 抢并行令牌。
+        # 开关是 `auto.auto_evidence`，默认开。
+        self._auto_evidence_stop = threading.Event()
+        self._auto_evidence_thread: threading.Thread | None = None
+        self._ensure_auto_evidence_loop()
 
     def _pump_log(self, message: str) -> None:
         """通知线程的日志：有执行中的 run 就并进它的实况，否则只留在泵的状态里。"""
@@ -307,6 +341,12 @@ class StudioService(PanelService):
         # 并行任务数：只在隔离 worktree 模式下生效（见 _max_concurrent_runs）。
         # 默认 1，与旧行为一致——并行要人显式打开，因为它会同时占用多份模型额度。
         auto["max_parallel"] = 1
+        # 自动模式那个模型属于哪个 provider。父类的 auto 白名单里没有它，所以
+        # 必须先声明在这里，set_mode 的「只合并已知键」才会收下——否则自动派单
+        # 只拿得到 model，同名多路由时必报「不属于 provider」。
+        auto["provider"] = None
+        # 自动补证据 / 自动前端验收：见 AUTO_EVIDENCE_DEFAULTS 的说明。
+        auto.update(AUTO_EVIDENCE_DEFAULTS)
         state.setdefault("studio", {})
         return state
 
@@ -337,6 +377,20 @@ class StudioService(PanelService):
                 except (TypeError, ValueError):
                     value = 1
                 state["auto"]["max_parallel"] = max(1, min(value, self.MAX_PARALLEL_LIMIT))
+            # auto.provider 同理：父类不认识它，不自己合并回来，重启后自动模式
+            # 就只剩 model、没有 provider，同名多路由时又派不出去。
+            if "provider" in auto:
+                raw_provider = auto["provider"]
+                state["auto"]["provider"] = (
+                    raw_provider.strip()
+                    if isinstance(raw_provider, str) and raw_provider.strip()
+                    else None
+                )
+            # 两个自动开关也只有 studio 认识：不合并回来，重启后就悄悄变回默认，
+            # 人明明关掉过「自动补证据」却又被它改了交接仓。
+            for key in ("auto_evidence", "auto_accept"):
+                if key in auto:
+                    state["auto"][key] = auto[key] is True
         return state
 
     @staticmethod
@@ -408,16 +462,36 @@ class StudioService(PanelService):
                 payload = {**payload, "auto": patch}
         result = super().set_mode(payload)
         # 父类的 set_mode 用白名单合并 auto：`if k in merged` 才收。一旦运行进程
-        # 加载的父类版本比这里旧（_default_state 里没有 max_parallel），clean 过的
-        # 值会被静默丢掉，界面上就表现为「保存了却还是 1」。studio 自己的字段自己
-        # 兜底写入并落盘，不依赖父类是否认识它。
+        # 加载的父类版本比这里旧（_default_state 里没有 max_parallel / provider），
+        # clean 过的值会被静默丢掉，界面上就表现为「保存了却还是 1」。studio 自己
+        # 的字段自己兜底写入并落盘，不依赖父类是否认识它。
         if isinstance(payload, dict):
             patch = payload.get("auto")
-            if isinstance(patch, dict) and "max_parallel" in patch:
-                with self._lock:
-                    self._panel_state["auto"]["max_parallel"] = patch["max_parallel"]
-                    self._save_state()
-                result["auto"]["max_parallel"] = patch["max_parallel"]
+            if isinstance(patch, dict):
+                own: dict = {}
+                if "max_parallel" in patch:
+                    own["max_parallel"] = patch["max_parallel"]
+                if "provider" in patch:
+                    raw = patch["provider"]
+                    own["provider"] = (
+                        raw.strip() if isinstance(raw, str) and raw.strip() else None
+                    )
+                for key in ("auto_evidence", "auto_accept"):
+                    if key in patch:
+                        own[key] = patch[key] is True
+                if own:
+                    with self._lock:
+                        self._panel_state["auto"].update(own)
+                        self._save_state()
+                    result["auto"].update(own)
+        # 开关改了要立刻生效：关掉就让线程停下来，重新打开就把它拉起来。
+        # 只改文件不启停的话，人关掉开关后线程照旧每 60 秒写一次交接仓——
+        # 那是最容易被当成「开关坏了」的行为。
+        if "auto_evidence" in result.get("auto", {}):
+            if self._auto_evidence_enabled():
+                self._ensure_auto_evidence_loop()
+            else:
+                self._auto_evidence_stop.set()
         # 半自动:父类切到手动会顺手停掉唤醒监听,但那停掉的是「自动认领」而不是
         # 「收单」。前端推来的 task.created 由 WakeServer 自己落 inbox,只要 8788
         # 在听就收得到,所以这里立刻把它补回来,别让端口跟着模式一起黑掉。
@@ -481,6 +555,11 @@ class StudioService(PanelService):
     #: 并行上限的硬顶。再多也没意义：每个并行任务都要独占一份模型会话、
     #: 一份 worktree、一次 git push，本机资源先撑不住，而面板也看不过来。
     MAX_PARALLEL_LIMIT = 8
+
+    #: 同一单两次「自动补证据」之间的最小间隔。一次动作包含只读探测 + 可能的
+    #: 模型调用 + 写交接仓 Git + 一轮 deliver（含部署等待），远不止几秒；
+    #: 90 秒足够走完一轮，又不至于失败后长时间不重试。
+    AUTO_EVIDENCE_COOLDOWN_SECONDS = 90.0
 
     def _parallel_requested(self) -> int:
         """自动配置里要求的并行数（已夹到 1..MAX_PARALLEL_LIMIT）。"""
@@ -600,6 +679,20 @@ class StudioService(PanelService):
             getattr(self._pending, "provider", None) or studio.get("provider"),
             effort or studio.get("effort"),
         )
+        # 最后一道保险：宿主 `AgentModel.current()` 要求 provider 和 model 同时
+        # 非空，否则第一条 turn 就抛「has no provider/model」。_dispatch_target
+        # 已经尽力补了，这里再兜一次——带着 model 派出去却漏了 provider，等于
+        # 让整单在开工前就已经死了，而这完全可以在这里拦下。
+        if target_model and not target_provider:
+            rows = studio.get("models") or []
+            candidates = self._providers_for_model(target_model, rows)
+            if candidates:
+                target_provider = candidates[0]
+            else:
+                raise ConfigError(
+                    f"模型 {target_model!r} 没有可用的 provider，无法派单；"
+                    "请先在面板里重新选择模型"
+                )
         return DshAgentRunner(
             bridge_url=self._require_route(),
             token=studio_token(),
@@ -629,6 +722,489 @@ class StudioService(PanelService):
             return conflict_sandbox_runner(selected, *args, **kwargs)
         return resolve
 
+    # -- AI 证据草稿 ----------------------------------------------------------
+    def evidence_options(self) -> dict:
+        """「AI 生成证据」弹窗要的选项：和跑实现用的是同一份模型目录。
+
+        刻意**不**复用 run_options 里 codex/zcode 那两个执行器：证据草稿是纯文本
+        生成，只需要能路由到模型的 provider+model+effort，多给执行器只会让人
+        以为可以拿 codex 的模型来写证据。
+        """
+        studio = self._studio_state()
+        models = list(studio.get("models") or [])
+        chosen = studio.get("model")
+        chosen_provider = studio.get("provider")
+        return {
+            "executor": "dsh",
+            "models": models,
+            "selected_model": chosen,
+            "selected_provider": chosen_provider,
+            "efforts": self._efforts_for(chosen, chosen_provider),
+            "selected_effort": studio.get("effort"),
+            "max_length": _evidence.MAX_LENGTH,
+            "min_length": _evidence.MIN_LENGTH,
+        }
+
+    def generate_evidence(
+        self,
+        task_id: str,
+        *,
+        model: str | None = None,
+        provider: str | None = None,
+        effort: str | None = None,
+        submit: bool = False,
+        deliver_after: bool = False,
+        facts: dict | None = None,
+        body: str | None = None,
+    ) -> dict:
+        """用选定的模型+思考档位写一版业务证据草稿，可选直接提交并重跑验收。
+
+        为什么要人显式给 model/provider：宿主的 `AgentModel.current()` 要求两者
+        同时非空，空 provider 不是「跟随」而是必炸。这里沿用 `_dispatch_target`
+        做同样的规整，然后**当且仅当**人明确要提交时才写进交接仓。
+
+        `submit=False`（默认）只返回草稿给人看。证据一旦提交会进 Git 历史，
+        自动提交会让人在没读过的情况下把模型编的事实写进交接仓——这正是本项目
+        反复强调不能做的事。
+
+        `body`：调用方已经有的最终文本（人改过的，或纯手工粘贴的）。给了就
+        **不再调模型**——重新生成会把人改的内容冲掉。
+        """
+        task = self._store(push=False).peek(task_id)
+        if not isinstance(task, dict) or task.get("id") != task_id:
+            raise HandoffError(f"任务不存在: {task_id}")
+
+        supplied = (body or "").strip()
+        if supplied:
+            draft = _evidence.from_report(supplied, task=task)
+            out = {
+                "id": task_id,
+                "attempt": task.get("attempt"),
+                "status": task.get("status"),
+                "model": None,
+                "provider": None,
+                "effort": None,
+                "body": draft["body"],
+                "length": len(draft["body"]),
+                "ok": draft["ok"],
+                "error": draft["error"],
+                "warnings": draft["warnings"],
+                "generated": False,
+                "submitted": False,
+                "deliver": None,
+            }
+        else:
+            out = self._draft_with_model(
+                task, model=model, provider=provider, effort=effort, facts=facts
+            )
+
+        if not out["ok"] or not submit:
+            return out
+        if task.get("status") != "deployed":
+            raise ConflictError(f"只有 deployed 状态才能补交证据（当前 {task.get('status')}）")
+        out["submit"] = self._submit_evidence_text(task_id, out["body"])
+        out["submitted"] = True
+        if deliver_after:
+            out["deliver"] = self.deliver(task_id)
+        return out
+
+    def _call_model(
+        self,
+        prompt: str,
+        *,
+        model: str | None,
+        provider: str | None,
+        effort: str | None,
+        what: str,
+    ) -> tuple[str, tuple]:
+        """调一次无工具模型，返回 (文本, (model, provider, effort))。
+
+        生成证据和问答采集共用这一段：两者都只需要「给一段提示词，拿回文本」，
+        差别只在提示词和拿回文本后的处理。
+        """
+        studio = self._studio_state()
+        target_model, target_provider, target_effort = self._dispatch_target(
+            model or studio.get("model"),
+            provider or studio.get("provider"),
+            effort or studio.get("effort"),
+        )
+        if not target_model or not target_provider:
+            raise ConfigError(
+                "请先在弹窗里选择模型（provider 与 model 必须成对），否则无法调用模型"
+            )
+
+        from handoff.http_client import HttpClient
+
+        client = HttpClient(
+            timeout=float(self.config.codex.timeout_seconds), allow_private=True, retries=0
+        )
+        response = client.request(
+            "POST",
+            f"{self._require_route()}/evidence/draft",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {studio_token()}",
+            },
+            body=json.dumps(
+                {
+                    "prompt": prompt,
+                    "provider": target_provider,
+                    "model": target_model,
+                    **({"effort": target_effort} if target_effort else {}),
+                }
+            ),
+        )
+        if response.status != 200:
+            raise HandoffError(f"{what}失败（HTTP {response.status}）：{clean(response.body, 400)}")
+        payload = json.loads(response.body or "{}")
+        return str(payload.get("text") or ""), (target_model, target_provider, target_effort)
+
+    def interview_evidence(
+        self,
+        task_id: str,
+        *,
+        model: str | None = None,
+        provider: str | None = None,
+        effort: str | None = None,
+        known: str | None = None,
+        qa: list[dict] | None = None,
+    ) -> dict:
+        """问「还缺哪些观测数据」，让人去取。
+
+        与 `generate_evidence` 的差别：那条路径假设数据已在手上，直接写正文；
+        这条路径假设**数据不在手上**，先出问题清单。
+
+        `qa` 是「问题 → 回答」的累积记录。传进来会并进 `known` 再问一次，这样
+        第二轮只会问**还没答**的部分，不会从头重复。
+        """
+        task = self._store(push=False).peek(task_id)
+        if not isinstance(task, dict) or task.get("id") != task_id:
+            raise HandoffError(f"任务不存在: {task_id}")
+
+        if task.get("require_business_evidence") is not True:
+            raise ConflictError("这单没有要求业务证据，不需要采集问答数据")
+
+        context = _interview.merge_answers(known, qa or [])
+        facts = {"rejection": self._evidence_rejection(task)}
+        prompt = _interview.build_questions_prompt(task, facts, known=context)
+        text, target = self._call_model(
+            prompt, model=model, provider=provider, effort=effort, what="生成问题清单"
+        )
+        questions = _interview.parse_questions(text)
+        return {
+            "id": task_id,
+            "attempt": task.get("attempt"),
+            "status": task.get("status"),
+            "model": target[0],
+            "provider": target[1],
+            "effort": target[2],
+            "questions": questions,
+            "count": len(questions),
+            "done": len(questions) == 0,
+            "raw": text[:4000],
+            "answered": context,
+            "message": (
+                "所需数据已齐备，可以生成证据了"
+                if not questions
+                else f"还需要 {len(questions)} 项数据"
+            ),
+        }
+
+    def save_session_cookie(self, raw: str) -> dict:
+        """把用户贴进来的会话写进交接仓。
+
+        面板提供这一步是因为「让人去改文件」并不现实：路径要记、Set-Cookie 属性
+        要剥、格式还容易错。让他贴进来，由这里统一收拾。
+        """
+        return _dev_probe.write_cookie(Path(self.config.root), raw)
+
+    def probe_dev(
+        self,
+        task_id: str,
+        *,
+        payment_id: int | None = None,
+        keyword: str | None = None,
+    ) -> dict:
+        """用交接仓里的会话 cookie 直接去 dev 取只读观测。
+
+        存在的意义：原来的流程要人自己开 DevTools、找请求、复制 JSON 再贴回来。
+        那一步既费事又容易贴错（比如把整串 Set-Cookie 当请求头）。会话本来就在
+        本地，取数应该由服务端做。**只读**，且 cookie 不会出现在返回值里。
+        """
+        task = self._store(push=False).peek(task_id)
+        if not isinstance(task, dict) or task.get("id") != task_id:
+            raise HandoffError(f"任务不存在: {task_id}")
+
+        deployment = task.get("deployment") or {}
+        base_url = str(deployment.get("url") or "").rstrip("/")
+        if not base_url:
+            raise ConflictError("任务单没有记录部署地址，无法探测")
+
+        root = Path(self.config.root)
+        # paymentId 优先取需求里写明的那个；写死 86 只对某一张单成立，
+        # 换一张单就会去探测别人的数据。
+        pid = int(payment_id) if payment_id else _auto_evidence.payment_id_from(
+            task, _dev_probe.DEFAULT_PAYMENT_ID
+        )
+        result = _dev_probe.probe(
+            root,
+            base_url,
+            payment_id=pid,
+            keyword=keyword,
+            timeout=float(self.config.codex.timeout_seconds),
+        )
+        return {
+            "id": task_id,
+            "attempt": task.get("attempt"),
+            "status": task.get("status"),
+            "payment_id": pid,
+            **result,
+        }
+
+    # -- 自动补证据：无人值守走完「待补证据」这一档 ---------------------------
+    def auto_evidence_sweep(self) -> list[dict]:
+        """扫一遍「自动检查通过、待补证据」的任务，能推的自己推完。
+
+        这是整条链里唯一还需要人点四下（取数 / 生成 / 提交 / 验收）的地方。
+        现在合成一次扫描，每一单的动作与理由都记进 `self._auto_evidence_history`
+        供面板显示——**不动的也要说清为什么不动**，否则人只会看到任务一直停着。
+
+        安全边界（与 `auto_evidence.decide` 一一对应）：
+
+        - 只有 `deployed + awaiting_business_evidence` 且 `auto_evidence` 开着才动；
+        - 探测拿不到真实观测时**什么都不写**，只记原因，等下次扫描；
+        - 提交走引擎自己的 `cmd_submit_evidence`（有 attempt/状态/脱敏校验）；
+        - `accept` 只在 `auto_accept` 显式打开时执行，默认不替人签字。
+        """
+        if not self._auto_evidence_enabled():
+            return []
+        try:
+            tasks = self._store(push=False).peek_tasks(
+                status=["deployed", "verified"]
+            )
+        except HandoffError:
+            return []
+        fired: list[dict] = []
+        for task in tasks:
+            task_id = task.get("id")
+            if not task_id:
+                continue
+            if not self._auto_evidence_due(task_id):
+                continue
+            record = {"task_id": task_id, "at": iso(), "action": None, "reason": None, "error": None}
+            try:
+                outcome = self._auto_evidence_one(task)
+                record.update(outcome)
+                if outcome.get("action") in ("evidence", "accept"):
+                    fired.append(dict(record))
+            except ConflictError as exc:
+                # 验收锁被占：本轮到此为止，别把后面的单也一起拖住。
+                record["error"] = exc.message
+                self._auto_evidence_history.append(record)
+                del self._auto_evidence_history[:-10]
+                break
+            except (HandoffError, ConfigError) as exc:
+                record["error"] = getattr(exc, "message", None) or str(exc)
+            except Exception as exc:  # noqa: BLE001 - 单轮扫描失败不能带崩自动线程
+                record["error"] = f"{type(exc).__name__}: {exc}"
+            self._auto_evidence_history.append(record)
+            del self._auto_evidence_history[:-10]
+            self._auto_evidence_cooldown[task_id] = time.monotonic()
+        return fired
+
+    def _auto_evidence_enabled(self) -> bool:
+        return self._panel_state["auto"].get("auto_evidence") is True
+
+    def _auto_accept_enabled(self) -> bool:
+        return self._panel_state["auto"].get("auto_accept") is True
+
+    def _auto_evidence_due(self, task_id: str) -> bool:
+        """同一单的冷却：探测要打网络、提交要写 Git，不能每轮都来一遍。"""
+        last = self._auto_evidence_cooldown.get(task_id)
+        if last is None:
+            return True
+        return (time.monotonic() - last) >= self.AUTO_EVIDENCE_COOLDOWN_SECONDS
+
+    def _auto_evidence_one(self, task: dict) -> dict:
+        """对一单执行一次决策；返回 `{action, reason, ...}`。"""
+        task_id = task["id"]
+        probe = None
+        # 只有确实需要证据时才去探测（避免对 verified 的单白打网络请求）。
+        if (task.get("status") == "deployed"
+                and task.get("require_business_evidence") is True
+                and (task.get("result") or {}).get("verification_outcome")
+                == _auto_evidence.AWAITING):
+            probe = self._auto_probe(task)
+        decision = _auto_evidence.decide(
+            task, probe, auto_accept=self._auto_accept_enabled()
+        )
+        action = decision["action"]
+        if action == "idle":
+            return {"action": "idle", "reason": decision["reason"]}
+
+        if action == "accept":
+            # 到这里说明 auto_accept 是开的、状态也确实是 verified。
+            self.accept(task_id, reason="自动验收：自动检查与业务证据均已通过")
+            return {"action": "accept", "reason": decision["reason"]}
+
+        # action == "evidence"：真正写正文、提交、重跑验收。
+        obs = _auto_evidence.observation(probe or {})
+        prose = self._auto_evidence_prose(task, obs)
+        body = _auto_evidence.compose(task, obs or {}, prose)
+        draft = _evidence.from_report(body, task=task)
+        if not draft["ok"]:
+            # 生成出来的正文没通过自己的脱敏/长度校验：不提交，把原因带出去。
+            return {
+                "action": "idle",
+                "reason": f"自动生成的证据未通过校验：{draft['error']}",
+                "warnings": draft.get("warnings") or [],
+            }
+        submitted = self._submit_evidence_text(task_id, draft["body"])
+        delivered = self.deliver(task_id)
+        return {
+            "action": "evidence",
+            "reason": decision["reason"],
+            "revision": (submitted or {}).get("revision"),
+            "deliver": (delivered or {}).get("result"),
+            "warnings": draft.get("warnings") or [],
+        }
+
+    def _auto_probe(self, task: dict) -> dict:
+        """只读探测；异常一律折成带原因的结果，让上层按「拿不到」处理。"""
+        deployment = task.get("deployment") or {}
+        base_url = str(deployment.get("url") or "").rstrip("/")
+        if not base_url:
+            return {"error": "任务单没有记录部署地址，无法探测", "checks": {}}
+        pid = _auto_evidence.payment_id_from(task)
+        if pid is None:
+            return {"error": "需求里没有可用的 paymentId，无法探测（不猜默认单）", "checks": {}}
+        try:
+            return _dev_probe.probe(
+                Path(self.config.root),
+                base_url,
+                payment_id=pid,
+                timeout=float(self.config.codex.timeout_seconds),
+            )
+        except Exception as exc:  # noqa: BLE001 - 探测失败要如实记原因，不能吞
+            return {"error": f"探测失败：{str(exc)[:300]}", "checks": {}}
+
+    def _auto_evidence_prose(self, task: dict, obs: dict | None) -> str | None:
+        """让模型写「根因/未覆盖」那部分散文；失败或不一致就返回 None。
+
+        为什么允许返回 None：正文可以只由事实块组成（全是真数据）。宁可少一段
+        分析，也不要为了凑字数把模型编的话写进交接仓。
+        """
+        if obs is None:
+            return None
+        facts = {
+            "observed": json.dumps(
+                {k: obs.get(k) for k in ("observed_sha", "detail", "checks")},
+                ensure_ascii=False,
+            ),
+            "test_output": None,
+        }
+        try:
+            out = self._draft_with_model(
+                task, model=None, provider=None, effort=None, facts=facts
+            )
+        except (HandoffError, ConfigError):
+            return None
+        if not out.get("ok"):
+            return None
+        prose = out.get("body") or ""
+        # 与实测矛盾（自称拿不到）或压根没有观测字段：都退回纯事实正文。
+        if _auto_evidence.has_conflicting_gap_claim(prose):
+            return None
+        if not _auto_evidence.has_observation(prose):
+            return None
+        return prose
+
+    def _draft_with_model(
+        self,
+        task: dict,
+        *,
+        model: str | None,
+        provider: str | None,
+        effort: str | None,
+        facts: dict | None,
+    ) -> dict:
+        """真正调一次模型拿草稿。与 generate_evidence 拆开是为了让「已有正文」
+        那条路径完全不碰网络（也就不会因为选错模型而失败）。"""
+        merged = dict(facts or {})
+        if not merged.get("rejection"):
+            merged["rejection"] = self._evidence_rejection(task)
+        prompt = _evidence.build_prompt(task, merged)
+        text, target = self._call_model(
+            prompt, model=model, provider=provider, effort=effort, what="生成证据"
+        )
+        target_model, target_provider, target_effort = target
+        draft = _evidence.from_report(text, task=task)
+        return {
+            "id": task["id"],
+            "attempt": task.get("attempt"),
+            "status": task.get("status"),
+            "model": target_model,
+            "provider": target_provider,
+            "effort": target_effort,
+            "body": draft["body"],
+            "length": len(draft["body"]),
+            "ok": draft["ok"],
+            "error": draft["error"],
+            "warnings": draft["warnings"],
+            "generated": True,
+            "submitted": False,
+            "deliver": None,
+        }
+
+    def _evidence_rejection(self, task: dict) -> str:
+        """从事件里捞最近一次退回意见，喂给模型让它正面回应。
+
+        「退回」在引擎里是 `task.status_changed` 且 from=verified 的那一条，
+        其 summary 就是前端写的退回理由。
+        """
+        try:
+            events = self._store(push=False).events(task["id"])
+        except Exception:  # noqa: BLE001 - 取不到事件不该让生成失败
+            return ""
+        for event in reversed(list(events or [])):
+            if event.get("type") != "task.status_changed":
+                continue
+            if event.get("from_status") == "verified":
+                return str(event.get("summary") or "")
+        return ""
+
+    def _submit_evidence_text(self, task_id: str, body: str) -> dict:
+        """把证据正文写成临时文件并走引擎自身的 submit-evidence。
+
+        直接复用引擎 CLI 的那条路径（而不是自己 store.update），原因是那里有
+        attempt 校验、状态校验和引擎自己的脱敏/长度校验——绕过它等于绕过保证。
+        """
+        import tempfile
+
+        from handoff import cli as engine_cli
+
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".md", encoding="utf-8", delete=False
+        )
+        try:
+            handle.write(body)
+            handle.close()
+            args = argparse.Namespace(
+                task_id=task_id,
+                attempt=int(self._store(push=False).peek(task_id).get("attempt") or 1),
+                from_file=handle.name,
+                actor="studio-evidence",
+                no_push=False,
+                json=True,
+            )
+            return engine_cli.cmd_submit_evidence(args, self.config)
+        finally:
+            try:
+                os.unlink(handle.name)
+            except OSError:
+                pass
+
     # -- 状态 ----------------------------------------------------------------
     def state(self) -> dict:
         # 先把模型目录更新一次（有节流），面板的下拉才有内容可填
@@ -656,6 +1232,27 @@ class StudioService(PanelService):
             "effective": self._max_concurrent_runs(),
             "limit": self.MAX_PARALLEL_LIMIT,
             "note": self._dispatch_note(),
+        }
+        # 自动补证据：开关、线程在不在、最近几轮做了什么。
+        # 「没动」也要有理由，否则人只会看到任务一直停在「自动检查通过，待补证据」。
+        # 开关状态取自 `self._panel_state`（父类的 state() 只回它认识的那几个 auto
+        # 键，studio 自己的两个开关不在里面，直接读那个副本会永远读到默认值）。
+        state["auto_evidence"] = {
+            "enabled": self._auto_evidence_enabled(),
+            "auto_accept": self._auto_accept_enabled(),
+            "running": bool(
+                self._auto_evidence_thread is not None
+                and self._auto_evidence_thread.is_alive()
+            ),
+            "interval_seconds": self.AUTO_EVIDENCE_INTERVAL_SECONDS,
+            "history": list(self._auto_evidence_history[-5:]),
+        }
+        # 让面板顶栏也能读到这两个开关：它们只存在于 studio 的状态文件里，
+        # 父类那份 state["auto"] 里没有。
+        state["auto"] = {
+            **(state.get("auto") or {}),
+            "auto_evidence": self._auto_evidence_enabled(),
+            "auto_accept": self._auto_accept_enabled(),
         }
         return state
 
@@ -689,6 +1286,72 @@ class StudioService(PanelService):
                 hits.append(str(p))
         return hits[0] if len(hits) == 1 else None
 
+    def _providers_for_model(self, model: str | None, rows: list) -> list[str]:
+        """模型 id 在目录里能走的全部 provider（按目录顺序，去重）。"""
+        if not model:
+            return []
+        hits: list[str] = []
+        for item in rows or []:
+            if not isinstance(item, dict) or item.get("id") != model:
+                continue
+            p = item.get("provider")
+            if p and str(p) not in hits:
+                hits.append(str(p))
+        return hits
+
+    def _resolve_provider(self, model: str | None, provider: str | None, rows: list) -> tuple[str | None, str | None]:
+        """把 (model, provider) 落成一条真实可路由的组合。
+
+        返回 `(provider, error)`：能定位就给出 provider，定位不了就给错误文案。
+
+        三种情况必须分开——混成一种就是「明明选得到却跑不了」：
+
+          1. 给的 provider 对得上这个模型：原样用；
+          2. 对不上，但模型在目录里只属于**一个** provider：改成那一个（无害纠正，
+             模型没选错，只是路由信息丢了）；
+          3. 对不上，且模型挂在**多个** provider 下：不能猜。但这不是「模型不可
+             用」——它在那些 provider 下都是可路由的，只是调用方没说清是哪条。
+             此时给出候选，让调用方补一个 provider 即可，而不是逼人换模型。
+        """
+        if not model:
+            return provider, None
+        if not rows:
+            # 目录没到：拿不到元数据不等于不可路由，按调用方的选择放行
+            return provider, None
+        hits = self._providers_for_model(model, rows)
+        if not hits:
+            # 目录有内容但没有这个模型：确实不可路由，但不夸大原因
+            return provider, f"模型 {model!r} 不在当前可用模型目录里；请重新选择模型"
+        if provider and provider in hits:
+            return provider, None
+        if len(hits) == 1:
+            return hits[0], None
+        choices = "、".join(hits)
+        if provider:
+            return None, (
+                f"模型 {model!r} 不属于 provider {provider!r}；"
+                f"它在目录里有多个可用 provider（{choices}），请指定其中一个"
+            )
+        return None, (
+            f"模型 {model!r} 在目录里有多个可用 provider（{choices}），"
+            "请指定其中一个后重试"
+        )
+
+    def _note_dispatch_route(self, model: str, provider: str, candidates: list[str]) -> None:
+        """自动挑路由时留个痕：出了怪事能查「为什么走了这一条」。"""
+        others = "、".join(c for c in candidates if c != provider)
+        try:
+            log = getattr(self, "_logger", None)
+            if log is not None:
+                log.info(
+                    "handoff studio: 模型 %s 同时可用 %s，按目录顺序选用 %s",
+                    model,
+                    others,
+                    provider,
+                )
+        except Exception:  # noqa: BLE001 - 记账失败不能影响派单
+            pass
+
     # -- 执行 ----------------------------------------------------------------
     def run_task(self, task_id: str, *, executor: str = "dsh", **kwargs) -> dict:
         executor = self._ensure_executor(executor)
@@ -700,30 +1363,43 @@ class StudioService(PanelService):
             kwargs["model"] = kwargs["model"] or studio.get("model")
             kwargs["effort"] = kwargs["effort"] or studio.get("effort")
             model = kwargs["model"]
-            provider = (provider or "").strip() or studio.get("provider")
+            # 调用方显式给了 provider = 人指定了这条路由，选错要当场报错；没给则是
+            # 自动派单那条路（父类 `_auto_loop` 只传 model），此时沿用面板存着的
+            # provider，但**不因为同名多路由把整单拒掉**——那会让人配好的自动模式
+            # 静默停摆。真正的纠正/留空交给 `_build_runner` 里的 `_dispatch_target`。
+            explicit_provider = str(provider or "").strip() or None
+            provider = explicit_provider or studio.get("provider")
+            # 自动派单（父类 `_auto_loop` 只传 model、不传 provider）优先用「自动配置」
+            # 里存的那条路由：那是人在自动配置弹窗里为这条模型选定的 provider，
+            # 比 studio 键里那个「上一次手动选择」更贴近这一单的意图。
+            if not explicit_provider and kwargs.get("trigger") == "auto":
+                auto_provider = str((self._panel_state.get("auto") or {}).get("provider") or "").strip()
+                if auto_provider:
+                    provider = auto_provider
             rows = studio.get("models") or []
-            # 关键校验：模型必须属于选定的 provider。前端执行弹窗只传 model id、
-            # 不传 provider，后端此前 fallback 到全局 provider，导致「gpt-6.2-sol
+            # 关键校验：模型必须属于选定的 provider。前端执行弹窗此前只传 model id、
+            # 不传 provider，后端 fallback 到全局 provider，导致「gpt-6.2-sol
             # + workbuddy」这类错配被派到宿主，第一轮直接 UNKNOWN_MODEL、拿不到
             # 结构化结果，被误判为 invalid_output。这里按目录纠正：模型在目录里
-            # 只对应一个 provider 时自动切过去；同名多 provider（无法判定）时
-            # 明确拒绝，让调用方重新选，绝不静默派错。
+            # 只对应一个 provider 时自动切过去；同名多 provider 时，人显式选了就
+            # 明确拒绝并列出候选，自动派单则按目录顺序挑第一个。
+            #
+            # **绝不能留空**：宿主的 `AgentModel.current()` 是
+            # `provider && model ? toSelection(...) : undefined`，provider 为空就抛
+            # 「agent ... has no provider/model」。空 provider 不是「跟随」，是必炸。
             if model and rows:
-                belongs = any(
-                    isinstance(item, dict)
-                    and item.get("id") == model
-                    and item.get("provider") == provider
-                    for item in rows
-                )
-                if not belongs:
-                    resolved = self._provider_for_model(model, rows)
-                    if resolved:
-                        provider = resolved
-                    else:
-                        raise ConfigError(
-                            f"模型 {model!r} 不属于 provider {provider!r}，"
-                            "且在可用模型目录里无法唯一定位其 provider；请重新选择模型"
-                        )
+                resolved, problem = self._resolve_provider(model, provider, rows)
+                if not problem:
+                    provider = resolved
+                elif explicit_provider or not self._providers_for_model(model, rows):
+                    # 人显式选错的，或目录里根本没有这个模型：都是真错误，报出来
+                    raise ConfigError(problem)
+                else:
+                    # 自动派单 + 同名多路由：猜不得，但也不能留空（见上），
+                    # 按目录顺序挑第一条可用路由，并在日志里说清楚选了哪条。
+                    candidates = self._providers_for_model(model, rows)
+                    provider = candidates[0]
+                    self._note_dispatch_route(model, provider, candidates)
             # 换 provider 后旧档位可能不适用，按新 (model, provider) 重算；
             # 新组合不支持时清空，交给执行器用模型默认档位。
             known, allowed = self._declared_efforts(model, provider)
@@ -759,7 +1435,14 @@ class StudioService(PanelService):
                 for key in ("auto_commit", "wait_deployment", "auto_merge"):
                     if kwargs.get(key) is None:
                         kwargs[key] = auto.get(key)
-                if not kwargs.get("work_dir"):
+                # 只有「没有显式指定复用工作区」时才回退到会话 cwd。
+                # `reuse_worktree` 与 `work_dir` 是两条互斥的路：前者是隔离
+                # worktree 复用（照常提交、推送、建 PR），后者是「目录模式」
+                # （不建 worktree、默认不提交不推送）。把会话 cwd 塞进 work_dir
+                # 会让本该走隔离链路的续跑退化成目录模式——上一轮的改动既不
+                # 复用也不交付，成果静默丢失（ho-20261211-01M9HH30H6NJ7CFC9VVNAE67PX
+                # 手工续跑时就是这样把 216 行成果挡在交付链路外）。
+                if not kwargs.get("work_dir") and not kwargs.get("reuse_worktree"):
                     found = session_index.last_session(session_index.index_path(self.root), task_id)
                     cwd = str((found or {}).get("cwd") or "").strip()
                     if cwd and Path(cwd).is_dir():
@@ -870,14 +1553,19 @@ class StudioService(PanelService):
         return {"task_id": task_id, "session": stored}
 
     # -- 面板执行对话框要的选项 ---------------------------------------------
-    def run_options(self, model: str | None = None) -> dict:
+    def run_options(self, model: str | None = None, provider: str | None = None) -> dict:
         """执行弹窗需要的全部选项。
 
         与原面板 /api/state 里的 executor_options 同形，但 dsh 分支额外给出
         「按模型可选的档位」，这样换模型时档位下拉能立刻跟着变。
+
+        `provider` 一起参与：同一个 model id 会挂在多个 provider 下（`gpt-6.1-terra`
+        同时在 openai-codex 与 workbuddy-global），档位还可能不同；只按 model 取
+        会拿到另一条路由的那组档位。
         """
         studio = self._studio_state()
         chosen = (model or "").strip() or studio.get("model")
+        chosen_provider = (provider or "").strip() or studio.get("provider")
         return {
             "executors": [
                 {
@@ -887,7 +1575,10 @@ class StudioService(PanelService):
                     "note": "用 DSH 宿主里的模型跑实现",
                     "models": list(studio.get("models") or []),
                     "selected_model": chosen,
-                    "efforts": self._efforts_for(chosen, studio.get("provider")),
+                    # 面板用 `provider/model` 作下拉的 value，所以两段都要给：
+                    # 少了这段，打开弹窗时已保存的选择对不上任何一个选项。
+                    "selected_provider": chosen_provider,
+                    "efforts": self._efforts_for(chosen, chosen_provider),
                     "selected_effort": studio.get("effort"),
                     # 自动配置里的候选模型链：面板据此画「额度用完接着用」那一列
                     "fallbacks": self.fallback_options(),
@@ -1006,6 +1697,16 @@ class StudioService(PanelService):
                 for key in ("mode", "auto"):
                     if key in disk and isinstance(disk[key], type(self._panel_state.get(key))):
                         self._panel_state[key] = disk[key]
+            # 磁盘上的 auto 可能是老版本写的，里面没有 studio 自己的键
+            # （auto_evidence / auto_accept）。整份覆盖会把内存里的默认值一起抹掉，
+            # 表现成「开关明明开着，重启后又变回关」——盘上没有不等于要设成关，
+            # 缺的键按默认补回来。用模块常量而不是 _default_state()：后者要读
+            # config.panel，没必要为了补缺省键把配置加载拖进来。
+            auto = self._panel_state.get("auto")
+            if isinstance(auto, dict):
+                for key, default in AUTO_EVIDENCE_DEFAULTS.items():
+                    if key not in auto:
+                        auto[key] = default
             studio = self._studio_state()
             studio.update({k: v for k, v in patch.items() if v is not None or k in clear})
             self._panel_state["studio"] = studio
@@ -1216,10 +1917,23 @@ class StudioService(PanelService):
         rows = self._studio_state().get("models") or []
         provider = str(provider or "").strip() or None
         if model and rows:
-            if provider and not self._catalog_has(model, provider, rows):
-                provider = self._provider_for_model(model, rows) or provider
-            elif not provider:
-                provider = self._provider_for_model(model, rows) or provider
+            # 与 run_task 同一条规则：能唯一定位就纠正过去。
+            #
+            # 同名多路由时**必须**挑一条，不能把 provider 留空：宿主的
+            # `AgentModel.current()` 是 `provider && model ? toSelection(...) : undefined`，
+            # 只要 provider 为空就直接抛
+            # 「agent ... has no provider/model: set AgentOptions.provider ...」。
+            # 也就是说「留空交宿主按 model 路由」这条路根本不存在——留空等于让
+            # 这一单在第一条 turn 就死。挑不出唯一答案时按下述顺序兜底：
+            #   1. 调用方给的 provider 只要在候选里就留着；
+            #   2. 否则用候选里第一个（目录顺序，宿主自己排的优先级）。
+            resolved, _problem = self._resolve_provider(model, provider, rows)
+            if resolved:
+                provider = resolved
+            else:
+                candidates = self._providers_for_model(model, rows)
+                if candidates:
+                    provider = candidates[0]
         known, allowed = self._declared_efforts(model, provider, rows=rows)
         if effort and known and effort not in allowed:
             effort = None
@@ -1233,8 +1947,10 @@ class StudioService(PanelService):
         这里做三件事：
           1. 丢掉落不到目录里的条目（模型被下架 / 手改错了名字），并在状态里
              留下原因——静默丢弃会让人以为配置没保存；
-          2. 按目录把 (model, provider) 对齐：只给了 model 就按目录唯一命中补
-             provider，命中不唯一则保留空 provider（宿主会按 model 路由）；
+          2. 按目录把 (model, provider) 对齐：只给了 model 就按目录补 provider，
+             **永远补到一条具体路由**（同名多路由时取目录顺序第一条）——宿主的
+             `AgentModel.current()` 要求 provider 非空，留空等于让这条候选在轮到
+             它的时候必然失败；
           3. 档位按该模型自己声明的集合校验，不支持就清空用默认（与主模型同一
              条规则：显式给了错的档位才该报错，候选链里的旧档位属于前者之外的
              历史残留）。
@@ -1255,6 +1971,13 @@ class StudioService(PanelService):
                 provider = self._provider_for_model(model, rows) or ""
             elif not provider:
                 provider = self._provider_for_model(model, rows) or ""
+            if not provider and rows:
+                # 同名多路由（_provider_for_model 判不出唯一）时不能留空：候选链
+                # 里一条 provider 为空的条目，轮到它就会抛「has no provider/model」，
+                # 而这恰恰发生在主模型刚失败、最需要它接上的时候。按目录顺序挑第一条。
+                candidates = self._providers_for_model(model, rows)
+                if candidates:
+                    provider = candidates[0]
             if rows and not self._catalog_has(model, provider, rows):
                 # 目录里有内容但找不到这个模型：它已经不可路由了，跳过
                 continue
@@ -1498,8 +2221,45 @@ class StudioService(PanelService):
             target=wait_done, name=f"studio-deliver-notify-{task_id}", daemon=True
         ).start()
 
+    # -- 自动补证据线程 ------------------------------------------------------
+    #: 扫描周期。比面板轮询（3s）慢得多：每一步都要打网络、写 Git、跑验收，
+    #: 扫得太密只会重复撞冷却。
+    AUTO_EVIDENCE_INTERVAL_SECONDS = 60.0
+
+    def _ensure_auto_evidence_loop(self) -> None:
+        """把自动补证据线程拉起来（幂等）。"""
+        if self._auto_evidence_thread is not None and self._auto_evidence_thread.is_alive():
+            return
+        self._auto_evidence_stop.clear()
+        thread = threading.Thread(
+            target=self._auto_evidence_loop, name="studio-auto-evidence", daemon=True
+        )
+        self._auto_evidence_thread = thread
+        thread.start()
+
+    def _auto_evidence_loop(self) -> None:
+        interval = max(float(self.AUTO_EVIDENCE_INTERVAL_SECONDS), 5.0)
+        # 启动后先等一小会儿：引擎刚起来时插件可能还没公布路由、会话文件也可能
+        # 正在被写入。太早扫一轮只会把「会话缺失」写进历史，误导人。
+        self._auto_evidence_stop.wait(timeout=min(interval, 15.0))
+        while not self._auto_evidence_stop.is_set():
+            try:
+                fired = self.auto_evidence_sweep()
+                for record in fired:
+                    print(
+                        f"[studio] 自动补证据 {record['task_id']}: "
+                        f"{record.get('action')} → {record.get('deliver') or record.get('reason')}",
+                        flush=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 扫描绝不能把线程带崩
+                print(f"[studio] 自动补证据本轮跳过：{exc}", flush=True)
+            self._auto_evidence_stop.wait(timeout=interval)
+
     def shutdown(self) -> None:
         # 先停投递线程：它可能在长退避里，别让进程退出时还挂着数据库连接。
+        stop = getattr(self, "_auto_evidence_stop", None)
+        if stop is not None:
+            stop.set()
         pump = getattr(self, "_notifications", None)
         if pump is not None:
             try:
