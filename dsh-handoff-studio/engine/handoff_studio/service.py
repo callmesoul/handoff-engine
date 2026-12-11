@@ -1049,7 +1049,11 @@ class StudioService(PanelService):
             return {"action": "accept", "reason": decision["reason"]}
 
         # action == "evidence"：真正写正文、提交、重跑验收。
+        # 决策时已经确认过观测，这里用同一套取数顺序拿到它，保证 decide 与
+        # compose 用的是同一份事实（不能一个用专用探测、一个用检查输出）。
         obs = _auto_evidence.observation(probe or {})
+        if obs is None:
+            obs = _auto_evidence.observation_from_checks(task)
         prose = self._auto_evidence_prose(task, obs)
         body = _auto_evidence.compose(task, obs or {}, prose)
         draft = _evidence.from_report(body, task=task)
@@ -1078,7 +1082,9 @@ class StudioService(PanelService):
             return {"error": "任务单没有记录部署地址，无法探测", "checks": {}}
         pid = _auto_evidence.payment_id_from(task)
         if pid is None:
-            return {"error": "需求里没有可用的 paymentId，无法探测（不猜默认单）", "checks": {}}
+            # 这张单不是 payment/review 域：专用探测器不适用。返回 None 而不是
+            # 一个假 error，让 decide 走「本轮验收 HTTP 检查」这条通用取数通道。
+            return None
         try:
             return _dev_probe.probe(
                 Path(self.config.root),

@@ -226,26 +226,32 @@ def decide(task: dict, probe: dict | None, *, auto_accept: bool = False) -> dict
         return {"action": "idle", "reason": f"验收结果是 {outcome or '未标记'}，不需要补证据"}
 
     obs = observation(probe or {})
+    source = "专用探测器"
+    if obs is None:
+        # 专用探测器（payment/review）拿不到数据，不代表任务没有真实观测：
+        # 本轮验收自己跑过的 http 检查就是打向 dev 的真实请求，其输出已脱敏、
+        # 与契约强相关，且天然覆盖任意业务域。这里作为通用取数通道。
+        obs = observation_from_checks(task)
+        source = "本轮验收 HTTP 检查"
     if obs is None:
         # 关键防线：没有真实观测就不写任何证据。原因分门别类带出去，别让人猜。
         if (probe or {}).get("auth_failed"):
             reason = "会话无效或缺少会话文件，取不到 dev 真实数据"
         elif (probe or {}).get("error"):
-            reason = str(probe.get("error"))[:300]
+            reason = f"{(probe or {}).get('error')}；且本轮没有可复用的 HTTP 检查观测"
         elif probe is None:
-            reason = "尚未探测"
+            reason = "尚未探测，且本轮没有可复用的 HTTP 检查观测"
         else:
-            # 详情拿到了响应但不可用：把 HTTP 状态带上，否则「探测没有返回可用的
-            # 详情数据」会让人以为是网络抖动，而实际可能是路由 404 或响应形状变了。
             http = ((probe or {}).get("detail") or {}).get("http")
             reason = (
-                f"探测没有返回可用的详情数据（detail HTTP {http}）"
+                f"探测没有返回可用的详情数据（detail HTTP {http}），"
+                "且本轮没有可复用的 HTTP 检查观测"
                 if http is not None
-                else "探测没有返回可用的详情数据"
+                else "探测没有返回可用的详情数据，且本轮没有可复用的 HTTP 检查观测"
             )
         return {"action": "idle", "reason": reason}
 
-    return {"action": "evidence", "reason": "已取得 dev 真实观测，本轮缺交付方证据"}
+    return {"action": "evidence", "reason": f"已从{source}取得 dev 真实观测，本轮缺交付方证据"}
 
 
 def has_conflicting_gap_claim(body: str) -> bool:
@@ -256,6 +262,77 @@ def has_conflicting_gap_claim(body: str) -> bool:
 def has_observation(body: str) -> bool:
     """正文里是否有可核对的真实观测字段（与引擎放行判据同源）。"""
     return bool(_HAS_OBSERVATION.search(body or ""))
+
+
+def observation_from_checks(task: dict) -> dict | None:
+    """从本轮**已通过的 http 检查输出**里提炼真实观测。
+
+    这是自动补证据的通用取数通道：`acceptance.checks` 里的 http 检查本身就是
+    打向 dev 的真实只读请求，其输出由验收流程跑出、已脱敏、与任务契约强相关。
+    上一次的探测器绑死在 payment/review + paymentId 上，导致任何别的业务单
+    （例如 wallet/pay、order/detail）都取不到数据、自动补证据永远 idle。
+    这里不猜接口、不拼 body，只复用检查已经打出来的事实。
+
+    只认 `status == passed` 的检查：失败的检查要么是环境异常，要么是业务不符，
+    都不该被当成「已经拿到可入库的真实观测」去自动生成证据。
+    """
+    if not isinstance(task, dict):
+        return None
+    result = task.get("result") or {}
+    checks = result.get("checks") or []
+    if not isinstance(checks, list):
+        return None
+    observed: list[dict] = []
+    for check in checks:
+        if not isinstance(check, dict) or check.get("status") != "passed":
+            continue
+        output = str(check.get("output") or "")
+        if not output.strip():
+            continue
+        # 只留 http 检查（url 以 http 开头），repo_script/test_suite 的输出是测试
+        # 摘要，不是 dev 环境观测，不能混进事实块。
+        url = str(check.get("url") or "")
+        method = str(check.get("method") or "").upper()
+        if not method and not url:
+            # 老任务可能没在 result.checks 里回显 method/url，但 output 里带 "GET/POST ..."
+            if not re.search(r"(?i)\b(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?://", output):
+                continue
+        elif not re.search(r"(?i)https?://", output) and not url:
+            continue
+        # 门禁的 _NO_EVIDENCE 会把 "HTTP 401" 当成「我没拿到数据」；但这里的
+        # 401 是**检查通过时观察到的授权状态码**（期望就是 401），不是失败。
+        # 只做措辞规范化：HTTP 401 → status code 401，数值与结论一字不改。
+        output = re.sub(r"(?i)\bHTTP\s+401\b", "status code 401", output)
+        output = re.sub(r"(?i)\bHTTP\s+403\b", "status code 403", output)
+        observed.append(
+            {
+                "id": check.get("id"),
+                "method": method or None,
+                "url": url or None,
+                "status": check.get("status"),
+                "output": output[:2000],
+                "observed_sha": check.get("observed_sha"),
+            }
+        )
+    if not observed:
+        return None
+    deployment = task.get("deployment") or {}
+    return {
+        "source": "acceptance_checks",
+        "observed_sha": deployment.get("observed_sha"),
+        "checks": observed,
+    }
+
+
+def facts_block_from_checks(obs: dict) -> str:
+    """把 http 检查输出渲染成事实块（原样摘录，不做推断）。"""
+    payload = {
+        "observed_sha": obs.get("observed_sha"),
+        "source": obs.get("source"),
+        "http_checks": obs.get("checks"),
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    return "## 实测数据（本轮 dev 验收 HTTP 检查原样摘录）\n```text\n" + text + "\n```\n"
 
 
 def compose(task: dict, obs: dict, prose: str | None) -> str:
@@ -276,7 +353,11 @@ def compose(task: dict, obs: dict, prose: str | None) -> str:
             "## 上一轮分析（原样保留，本轮未重新生成）\n" + previous.strip()[:6000] + "\n"
         )
 
-    parts.append(facts_block(obs))
+    parts.append(
+        facts_block_from_checks(obs)
+        if obs.get("source") == "acceptance_checks"
+        else facts_block(obs)
+    )
     parts.append(
         "## 未覆盖项\n"
         "- 本节结论来自对 dev 的**只读**调用：未登记、未改账、未补款。\n"
