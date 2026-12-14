@@ -70,6 +70,14 @@ function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {
   runInContext(script, context)
   return { getElementById, posted, fetched, timers, window,
     render(rows) { context.testRows = rows; runInContext('tasks = testRows; renderTasks()', context) },
+    renderDetail(task, events = []) {
+      context.testSelection = {id: task.id, task, events}
+      runInContext('selectedTask = testSelection; renderDrawer()', context)
+    },
+    async filter(status) {
+      getElementById('status-filter').value = status
+      await context.refreshTasks(true)
+    },
     async click(taskId) {
       let stopped = false
       await context.returnToSession({ currentTarget: {dataset: {returnSession: taskId}}, stopPropagation() { stopped = true } })
@@ -179,4 +187,54 @@ test('a removed or changed registration never sends a navigation request', async
     assert.deepEqual(page.posted, [])
     assert.match(page.getElementById('toast').textContent, /没有关联的 DSH 会话/)
   }
+})
+
+
+test('frontend status options show Chinese labels but filter by the original schema values', async () => {
+  const page = frontend()
+  const taskSchema = JSON.parse(readFileSync(new URL('../../src/handoff/schemas/task.schema.json', import.meta.url), 'utf8'))
+  const options = [...page.getElementById('status-filter').innerHTML.matchAll(/<option value="([^"]*)">([^<]+)<\/option>/g)]
+  assert.deepEqual(options.slice(1).map((match) => match[1]), taskSchema.$defs.status.enum)
+  assert.deepEqual(options.map((match) => match[2]), [
+    '全部状态', '待认领', '已认领', '进行中', '已交付', '待合并', '已合并', '已部署',
+    '验收中', '后端验收通过', '前端验收通过', '失败', '已取消',
+  ])
+  await page.filter('awaiting_merge')
+  assert.equal(new URL(page.fetched.at(-1), frameOrigin).searchParams.get('status'), 'awaiting_merge')
+})
+
+test('frontend list, detail and events localize statuses without hiding pending evidence', () => {
+  const page = frontend()
+  page.render([
+    {id: 'ho-1', status: 'verified', deployment: 'deployed'},
+    {id: 'ho-2', status: 'frontend_accepted', deployment: 'pending'},
+    {id: 'ho-3', status: 'deployed', deployment: 'deployed', verification_outcome: 'awaiting_business_evidence'},
+    {id: 'ho-4', status: 'failed', deployment: 'timeout'},
+  ])
+  const rows = page.getElementById('task-rows').innerHTML
+  assert.match(rows, /class="chip st-verified">后端验收通过</)
+  assert.match(rows, /class="chip st-frontend_accepted">前端验收通过</)
+  assert.match(rows, /class="chip st-awaiting_business_evidence" title="任务状态：已部署">自动检查通过，待补证据</)
+  assert.match(rows, /<td>已部署<\/td>/)
+  assert.match(rows, /<td>待部署<\/td>/)
+  assert.match(rows, /<td>部署超时<\/td>/)
+
+  page.renderDetail({id: 'ho-1', status: 'verified', deployment: {status: 'deployed'}}, [
+    {type: 'task.status_changed', to_status: 'in_progress', occurred_at: '2026-12-14T00:00:00Z'},
+    {type: 'verification.completed', status: 'verified'},
+  ])
+  const status = page.getElementById('drawer-status')
+  assert.equal(status.textContent, '后端验收通过')
+  const drawer = page.getElementById('drawer-body').innerHTML
+  assert.match(drawer, /部署状态<\/span><span>已部署</)
+  assert.match(drawer, /class="chip st-in_progress">进行中</)
+  assert.match(drawer, /2026-12-14T00:00:00Z/)
+  assert.match(drawer, /class="chip st-verified">后端验收通过</)
+  assert.match(drawer, /id="accept-button">确认前端验收通过</)
+
+  page.renderDetail({id: 'ho-2', status: 'failed', deployment: {status: 'failed'}})
+  assert.match(page.getElementById('drawer-body').innerHTML, /部署状态<\/span><span>部署失败</)
+  page.renderDetail({id: 'ho-3', status: 'deployed', result: {verification_outcome: 'awaiting_business_evidence'}})
+  assert.equal(status.textContent, '自动检查通过，待补证据')
+  assert.equal(status.title, '任务状态：已部署')
 })

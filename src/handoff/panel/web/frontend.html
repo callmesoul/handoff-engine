@@ -82,7 +82,19 @@
   .st-delivered, .st-awaiting_merge { background: #b48cff22; color: var(--purple); }
   .st-merged, .st-deployed, .st-verifying { background: #4fd8e022; color: var(--cyan); }
   .st-awaiting_business_evidence { background: #f5b45522; color: var(--amber); }
-  .st-verified, .st-frontend_accepted { background: #34c98e22; color: var(--green); }
+  .st-verified { background: transparent; color: var(--accent-2); outline: 1px solid currentColor; outline-offset: -1px; }
+  .st-frontend_accepted { background: color-mix(in srgb, var(--green) 20%, transparent); color: var(--green); font-weight: 600; }
+  .st-frontend_accepted::before {
+    content: "";
+    display: inline-block;
+    width: 5px;
+    height: 9px;
+    margin-inline-end: 6px;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+    vertical-align: 1px;
+  }
   .st-failed { background: #ff6b6b22; color: var(--red); }
   .pager { display: flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
   .pager button { padding: 4px 10px; }
@@ -155,18 +167,6 @@
     </div>
     <select id="status-filter" aria-label="按状态筛选">
       <option value="">全部状态</option>
-      <option>open</option>
-      <option>claimed</option>
-      <option>in_progress</option>
-      <option>delivered</option>
-      <option>awaiting_merge</option>
-      <option>merged</option>
-      <option>deployed</option>
-      <option>verifying</option>
-      <option>verified</option>
-      <option>frontend_accepted</option>
-      <option>failed</option>
-      <option>cancelled</option>
     </select>
     <div class="spacer"></div>
     <button id="sync-button" title="显式从交接仓拉取最新任务">⟳ 拉取最新</button>
@@ -296,7 +296,7 @@
     <div class="modal-body">
       <div>确定要取消这个失败任务吗？</div>
       <div class="pre" id="cancel-task-id" style="margin-top:12px"></div>
-      <div class="hint" style="margin-top:10px;color:var(--red)">取消后任务将进入 cancelled 终态，无法恢复。</div>
+      <div class="hint" style="margin-top:10px;color:var(--red)">取消后任务将标记为「已取消」，无法恢复。</div>
     </div>
     <div class="modal-foot">
       <button id="cancel-task-dismiss">返回</button>
@@ -339,14 +339,37 @@ const reportSourceLabels = new Map([
   ["engine", "引擎自动摘要（不算业务证据）"],
 ]);
 
-const knownStatuses = new Set([
-  "open", "claimed", "in_progress", "delivered", "awaiting_merge", "merged",
-  "deployed", "verifying", "verified", "frontend_accepted", "failed", "cancelled"
+// 仅翻译界面文字，筛选值、操作条件和样式仍使用原状态码。
+const taskStatusLabels = new Map([
+  ["open", "待认领"],
+  ["claimed", "已认领"],
+  ["in_progress", "进行中"],
+  ["delivered", "已交付"],
+  ["awaiting_merge", "待合并"],
+  ["merged", "已合并"],
+  ["deployed", "已部署"],
+  ["verifying", "验收中"],
+  ["verified", "后端验收通过"],
+  ["frontend_accepted", "前端验收通过"],
+  ["failed", "失败"],
+  ["cancelled", "已取消"],
 ]);
+const deploymentStatusLabels = new Map([
+  ["pending", "待部署"],
+  ["deployed", "已部署"],
+  ["failed", "部署失败"],
+  ["timeout", "部署超时"],
+]);
+const taskStatusLabel = (status) => taskStatusLabels.get(status) ?? (status || "—");
+const deploymentStatusLabel = (status) => deploymentStatusLabels.get(status) ?? (status || "—");
+const deliverableStatuses = ["merged", "deployed", "verifying"];
+
+function taskStatusDisplay(task) {
+  return isAwaitingBusinessEvidence(task) ? AWAITING_BUSINESS_EVIDENCE_LABEL : taskStatusLabel(task.status);
+}
 
 function statusClass(status) {
-  const value = String(status || "");
-  return knownStatuses.has(value) ? `st-${value}` : "";
+  return taskStatusLabels.has(status) ? `st-${status}` : "";
 }
 
 function safeHttpUrl(value) {
@@ -623,7 +646,10 @@ function renderTasks() {
   body.innerHTML = tasks.map((task) => {
     const deployment = typeof task.deployment === "string"
       ? task.deployment
-      : ((task.deployment || {}).status || "—");
+      : task.deployment?.status;
+    const awaitingEvidence = isAwaitingBusinessEvidence(task);
+    const statusStyle = awaitingEvidence ? "st-awaiting_business_evidence" : statusClass(task.status);
+    const statusTitle = awaitingEvidence ? ` title="任务状态：${escapeHtml(taskStatusLabel(task.status))}"` : "";
     const pr = safeHttpUrl(task.pr_url) ? externalLink(task.pr_url, "PR") : "—";
     const selected = selectedTask && selectedTask.id === task.id ? "selected" : "";
     const title = task.title || "（无标题）";
@@ -632,15 +658,13 @@ function renderTasks() {
            aria-label="返回会话：${escapeHtml(title)}">返回会话</button>`
       : '<span class="muted">—</span>';
     return `<tr data-task-id="${escapeHtml(task.id)}" class="${selected}">
-      <td>${isAwaitingBusinessEvidence(task)
-        ? `<span class="chip st-awaiting_business_evidence" title="deployed">${AWAITING_BUSINESS_EVIDENCE_LABEL}</span>`
-        : `<span class="chip ${statusClass(task.status)}">${escapeHtml(task.status || "—")}</span>`}</td>
+      <td><span class="chip ${statusStyle}"${statusTitle}>${escapeHtml(taskStatusDisplay(task))}</span></td>
       <td class="task-title">${highlight(title, terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
       <td class="mono"><span class="task-id" data-copy-id="${escapeHtml(task.id)}" title="点击复制">${highlight(task.id, terms)}</span></td>
       <td class="mono" title="${escapeHtml(task.frontend_repo || "")}">${highlight(shortRepo(task.frontend_repo), terms)}</td>
       <td class="mono">${highlight(task.repo || "—", terms)}</td>
       <td>${pr}</td>
-      <td>${highlight(deployment, terms)}</td>
+      <td>${highlight(deploymentStatusLabel(deployment), terms)}</td>
       <td class="muted">${escapeHtml(timeAgo(task.updated_at))}</td>
       <td class="task-actions">${sessionButton}</td>
     </tr>`;
@@ -740,16 +764,16 @@ function renderDrawer() {
   const deployment = task.deployment || {};
   const acceptance = task.acceptance || {};
   const scope = task.scope || {};
-  const canDeliver = ["merged", "deployed", "verifying"].includes(task.status);
+  const canDeliver = deliverableStatuses.includes(task.status);
   const canAccept = task.status === "verified";
   const canCancel = task.status === "failed";
 
   byId("drawer-title").textContent = task.title || task.id;
   const status = byId("drawer-status");
   const awaitingEvidence = isAwaitingBusinessEvidence(task);
-  status.textContent = awaitingEvidence ? AWAITING_BUSINESS_EVIDENCE_LABEL : task.status || "—";
+  status.textContent = taskStatusDisplay(task);
   status.className = `chip ${awaitingEvidence ? "st-awaiting_business_evidence" : statusClass(task.status)}`;
-  status.title = awaitingEvidence ? task.status : "";
+  status.title = awaitingEvidence ? `任务状态：${taskStatusLabel(task.status)}` : "";
 
   const sections = [];
   sections.push(`<section class="section"><h3>概况</h3><div class="kv">
@@ -761,7 +785,7 @@ function renderDrawer() {
     <span class="key">提交</span><span class="mono">${escapeHtml(shortSha(result.head_sha))}</span>
     <span class="key">PR</span><span>${externalLink(result.pr_url, result.pr_url)}</span>
     <span class="key">合并 SHA</span><span class="mono">${escapeHtml(shortSha(result.merge_sha))}</span>
-    <span class="key">部署状态</span><span>${escapeHtml(deployment.status || "—")}</span>
+    <span class="key">部署状态</span><span>${escapeHtml(deploymentStatusLabel(deployment.status))}</span>
     <span class="key">目标 / 当前</span><span class="mono">${escapeHtml(shortSha(deployment.target_sha))} / ${escapeHtml(shortSha(deployment.observed_sha))}</span>
     <span class="key">部署地址</span><span>${externalLink(deployment.url, deployment.url)}</span>
     <span class="key">创建 / 更新</span><span>${escapeHtml(task.created_at || "—")}<br>${escapeHtml(task.updated_at || "—")}</span>
@@ -808,24 +832,25 @@ function renderDrawer() {
       buttons.push('<button class="primary" id="deliver-button">拉取交付并验收</button>');
       notes.push(awaitingEvidence
         ? "用 <code>handoffctl submit-evidence</code> 提交本轮脱敏证据，再重新验收"
-        : "验收仅适用于 merged / deployed / verifying");
+        : `仅可对状态为「${deliverableStatuses.map(taskStatusLabel).join("、")}」的任务发起验收`);
     }
     if (canAccept) {
       buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
-      notes.push(acceptance.report ? "请先核对共享报告的证据与结论，再确认接收" : "确认接收仅适用于 verified");
+      notes.push(acceptance.report ? "请先核对共享报告的证据与结论，再确认接收" : `仅可确认「${taskStatusLabel("verified")}」的任务`);
     }
     if (canCancel) {
       buttons.push('<button class="danger" id="cancel-task-button">取消任务</button>');
-      notes.push("取消仅适用于 failed，取消后不可恢复");
+      notes.push(`仅可取消「${taskStatusLabel("failed")}」的任务，取消后不可恢复`);
     }
     sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div><div class="action-note">${notes.join("；")}。</div></section>`);
   }
 
   const timeline = selectedTask.events.slice(-50).map((event) => {
-    const eventStatus = event.status
-      ? ` <span class="chip ${statusClass(event.status)}">${escapeHtml(event.status)}</span>`
+    const eventStatusCode = event.to_status ?? event.status;
+    const eventStatus = eventStatusCode
+      ? ` <span class="chip ${statusClass(eventStatusCode)}">${escapeHtml(taskStatusLabel(eventStatusCode))}</span>`
       : "";
-    const meta = [event.at || event.created_at, event.summary].filter(Boolean).join(" · ");
+    const meta = [event.occurred_at || event.at || event.created_at, event.summary].filter(Boolean).join(" · ");
     return `<div class="event"><div>${escapeHtml(event.type || "event")}${eventStatus}</div><div class="event-meta">${escapeHtml(meta)}</div></div>`;
   }).join("");
   sections.push(`<section class="section"><h3>事件时间线（最近 50 条）</h3><div class="timeline">${timeline || '<div class="muted">暂无事件</div>'}</div></section>`);
@@ -901,7 +926,7 @@ async function submitSecretUpdate() {
 }
 
 async function deliverTask(taskId) {
-  if (!selectedTask || selectedTask.task.id !== taskId || !["merged", "deployed", "verifying"].includes(selectedTask.task.status)) {
+  if (!selectedTask || selectedTask.task.id !== taskId || !deliverableStatuses.includes(selectedTask.task.status)) {
     toast("当前状态不能发起前端验收", true);
     return;
   }
@@ -920,7 +945,7 @@ async function deliverTask(taskId) {
 
 async function acceptTask(taskId) {
   if (!selectedTask || selectedTask.task.id !== taskId || selectedTask.task.status !== "verified") {
-    toast("只有 verified 任务可以确认前端验收通过", true);
+    toast(`只有「${taskStatusLabel("verified")}」的任务可以确认前端验收通过`, true);
     return;
   }
   const button = byId("accept-button");
@@ -938,7 +963,7 @@ async function acceptTask(taskId) {
 
 function cancelTask(taskId) {
   if (!selectedTask || selectedTask.task.id !== taskId || selectedTask.task.status !== "failed") {
-    toast("只有 failed 任务可以取消", true);
+    toast(`只有「${taskStatusLabel("failed")}」的任务可以取消`, true);
     return;
   }
   pendingCancelTaskId = taskId;
@@ -1113,7 +1138,11 @@ byId("session-dialog").addEventListener("close", () => {
   focusSessionButton(sessionDialogTaskId);
   sessionDialogTaskId = null;
 });
-byId("status-filter").addEventListener("change", () => refreshTasks(true));
+const statusFilter = byId("status-filter");
+statusFilter.innerHTML = '<option value="">全部状态</option>' + [...taskStatusLabels].map(([code, label]) =>
+  `<option value="${escapeHtml(code)}">${escapeHtml(label)}</option>`
+).join("");
+statusFilter.addEventListener("change", () => refreshTasks(true));
 byId("search-input").addEventListener("input", () => {
   byId("search-clear").hidden = !byId("search-input").value.trim();
   scheduleSearch();
