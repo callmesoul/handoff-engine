@@ -38,8 +38,8 @@ $CTL deliver <id> --json
 
 按结果分支，原文优先，不要总结成「大概没问题」：
 
-- `verified`：列出检查结果和 `observed_sha`；`warning_count > 0` 时明确写“通过但有警告”，并列出警告的结构化原因。用 `$CTL report <id>` 查阅已有报告；若约定了报告内容，按要求核对结论、证据和未验证项，共享正文不完整时不要 `accept`。`/version` 只证明部署版本、不能替代业务报告。前端验收负责人确认剩余联调及验收通过后，运行 `$CTL accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）标记为 `frontend_accepted`。
-- `awaiting_business_evidence`：报告部署 SHA、检查结果及缺失的业务场景；明确当前为 `deployed`，不能 `accept`。按任务里的数据负责人、授权流程和前端验收负责人/执行人安排补齐脱敏实测证据。目标侧在任务仍为 `deployed` 时运行 `$CTL submit-evidence <id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 是 `$CTL show <id> --json` 显示的当前 attempt（至少为 1）。提交会留审计记录，不会直接推进状态；重新运行 `$CTL deliver <id> --json`。引擎生成的检查摘要、旧轮次报告和来源未知的历史报告不算所需证据。
+- `verified`：列出检查结果和 `observed_sha`；`warning_count > 0` 时明确写“通过但有警告”，并列出警告的结构化原因。用 `$CTL report <id>` 查阅已有报告；若约定了报告内容，按要求核对结论、证据和未验证项，尚待前端实测的场景由前端完成并提供脱敏结果；约定的证据未补齐时不要 `accept`。`/version` 只证明部署版本、不能替代业务报告。前端验收负责人确认剩余联调及验收通过后，运行 `$CTL accept <id> --reason '前端验收通过'`（或让用户点交接面板的「前端已验收」按钮）标记为 `frontend_accepted`。
+- `awaiting_business_evidence`：报告部署 SHA、检查结果及缺失的业务场景；明确当前为 `deployed`，不能 `accept`。按任务分工和授权补证：前端能实测的场景优先由前端执行并提供脱敏结果（含本轮 attempt、环境及观测 SHA）；只有依赖后端内部状态、独有权限或工具的证据才由后端补齐。目标侧汇总后，在任务仍为 `deployed` 时运行 `$CTL submit-evidence <id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 是 `$CTL show <id> --json` 显示的当前 attempt（至少为 1）。提交会留审计记录，不会直接推进状态；重新运行 `$CTL deliver <id> --json`。引擎生成的检查摘要、旧轮次报告和来源未知的历史报告不算所需证据。
 - `failed`：贴失败检查的 `id`、`severity`、`category`、期望/实际值、修复建议与脱敏输出，附 `observed_sha`。
 - `verification_deferred`：明确说明这是可重试的环境异常，任务仍为 `deployed`、未判失败，并给出 `remediation`。
 - `deployment_not_ready`：说明目标 SHA 和当前观测 SHA，让用户决定等还是重部；这不是任务失败。

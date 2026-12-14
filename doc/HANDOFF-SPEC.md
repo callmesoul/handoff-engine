@@ -104,6 +104,7 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 #### dev 联调和业务证据门禁
 
 - 在 `requirement` 写清数据负责人（准备并维护 dev 数据）、授权流程（申请/审批人或渠道、最小权限、获批后的取用方式）、前端验收负责人及实际执行人。发单前确认这些安排；不添加自造字段。只记录脱敏场景、数据别名和公开 secret 引用；不得把 token、Cookie、签名 URL 或原始业务数据写进任务单、契约、附件、报告或日志。
+- 按证据项分工：已获授权且能从页面、用户流程或公开业务接口验证的，优先由前端实现用例、执行并提供脱敏结果；只有依赖后端内部状态、独有工具或权限的才交给后端。取证和写入交接仓是两件事：目标侧可以汇总前端提供的本轮证据，不需要重新执行前端场景。
 - `acceptance.report` 描述报告要求：场景、执行者、观测环境与 SHA、预期/实际结果、证据及未覆盖项。新建前端→后端任务的默认共享报告要求本身不启用下述门禁。`require_business_evidence` 是草稿和任务顶层的可选布尔值，缺省 `false`，省略时不改变原有部署和检查流程。需要真实场景结果才能验收时才设为 `true`；报告不能代替可自动化的阻断检查。
 - 开启门禁后，当前 attempt 的 `result.report` 必须来自实际执行器报告（`source: "runner"`）或目标侧显式提交（`source: "submitted"`）。引擎生成的检查摘要（`source: "engine"`）、来源未标记的历史报告或其他 attempt 的报告均不满足门禁。机器校验来源和轮次；负责人仍须核对业务结论。
 - 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。目标侧可在该任务仍为 `deployed` 时运行 `handoffctl submit-evidence <task-id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 为当前 attempt（至少为 1）。文件须为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。
