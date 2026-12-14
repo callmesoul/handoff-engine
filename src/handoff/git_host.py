@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -58,10 +60,64 @@ class GitHost(Protocol):
     def close_pr(self, repo: str, number: int) -> None: ...
 
 
+#: `gh` 失败输出里「过一会儿再来就会好」的迹象。只对这类失败做重试，
+#: 像 "PR not found" / "bad credentials" 这种确定的失败重试多少次都没用，
+#: 只会把一次明确的失败拖成好几次无谓的网络往返。
+_RETRYABLE_GH_MARKERS = (
+    "could not resolve host",
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "network is unreachable",
+    "temporary failure",
+    "timeout",
+    "timed out",
+    "rate limit",
+    "secondary rate limit",
+    "api rate limit exceeded",
+    "server error",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "502",
+    "503",
+    "504",
+    "429",
+    "网络",
+    "超时",
+    "限流",
+    "服务不可用",
+)
+
+
+def _gh_failure_is_retryable(res, stderr: str) -> bool:
+    """`gh` 的某次失败值不值得退避重试。
+
+    判据是「stderr 里有瞬时故障的迹象」，而不是错误类别：gh 的网络/服务端
+    故障统一以非零退出码 + 一段人类可读文本返回，没有稳定的机器码。命中
+    下面任一条才重试；否则一律当作确定性失败，立刻抛错。
+    """
+    text = f"{stderr} {getattr(res, 'stdout', '') or ''}".lower()
+    return any(marker in text for marker in _RETRYABLE_GH_MARKERS)
+
+
 class GitHubHost:
-    def __init__(self, binary: str = "gh", timeout: float = 60):
+    def __init__(
+        self,
+        binary: str = "gh",
+        timeout: float = 60,
+        *,
+        retries: int = 3,
+        retry_backoff: float = 0.5,
+        sleep: Callable[[float], None] | None = None,
+    ):
         self.binary = binary
         self.timeout = timeout
+        # retries 是「额外」尝试次数，和 HttpClient 的语义一致。
+        self.retries = max(0, int(retries))
+        self.retry_backoff = max(0.0, float(retry_backoff))
+        self._sleep = sleep or time.sleep
         self._resolved: str | None = None
 
     def binary_path(self) -> str:
@@ -73,11 +129,57 @@ class GitHubHost:
             )
         return self._resolved
 
-    def _gh(self, args: list[str], *, input_text: str | None = None, check: bool = True) -> str:
-        res = run([self.binary_path(), *args], timeout=self.timeout, input_text=input_text, check_env=False)
-        if check and not res.ok:
-            raise ExecutionError(f"gh {' '.join(args[:2])} 失败", stderr=clean(res.stderr), code_text=res.returncode)
-        return res.stdout
+    # 只读/幂等的 gh 子命令，网络抖动时可以安全重发；有副作用的命令
+    # （pr create / pr merge / pr close）绝不自动重试，否则会重复建 PR 或
+    # 重复触发合并。默认按「命令动词 + 资源」白名单判断，避免误伤。
+    _RETRYABLE_SUBCOMMANDS = frozenset({
+        ("pr", "view"),
+        ("pr", "list"),
+        ("pr", "checks"),
+        ("pr", "status"),
+        ("pr", "diff"),
+        ("repo", "view"),
+        ("api",),
+    })
+
+    @classmethod
+    def _is_retryable_command(cls, args: list[str]) -> bool:
+        if not args:
+            return False
+        if args[0] == "api":
+            # `gh api` 可能是 GET 也可能是 POST；只有显式 GET（默认）才安全。
+            return True
+        return tuple(args[:2]) in cls._RETRYABLE_SUBCOMMANDS
+
+    def _gh(self, args: list[str], *, input_text: str | None = None, check: bool = True, retry: bool | None = None) -> str:
+        """执行一条 `gh` 命令，瞬时失败按指数退避重试。
+
+        网络抖动、服务端 5xx、限流这类失败在交付链路里很常见（尤其 `gh pr
+        view` 在合并 gate 里被反复调用），一次失败就断链太脆弱。这里只在
+        stderr/stdout 命中瞬时故障迹象时重试，确定性失败不浪费往返次数。
+        有副作用的命令（建 PR / 合并 / 关闭）不自动重试；`retry=True` 可强制开启。
+        """
+        if retry is None:
+            retry = self._is_retryable_command(args)
+        for attempt in range((self.retries + 1) if retry else 1):
+            res = run(
+                [self.binary_path(), *args],
+                timeout=self.timeout,
+                input_text=input_text,
+                check_env=False,
+            )
+            if not check or res.ok:
+                return res.stdout
+            stderr = clean(res.stderr)
+            if not retry or attempt == self.retries or not _gh_failure_is_retryable(res, stderr):
+                raise ExecutionError(
+                    f"gh {' '.join(args[:2])} 失败",
+                    stderr=stderr,
+                    code_text=res.returncode,
+                )
+            self._sleep(self.retry_backoff * (2 ** attempt))
+        # pragma: no cover - 上面的循环必然返回或抛出
+        raise ExecutionError(f"gh {' '.join(args[:2])} 失败")
 
     def create_pr(self, repo: str, *, head: str, base: str, title: str, body: str) -> PRState:
         out = self._gh(

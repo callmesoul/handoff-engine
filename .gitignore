@@ -11,12 +11,18 @@ dist/
 
 .workbuddy/
 
-# 本机覆盖，不进 Git
+# 鏈満瑕嗙洊锛屼笉杩?Git
 config/local.yaml
 .venv-win/
 
-# 编辑器状态，随时变
-.codex/current-editor-context.json
+# 缂栬緫鍣ㄧ姸鎬侊紝闅忔椂鍙?.codex/current-editor-context.json
 
-# 待回收产物（由定时任务统一清理）
-.trash/
+# 寰呭洖鏀朵骇鐗╋紙鐢卞畾鏃朵换鍔＄粺涓€娓呯悊锛?.trash/
+
+# studio engine local run artifacts
+dsh-handoff-studio/engine/*.log
+dsh-handoff-studio/engine/*.log.err
+dsh-handoff-studio/probe-result.json
+dsh-handoff-studio/evidence-attempt3.md
+dsh-acl-recovery/
+.drafts/

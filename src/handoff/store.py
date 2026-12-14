@@ -17,6 +17,8 @@ import re
 import shutil
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -96,11 +98,108 @@ class _FatalConflict(ConflictError):
     """
 
 
+#: 同一 checkout 的跨进程互斥。`_transaction_lock` 只是**实例级** RLock：面板、
+#: `cmd_deliver`（自己 new 一个 TaskStore）、CLI 子进程各自持锁，同一个工作区上
+#: 照样会并发 `add/commit/reset --hard/rebase`。真实事故（2026-12-11
+#: ho-20261211-01M9HH30H6NJ7CFC9VVNAE67PX）：执行器已经干完活，另一条写者
+#: 在此期间推进了远端，于是本进程的 push 变成非快进——`sync()` 把它当致命错误
+#: 抛出，worker 的 `still_owner()` 只读校验因此把整单判成 failed(internal)。
+#: 锁文件放在 `.handoff-run/locks/`，与合并锁同一套约定：只保留文件，进程退出
+#: 由操作系统释放实际锁，不需要清理残留文件。
+_STORE_LOCK_TIMEOUT = 180.0
+_STORE_LOCK_POLL = 0.05
+
+_held_locks = threading.local()
+
+
+def _store_lock_path(root: Path) -> Path:
+    return Path(root) / ".handoff-run" / "locks" / "store.lock"
+
+
+@contextmanager
+def _store_file_lock(root: Path, *, timeout: float = _STORE_LOCK_TIMEOUT):
+    """跨进程串行化同一个交接仓 checkout 上的 Git 事务（同线程可重入）。"""
+    path = _store_lock_path(root)
+    held = getattr(_held_locks, "paths", None)
+    if held is None:
+        held = _held_locks.paths = set()
+    key = os.path.normcase(str(path))
+    if key in held:
+        # 同线程嵌套（`_write` 内部还会调 `sync`）：外层已经持有，直接放行，
+        # 否则文件锁不可重入会把自己锁死。
+        yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            # 字节范围锁要求文件至少有一个字节；绝不截断别人的内容。
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"\0")
+                handle.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ConflictError(
+                            "交接仓被另一个进程长时间占用（等待 store 锁超时），请稍后重试"
+                        ) from None
+                    time.sleep(_STORE_LOCK_POLL)
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ConflictError(
+                            "交接仓被另一个进程长时间占用（等待 store 锁超时），请稍后重试"
+                        ) from None
+                    time.sleep(_STORE_LOCK_POLL)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:  # noqa: BLE001 - 释放失败不影响正确性，进程退出会兜底
+                pass
+        handle.close()
+
+
 def _serialized(method):
-    """同一 checkout 的同步与提交串行执行，防止心跳重置未推送事务。"""
+    """同一 checkout 的同步与提交串行执行，防止心跳重置未推送事务。
+
+    两层锁：实例级 RLock 挡住同实例的多线程，跨进程文件锁挡住「面板 / CLI /
+    `cmd_deliver` 各自的 TaskStore」在同一个工作区上的 Git 竞态。
+    """
     @wraps(method)
     def locked(self, *args, **kwargs):
-        with self._transaction_lock:
+        with self._transaction_lock, _store_file_lock(self.root):
             return method(self, *args, **kwargs)
     return locked
 
@@ -166,9 +265,43 @@ class TaskStore:
         会并发 sync 同一个 clone，无脑 `reset --hard <remote>/<branch>` 会把对端
         刚写完还没 push 出去的状态回滚掉——表现为「明明写了 verifying，读回来
         还是 deployed」，后续写入就会撞非法状态跳转。
+
+        非快进不是终局：另一个写者在我们 fetch 之后、push 之前推进了远端，本地
+        提交本身是有效的。这种情况下「重新读取后重试」——重新 fetch、把本地提交
+        rebase 到新远端之上、再 push。旧实现直接把 ConflictError 抛给调用方，而
+        调用方（worker 的租约校验）把它当成致命错误，于是一个**已经干完活**的任务
+        被写成 failed(internal)（2026-12-11 的真实事故）。重试有上限，绝不
+        force push：真的化解不了（本地独有内容与远端冲突）仍然停下来等人处理。
         """
         if not self.has_remote():
             return
+        last: ConflictError | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                self._sync_once()
+                return
+            except ConflictError as exc:
+                last = exc
+                if attempt >= self.max_retries:
+                    break
+                logger.warning(
+                    "交接仓同步遇到并发写入（第 %d/%d 次），重新读取后重试: %s",
+                    attempt,
+                    self.max_retries,
+                    exc.message,
+                )
+                time.sleep(min(0.2 * attempt, 1.0))
+        raise ConflictError(
+            f"交接仓同步连续 {self.max_retries} 次被并发写入打断，请稍后重试",
+            detail=last.message if last else "",
+        )
+
+    def _sync_once(self, *, push: bool = True) -> None:
+        """sync 的单轮实现：fetch → 判定本地与远端的关系 → 对齐或推送。
+
+        `push=False` 只做对齐、不推送：`_push()` 的重试路径用它把本地提交挪到
+        新远端之上，避免「sync 推 → 被拒 → sync 再推」的递归。
+        """
         remote = self.config.store.remote
         # 只看已跟踪文件的改动：reset --hard / rebase / checkout 都会毁掉它们；
         # 未跟踪文件本身不受影响。
@@ -211,7 +344,8 @@ class TaskStore:
 
         # 本地领先（远端是本地 HEAD 的祖先）：必须先推送保住提交，绝不能 reset。
         if head and latest and _is_ancestor(self.root, latest, head):
-            self._push()
+            if push:
+                self._push()
             return
 
         # 本地落后或分叉：确保停在目标分支上再快进/变基。
@@ -254,6 +388,12 @@ class TaskStore:
                 stderr=clean(rebase.stderr),
                 returncode=rebase.returncode,
             )
+
+        # rebase 成功：本地独有提交已经挪到新远端之上，重新变成「本地领先」。
+        # `push=False` 是 `_push()` 的重试路径，由调用方接着推；普通 sync 在这里
+        # 自己推上去，否则本地会留下一批未推送提交（面板随即报「先推上去再拉取」）。
+        if push:
+            self._push()
 
     # -- 分叉判定 ----------------------------------------------------------
     def _store_dirs(self) -> tuple[str, ...]:
@@ -475,16 +615,40 @@ class TaskStore:
         return git_out(self.root, "rev-parse", "HEAD")
 
     def _push(self) -> None:
+        """把本地提交推上远端主分支。
+
+        非快进**不是**终局：本地提交已经落地且内容有效，只是远端在 fetch 之后又被
+        推进了。这里重新 fetch、把本地提交 rebase 到新远端之上、再 push 一次，
+        有限次重试。绝不 force push——真化解不了（本地内容与远端冲突）时仍然抛出，
+        交给人工处理。旧实现一撞非快进就抛给调用方，而调用方（worker 的租约校验）
+        把它当致命错误，于是一个已经干完活的任务被写成 failed(internal)。
+        """
         if not self.push_enabled or not self.has_remote():
             return
-        res = git(self.root, "push", self.config.store.remote, f"HEAD:{self.branch}", timeout=120)
-        if not res.ok:
-            if push_rejected(res):
-                raise ConflictError(
-                    "任务仓 push 被拒（非快进），重新读取后重试",
-                    stderr=clean(res.stderr),
-                )
-            raise GitError("git push 失败", stderr=clean(res.stderr), returncode=res.returncode)
+        remote = self.config.store.remote
+        last: Result | None = None
+        for attempt in range(1, self.max_retries + 1):
+            res = git(self.root, "push", remote, f"HEAD:{self.branch}", timeout=120)
+            if res.ok:
+                return
+            if not push_rejected(res):
+                raise GitError("git push 失败", stderr=clean(res.stderr), returncode=res.returncode)
+            last = res
+            if attempt >= self.max_retries:
+                break
+            logger.warning(
+                "任务仓 push 被拒（非快进，第 %d/%d 次），重新读取远端后重试: %s",
+                attempt,
+                self.max_retries,
+                clean(res.stderr, 300),
+            )
+            # 把本地提交挪到新远端之上；_sync_once 内部已含 fetch 与分叉判定，
+            # 真正的冲突（本地独有内容撞车）会在那里抛 GitError 停下等人处理。
+            self._sync_once(push=False)
+        raise ConflictError(
+            f"任务仓 push 连续 {self.max_retries} 次被拒（非快进），请人工处理该 clone",
+            stderr=clean(last.stderr if last else "", 1000),
+        )
 
     def _atomic_write(self, path: Path, payload: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -637,8 +801,14 @@ class TaskStore:
             raise ConflictError(f"任务已存在: {task['id']}", task_id=task["id"])
         self._validate(task)
 
+        # 同 _write：任务单 + 事件已经落到本地提交之后，重试只补推送，不能重写。
+        # 否则第二次进入循环会撞上自己刚写的文件，报一句误导人的「任务已存在」。
+        written = False
         for attempt in range(1, self.max_retries + 1):
             try:
+                if written:
+                    self._push()
+                    return task
                 self.sync()
                 if self.task_path(task["id"]).exists():
                     raise ConflictError(f"任务已存在: {task['id']}", task_id=task["id"])
@@ -656,9 +826,10 @@ class TaskStore:
                 )
                 self._write_event(event)
                 sha = self._commit(f"handoff({task['id']}): 创建任务单 r1")
-                self._push()
+                written = True
                 if sha:
                     task["_commit"] = sha
+                self._push()
                 return task
             except ConflictError:
                 if attempt >= self.max_retries:
@@ -813,8 +984,19 @@ class TaskStore:
         # 只放行纯心跳推进的 revision，任何其它写入（含状态变化）都照旧算真冲突。
         # 这样乐观锁语义不变——陈旧 revision 依然被拒——只是不再把心跳当成竞争。
         expected = expected_revision
+        # 本次调用是否已经把「任务单 + 事件」写进了工作区/本地提交。写进去之后再
+        # 撞并发（push 被拒），重试**只重推**，绝不能再跑一遍 mutate：那会把
+        # revision 多加 1、再写一条重复事件，并且让 mutate 里的非幂等副作用
+        # （通知入队、状态机跳转）执行两次。
+        written = False
+        written_changed = False
         for attempt in range(1, self.max_retries + 1):
             try:
+                if written:
+                    # 已落盘：只补齐「推到远端」这一步，任务单内容保持不动。
+                    # 不再重跑 mutate，也不重复推进 revision / 写重复事件。
+                    self._push()
+                    return self._after_write(task, sha=task.get("_commit"), changed=written_changed)
                 self.sync()
                 task = self._read(task_id)
                 if expected is not None and task["revision"] != expected:
@@ -848,32 +1030,12 @@ class TaskStore:
                 self._atomic_write(self.task_path(task_id), task)
                 self._write_event(event)
                 sha = self._commit(f"handoff({task_id}): {summary} (r{task['revision']})")
-                self._push()
+                written = True
+                written_changed = changed
                 if sha:
                     task["_commit"] = sha
-                if changed and task["status"] in ("verified", "failed"):
-                    # 任务进入终态就回程通知前端；不再以 git push 是否开启或
-                    # 本次是否有提交为前置条件——「要不要 git push」和「要不要
-                    # 告诉前端任务完成」是两件事，通知本就有独立 outbox + 重试。
-                    # store_commit 用本次落盘 sha，没有新提交时从 git 历史反查。
-                    from . import notification
-
-                    commit = sha or self.task_commit(task_id)
-                    notification_result = notification.emit_task_completed(
-                        self.root,
-                        self.config.notifications,
-                        task,
-                        commit,
-                    )
-                    task["_completion_notification"] = notification_result
-                    if notification_result.get("status") in ("disabled", "error"):
-                        # 不再静默：通知入队失败要留痕，供巡检/人工发现。
-                        logger.warning(
-                            "任务 %s 完成通知入队失败: %s",
-                            task_id,
-                            notification_result,
-                        )
-                return task
+                self._push()
+                return self._after_write(task, sha=sha, changed=changed)
             except _FatalConflict:
                 # 不可重试：区间内有心跳以外的写入，重试只会覆盖别人的改动
                 raise
@@ -890,6 +1052,34 @@ class TaskStore:
             task_id=task_id,
             detail=str(last_error) if last_error else "",
         )
+
+    def _after_write(self, task: dict, *, sha: str | None, changed: bool) -> dict:
+        """写入落盘之后统一收尾：终态通知。
+
+        任务进入 verified/failed 就回程通知前端。不以「git push 是否开启」或
+        「本次是否有提交」为前置条件——要不要 push 和要不要告诉前端任务完成
+        是两件事，通知本就有独立 outbox + 重试。store_commit 用本次落盘 sha，
+        没有新提交时从 git 历史反查。
+        """
+        if changed and task["status"] in ("verified", "failed"):
+            from . import notification
+
+            commit = sha or self.task_commit(task["id"])
+            notification_result = notification.emit_task_completed(
+                self.root,
+                self.config.notifications,
+                task,
+                commit,
+            )
+            task["_completion_notification"] = notification_result
+            if notification_result.get("status") in ("disabled", "error"):
+                # 不再静默：通知入队失败要留痕，供巡检/人工发现。
+                logger.warning(
+                    "任务 %s 完成通知入队失败: %s",
+                    task["id"],
+                    notification_result,
+                )
+        return task
 
     # -- 语义化操作 --------------------------------------------------------
     def transition(

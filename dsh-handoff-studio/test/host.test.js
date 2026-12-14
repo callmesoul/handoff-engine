@@ -235,6 +235,9 @@ async function withPlugin(t, options = {}) {
       ? { studioConcurrency: async () => options.studioConcurrency }
       : {}),
     ...(options.workspaceRegistry ? { workspaceRegistry: options.workspaceRegistry } : {}),
+    // 一次性无工具模型调用（/conflict/resolve 与 /evidence/draft 都用它）。
+    // 只有传了选项时才装：老测试不装 llm 正是为了覆盖「没这个服务」的报错。
+    ...(options.llm ? { llm: options.llm } : {}),
     on: (event, listener) => {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(listener);
@@ -262,6 +265,8 @@ async function withPlugin(t, options = {}) {
     agentPreset: "standard",
     runTimeoutMs: 30_000,
     maxConcurrentRuns: options.maxConcurrentRuns ?? 1,
+    // 与 Config 的 fallback 一致：任务会话默认不许被归档
+    keepTaskSessions: options.keepTaskSessions ?? true,
   };
 
   apply(ctx, config);
@@ -976,11 +981,71 @@ test("an unknown sandbox mode is ignored instead of forwarded", async (t) => {
  * 这里装一个 workspaceRegistry，让归属逻辑真正跑起来（走的是「写一行日志」那条路），
  * 断言执行正常结束、会话被登记进工作区、日志里出现工作区提示。
  */
+/**
+ * 归档集合的假实现，语义照抄宿主的 `WorkspaceRegistry`：
+ *
+ *   - 归档把 id 加进 `archivedSessionIds`，并在同一次写入里摘掉 pin；
+ *   - 取消归档只从归档集合里删 id，`sessionIds` 记账一律不动。
+ *
+ * 这几点是「会话为什么会从侧边栏消失」的完整机制，测试必须照着它来，
+ * 否则通过的测试证明不了真实行为。
+ *
+ * 特别注意 pin 与归档的**方向是单向的**：`archiveSession` 会顺手摘掉 pin，
+ * 所以 pin 挡不住归档。插件因此不碰 pin——恢复只做恢复。
+ */
+function fakeArchiveRegistry(initial = {}) {
+  const state = {
+    archived: [...(initial.archived ?? [])],
+    pinned: [...(initial.pinned ?? [])],
+    calls: [],
+  };
+  const registry = {
+    get archivedSessionIds() {
+      return [...state.archived];
+    },
+    get pinnedSessionIds() {
+      return [...state.pinned];
+    },
+    calls: state.calls,
+    async archiveSession(sessionId) {
+      state.calls.push(["archive", sessionId]);
+      if (state.archived.includes(sessionId)) return;
+      state.archived.push(sessionId);
+      state.pinned = state.pinned.filter((id) => id !== sessionId);
+    },
+    async unarchiveSession(sessionId) {
+      state.calls.push(["unarchive", sessionId]);
+      state.archived = state.archived.filter((id) => id !== sessionId);
+    },
+    async pinSession(sessionId) {
+      state.calls.push(["pin", sessionId]);
+      if (state.pinned.includes(sessionId)) return;
+      if (state.archived.includes(sessionId)) {
+        const error = new Error(`cannot pin session '${sessionId}': the session is archived`);
+        error.name = "WorkspaceArchivedSessionPinError";
+        throw error;
+      }
+      state.pinned = [sessionId, ...state.pinned];
+    },
+  };
+  return registry;
+}
+
+/** 在假注册表上再挂一个会话归属工作区的能力（原工作区测试要用）。 */
 function fakeWorkspaceRegistry() {
   const created = [];
+  const archive = fakeArchiveRegistry();
   return {
     created,
     list: () => created,
+    get archivedSessionIds() {
+      return archive.archivedSessionIds;
+    },
+    get pinnedSessionIds() {
+      return archive.pinnedSessionIds;
+    },
+    unarchiveSession: (id) => archive.unarchiveSession(id),
+    pinSession: (id) => archive.pinSession(id),
     async create(path) {
       const workspace = {
         id: `ws-${created.length + 1}`,
@@ -996,6 +1061,7 @@ function fakeWorkspaceRegistry() {
     },
   };
 }
+
 
 /** 等一次 run 跑完，返回最后一次轮询到的状态。 */
 async function waitFinished(call, auth, runId) {
@@ -1162,3 +1228,248 @@ test("a host without workingDirectory keeps the old single-directory behaviour",
   assert.ok(!(state.logs ?? []).some((line) => line.includes("会话未能登记到工作区")));
 });
 
+// -- 归档：任务会话不许从侧边栏消失 -----------------------------------------
+//
+// 症状：任务跑到验收阶段、或在跑完之后，会话从 DSH 侧边栏消失。磁盘日志还在，
+// 「继续上次会话」也还能用，但界面上就是没了。机制只有一个：会话 id 进了
+// `$DSH_HOME/storages/workspace.json` 的 `archivedSessionIds`——那是「从所有分组
+// 界面隐藏」的唯一事实来源。插件必须保证 studio 跑出来的会话不在那个数组里。
+
+test("开跑时就把会话从归档集合里放回来，且不越权改置顶", async (t) => {
+  const registry = fakeArchiveRegistry();
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+
+  const { handle, state } = await runOnce(want, "D:\\project\\dropspot-api", "handoff-ho-archive-1");
+
+  assert.equal(state.phase, "finished");
+  assert.equal(state.error, null);
+  assert.deepEqual(registry.archivedSessionIds, []);
+  // 关键：不碰置顶。pin 挡不住归档（归档会顺手摘 pin），加上去只会把会话
+  // 排到别人列表最前面，是纯粹的副作用。
+  assert.deepEqual(registry.pinnedSessionIds, []);
+  assert.ok(
+    !registry.calls.some(([op]) => op === "pin"),
+    `不该调用 pinSession，实际：${JSON.stringify(registry.calls)}`,
+  );
+});
+
+test("已被归档的同名会话会在开跑时被恢复，并在日志里说明", async (t) => {
+  // 复用一个「上一轮跑过、然后被归档」的会话 id：续跑路径也必须救回来，
+  // 否则人点「继续上次会话」，agent 确实接着跑，但会话仍然不在列表里。
+  const resumeId = "session-66666666-6666-4666-8666-666666666666";
+  const registry = fakeArchiveRegistry({ archived: [resumeId] });
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+
+  const started = await want.call("/agent/run", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd: "D:\\project\\dropspot-api",
+      prompt: "keep going",
+      resumeSessionId: resumeId,
+      requestId: "handoff-ho-archive-2",
+    }),
+  });
+  assert.equal(started.status, 202);
+  const { runId } = await started.json();
+  const state = await waitFinished(want.call, want.auth, runId);
+
+  assert.equal(state.phase, "finished");
+  assert.deepEqual(registry.archivedSessionIds, [], "被归档的续跑会话应被移出归档集合");
+  assert.ok(
+    (state.logs ?? []).some((line) => line.includes("已恢复到列表")),
+    `日志应说明恢复，实际：${JSON.stringify(state.logs)}`,
+  );
+});
+
+test("/recover 把指定会话放回列表，未归档时也算成功", async (t) => {
+  const archived = "session-77777777-7777-4777-8777-777777777777";
+  const registry = fakeArchiveRegistry({ archived: [archived] });
+  const want = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
+
+  const first = await (await want.call("/recover", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: archived }),
+  })).json();
+  assert.equal(first.ok, true);
+  assert.equal(first.changed, true);
+  assert.deepEqual(registry.archivedSessionIds, []);
+
+  // 第二次：它本来就不在归档集合里。这不是失败——面板会轮询这个接口，
+  // 把「已经好了」报成错误只会让人以为恢复没生效。
+  const response = await want.call("/recover", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: archived }),
+  });
+  assert.equal(response.status, 200);
+  const again = await response.json();
+  assert.equal(again.ok, true);
+  assert.equal(again.changed, false);
+});
+
+test("/recover all:true 把归档集合里的会话逐个放回并逐个回报", async (t) => {
+  const a = "session-88888888-8888-4888-8888-888888888888";
+  const b = "session-99999999-9999-4999-8999-999999999999";
+  const registry = fakeArchiveRegistry({ archived: [a, b] });
+  const want = await withPlugin(t, { finalText: "{}", workspaceRegistry: registry });
+
+  const body = await (await want.call("/recover", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({ all: true }),
+  })).json();
+
+  assert.equal(body.ok, true);
+  assert.equal(body.recovered, 2);
+  assert.deepEqual(body.results.map((item) => item.sessionId).sort(), [a, b].sort());
+  assert.deepEqual(registry.archivedSessionIds, []);
+});
+
+test("/recover 在没装 workspaceRegistry 的部署上明确拒绝", async (t) => {
+  const want = await withPlugin(t, { finalText: "{}" });
+  const response = await want.call("/recover", {
+    method: "POST",
+    headers: { ...want.auth, "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: "session-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
+  });
+  assert.equal(response.status, 503);
+  const body = await response.json();
+  assert.equal(body.ok, false);
+  assert.match(body.error, /workspaceRegistry/);
+});
+
+test("/recover 需要令牌", async (t) => {
+  const want = await withPlugin(t, { finalText: "{}", workspaceRegistry: fakeArchiveRegistry() });
+  const response = await want.call("/recover", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ all: true }),
+  });
+  assert.equal(response.status, 401);
+});
+
+test("keepTaskSessions=false 时不碰归档集合", async (t) => {
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: fakeArchiveRegistry(),
+    keepTaskSessions: false,
+  });
+
+  const { handle, state } = await runOnce(want, "D:\\project\\dropspot-api", "handoff-ho-archive-off");
+  assert.equal(state.phase, "finished");
+  const calls = want.ctx.workspaceRegistry.calls ?? [];
+  assert.ok(
+    !calls.some(([op, id]) => op === "unarchive" && id === handle.sessionId),
+    `关掉开关后不该取消归档，实际：${JSON.stringify(calls)}`,
+  );
+});
+
+
+// -- /evidence/draft ---------------------------------------------------------
+
+/** 最小的 llm.stream：吐一个完整 text block 后 stop。 */
+function fakeLlm(text, seen) {
+  return {
+    async *stream(request) {
+      if (seen) seen.push(request);
+      yield { type: "block-start", index: 0, blockType: "text" };
+      yield { type: "block-end", index: 0, block: { type: "text", text } };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  };
+}
+
+const EVIDENCE_BODY = {
+  prompt: "write the evidence",
+  provider: "workbuddy",
+  model: "deepseek-v4.1-flash",
+};
+
+test("/evidence/draft requires the token", async (t) => {
+  const { call } = await withPlugin(t, { llm: fakeLlm("## 根因\nx") });
+  const denied = await call("/evidence/draft", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(EVIDENCE_BODY),
+  });
+  assert.equal(denied.status, 401);
+});
+
+test("/evidence/draft returns the model text", async (t) => {
+  const seen = [];
+  const { call, auth } = await withPlugin(t, { llm: fakeLlm("## 根因\n联表缺 NULL", seen) });
+  const response = await call("/evidence/draft", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify(EVIDENCE_BODY),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.text, "## 根因\n联表缺 NULL");
+  // 无工具：请求里不能带任何工具
+  assert.deepEqual(seen[0].tools, []);
+  assert.equal(seen[0].provider, "workbuddy");
+  assert.equal(seen[0].model, "deepseek-v4.1-flash");
+});
+
+test("/evidence/draft forwards the reasoning effort", async (t) => {
+  const seen = [];
+  const { call, auth } = await withPlugin(t, { llm: fakeLlm("ok", seen) });
+  await call("/evidence/draft", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ ...EVIDENCE_BODY, effort: "high" }),
+  });
+  assert.equal(seen[0].reasoningEffort, "high");
+});
+
+test("/evidence/draft omits reasoningEffort when not given", async (t) => {
+  const seen = [];
+  const { call, auth } = await withPlugin(t, { llm: fakeLlm("ok", seen) });
+  await call("/evidence/draft", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify(EVIDENCE_BODY),
+  });
+  assert.equal("reasoningEffort" in seen[0], false);
+});
+
+test("/evidence/draft rejects an incomplete request", async (t) => {
+  const { call, auth } = await withPlugin(t, { llm: fakeLlm("ok") });
+  for (const bad of [
+    { prompt: "", provider: "p", model: "m" },
+    { prompt: "x", provider: "", model: "m" },
+    { prompt: "x", provider: "p", model: "" },
+  ]) {
+    const response = await call("/evidence/draft", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify(bad),
+    });
+    assert.equal(response.status, 400);
+  }
+});
+
+test("/evidence/draft refuses to run without an llm service", async (t) => {
+  // 没装 llm 时不能让请求挂住，要明确失败
+  const { call, auth } = await withPlugin(t);
+  const response = await call("/evidence/draft", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify(EVIDENCE_BODY),
+  });
+  assert.equal(response.status, 400);
+  const body = await response.json();
+  assert.equal(body.ok, false);
+});

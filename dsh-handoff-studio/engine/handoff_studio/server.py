@@ -151,10 +151,83 @@ class StudioServer:
                         return
                     if path == "/api/studio/options":
                         # 执行弹窗要的全部选项：模型 + 每个模型支持的档位 + 执行器表
-                        self._send_json({"ok": True, **owner.service.run_options(payload.get("model"))})
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.run_options(
+                                    payload.get("model"), payload.get("provider")
+                                ),
+                            }
+                        )
                         return
                     if path == "/api/studio/catalog":
                         self._send_json({"ok": True, **owner.service.remember_catalog(payload.get("catalog") or {})})
+                        return
+                    if path == "/api/studio/evidence-options":
+                        self._send_json({"ok": True, **owner.service.evidence_options()})
+                        return
+                    if path == "/api/evidence/generate":
+                        # submit=False 只回草稿；submit=True 才写进交接仓（原因见
+                        # service.generate_evidence 的文档字符串）。
+                        # body：人在弹窗里改过的最终文本；给了就用它，不再重新生成。
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.generate_evidence(
+                                    str(payload.get("task_id") or ""),
+                                    model=payload.get("model"),
+                                    provider=payload.get("provider"),
+                                    effort=payload.get("effort"),
+                                    submit=bool(payload.get("submit")),
+                                    deliver_after=bool(payload.get("deliver_after")),
+                                    body=payload.get("body"),
+                                ),
+                            }
+                        )
+                        return
+                    if path == "/api/evidence/session":
+                        # 面板上填会话 cookie：比让人去改文件现实得多。
+                        # 返回值刻意不含 cookie 值，只回名称/长度。
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.save_session_cookie(
+                                    str(payload.get("cookie") or "")
+                                ),
+                            }
+                        )
+                        return
+                    if path == "/api/evidence/probe":
+                        # 服务端直接读本地会话 cookie 去 dev 取只读观测，面板只显示结果。
+                        # 这样人不用开 DevTools 复制 JSON，也不会把 Set-Cookie 整串
+                        # 当成请求头贴进来。
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.probe_dev(
+                                    str(payload.get("task_id") or ""),
+                                    payment_id=payload.get("payment_id"),
+                                    keyword=payload.get("keyword"),
+                                ),
+                            }
+                        )
+                        return
+                    if path == "/api/evidence/interview":
+                        # 数据不在手上时先问「还缺什么」：返回的 questions 由人逐条作答，
+                        # 再连 qa 一起回灌，第二轮只会问还没答的部分。
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.interview_evidence(
+                                    str(payload.get("task_id") or ""),
+                                    model=payload.get("model"),
+                                    provider=payload.get("provider"),
+                                    effort=payload.get("effort"),
+                                    known=payload.get("known"),
+                                    qa=payload.get("qa") or [],
+                                ),
+                            }
+                        )
                         return
                     if path == "/api/tasks/create":
                         self._send_json({"ok": True, **owner.service.create_task(payload)})
@@ -335,6 +408,12 @@ def _run_kwargs(payload: dict) -> dict:
     """把面板执行请求翻成 run_task 的参数。
 
     executor 缺省为 dsh：新面板的默认执行器就是 DSH Agent。
+
+    `reuse_worktree` 必须透传：续跑/重试一个「上一轮已经改了一半」的任务时，
+    它决定本轮落在旧工作区还是新开一份。漏掉它时 service 会退化成「工作目录
+    模式」（不建隔离 worktree、不提交不推送），上一轮的改动既没被复用、也不会
+    进入交付链路——成果静默丢失。这正是 ho-20261211-01M9HH30H6NJ7CFC9VVNAE67PX
+    手工续跑时踩到的坑。
     """
     executor = str(payload.get("executor") or "").strip() or "dsh"
     resume = payload.get("resume_session_id")
@@ -342,6 +421,7 @@ def _run_kwargs(payload: dict) -> dict:
     effort = str(payload.get("effort") or "").strip() or None
     provider = str(payload.get("provider") or "").strip() or None
     work_dir = str(payload.get("work_dir") or "").strip() or None
+    reuse_worktree = str(payload.get("reuse_worktree") or "").strip() or None
     return {
         "executor": executor,
         "resume_session_id": str(resume) if resume else None,
@@ -353,6 +433,7 @@ def _run_kwargs(payload: dict) -> dict:
         "wait_deployment": payload.get("wait_deployment"),
         "auto_commit": payload.get("auto_commit"),
         "work_dir": work_dir,
+        "reuse_worktree": reuse_worktree,
         "model": model,
         "effort": effort,
         "provider": provider,

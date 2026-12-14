@@ -223,7 +223,14 @@ def test_no_change_delivery_persists_shared_report_without_push_or_pr(report_env
     task = _task(env)
     task["require_business_evidence"] = True
     env.store.create(task)
-    body = "# Status evidence\n\nThe status field is already present in the baseline."
+    # 证据正文必须带**真实环境观测**：只写「status 字段已存在」这类结论不算证据
+    # （见 acceptance_report.lacks_observed_evidence）。末尾换行会被 redact 去掉，
+    # 所以断言用的是去空白后的同一份文本。
+    body = (
+        "# Status evidence\n\n"
+        "POST /v1/payment/review/detail {paymentId: 86}\n"
+        "status: pending\ncoverage.state: PARTIAL\nremainingAmount: 188"
+    )
     codex = ReportCodex(body, files={})
     host = FakeHost(remotes={"org/api": env.backend})
     branches_before = git(env.backend, "for-each-ref", "refs/heads")
@@ -437,6 +444,8 @@ def test_submit_current_attempt_evidence_and_rerun_checks(report_env, tmp_path, 
     assert "report" not in env.store.get(tid)["result"]
     evidence_file.write_text(
         "Fixture: sample order returned the expected status.\n"
+        "POST /v1/payment/review/detail {paymentId: 86} -> status: pending, "
+        "coverage.state=PARTIAL, remainingAmount: 188\n"
         "Reference: https://example.invalid/fixture?signature=synthetic-not-shared\n"
         "Authorization: Bearer synthetic-credential", encoding="utf-8",
     )

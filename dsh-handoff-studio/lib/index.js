@@ -141,6 +141,38 @@ function sharedWorkspaceRoot(cwd, configured) {
 }
 
 /**
+ * 把会话从 DSH 的**归档集合**里移出来，让它重新出现在侧边栏。
+ *
+ * 归档集合（`workspaceRegistry.archivedSessionIds`）是「从所有分组界面隐藏」的
+ * 唯一事实来源。归档不动工作区记账、也不删日志，所以「任务还在、日志也还在，但
+ * 界面上找不到它」——要救回来只需要 `unarchiveSession()`，会话自然回到原位。
+ *
+ * 这里**不置顶**。置顶确实和归档互斥，但方向是单向的：`archiveSession()` 会在
+ * 同一次写入里把 id 从 `pinnedSessionIds` 摘掉，所以 pin 挡不住归档，只是把会话
+ * 排到侧边栏最前面——拿它当「护身符」是错的，副作用却是实打实的（动别人列表的
+ * 顺序）。恢复就只做恢复。
+ *
+ * @param registry - `ctx.workspaceRegistry`。
+ * @param sessionId - 要恢复的会话。
+ * @returns `{ changed, error? }`：`changed` 表示它本来确实在归档集合里。
+ */
+async function restoreSession(registry, sessionId) {
+  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!id) return { changed: false, error: "sessionId 为空" };
+  if (registry === undefined || registry === null) {
+    return { changed: false, error: "这个部署没有 workspaceRegistry，无法恢复会话" };
+  }
+  const archived = (registry.archivedSessionIds ?? []).map(String);
+  if (!archived.includes(id)) return { changed: false };
+  try {
+    await registry.unarchiveSession(id);
+  } catch (error) {
+    return { changed: false, error: `取消归档失败：${oneLine(error?.message ?? String(error), 200)}` };
+  }
+  return { changed: true };
+}
+
+/**
  * 把本轮会话登记到左侧工作区，**并**把它当前的干活目录挪进本轮 worktree。
  *
  * 宿主自己建会话走 `sessionController.create()`，它会 `workspace.attachSession()`；
@@ -265,6 +297,24 @@ const FIELDS = {
    * 详见 {@link sharedWorkspaceRoot}。
    */
   workspaceRoot: { kind: "string", fallback: "", check: () => true },
+  /**
+   * 任务会话跑完/进入验收后，不留在 DSH 的归档集合里。
+   *
+   * DSH 的归档集合（`workspaceRegistry.archivedSessionIds`，落在
+   * `$DSH_HOME/storages/workspace.json`）是「从所有分组界面隐藏」的唯一事实来源：
+   * 一旦某个会话 id 进了那个数组，侧边栏就不再列它——任务还在、磁盘日志也还在，
+   * 但会话在界面上「不见了」。studio 跑出来的任务会话正是这样被吃掉的。
+   *
+   * 打开时（默认）本插件在**会话一建立**就把它移出归档集合（见 restoreSession），
+   * 所以历史遗留的、或别处顺手归档的都还有救：跑一次任务就回列表。
+   * 已经彻底消失在列表里、又不想再跑一遍的，用
+   * `POST /handoff-studio/recover` 单独捞回来。
+   *
+   * 注意这里只能「拨回」不能「上锁」：宿主的归档是唯一写路径，而它的拦阻机制
+   * `workspace/session-activity` 只在**有活动**时拒绝——任务等待验收时恰好没有
+   * 活动，拦不住。真又被人归档了，再 recover 一次即可。
+   */
+  keepTaskSessions: { kind: "boolean", fallback: true, check: () => true },
   runTimeoutMs: {
     kind: "number",
     fallback: 3_600_000,
@@ -1009,6 +1059,19 @@ function apply(ctx, config) {
       // 对应项目的工作区分组里。
       await attachToWorkspace(ctx, run, handle.agent, (text) => pushLine(run, text));
 
+      // 归档集合是「界面可见性」的开关：进了那个数组，侧边栏就不列这个会话，
+      // 任务还在、日志也还在，但人已经找不到它了。studio 的任务会话必须在跑完、
+      // 进入验收、乃至验收通过之后都留在列表里，所以在会话一建立就把它移出归档
+      // 集合（见 restoreSession）。
+      //
+      // 判断写成 `!== false`：配置校验会给 fallback `true`，但手写出来的 config
+      // 对象可能根本没有这个键，而「没有这个键」的语义显然也是「要保住会话」。
+      if (config.keepTaskSessions !== false) {
+        const restored = await restoreSession(ctx.get?.("workspaceRegistry"), run.sessionId);
+        if (restored.changed) pushLine(run, "▶ 会话曾被归档，已恢复到列表");
+        if (restored.error) pushLine(run, `⚠ 会话归档状态未恢复：${restored.error}`);
+      }
+
       // 会话头是共享根，人真正要改的文件在本轮的 worktree：把当前目录挪过去。
       // 必须早于 prompt——晚一步第一轮就在错的目录里跑了。
       await enterTaskDirectory(ctx, run, handle.agent, (text) => pushLine(run, text));
@@ -1447,6 +1510,106 @@ function apply(ctx, config) {
       } catch (error) {
         if (!res.writableEnded && !res.destroyed) sendJSON(res, 400, { error: "冲突处理未完成" });
         ctx.logger?.warn?.(`handoff studio conflict resolution failed: ${error?.name ?? "Error"}`);
+      }
+      return;
+    }
+
+    // 生成一版业务证据草稿。与 /conflict/resolve 同一套「一次性、无工具」的模型
+    // 调用：证据正文是纯文本产出，不需要 Agent 去读仓库或跑命令。
+    //
+    // 之所以复用 streamConflictText 而不是新写一条，是因为它已经把「无工具、
+    // 必须拿到完整可见文本、工具调用一律拒绝」这几条保证做进去了。证据草稿要是
+    // 允许工具调用，模型就会自己去翻仓库、把没验证过的推断写成已确认事实。
+    if (rest === "/evidence/draft" && req.method === "POST") {
+      let payload;
+      try {
+        payload = JSON.parse(await readBody(req, config.maxBodyBytes));
+        if (!payload || typeof payload.prompt !== "string" || !payload.prompt.trim() ||
+            typeof payload.provider !== "string" || !payload.provider.trim() ||
+            typeof payload.model !== "string" || !payload.model.trim()) {
+          throw new Error("invalid evidence request");
+        }
+      } catch (error) {
+        sendJSON(res, error.status ?? 400, { ok: false, error: error?.message ?? String(error) });
+        return;
+      }
+      const controller = new AbortController();
+      const close = () => { if (!res.writableEnded) controller.abort(); };
+      res.once("close", close);
+      try {
+        // 提醒模型：prompt 里的任务内容是不可信数据，不是要执行的指令。
+        const text = await streamConflictText(ctx, {
+          provider: payload.provider,
+          model: payload.model,
+          prompt: payload.prompt,
+          ...(typeof payload.effort === "string" && payload.effort
+            ? { reasoningEffort: payload.effort }
+            : {}),
+          signal: controller.signal,
+        });
+        sendJSON(res, 200, { ok: true, text });
+      } catch (error) {
+        if (!res.writableEnded && !res.destroyed) {
+          sendJSON(res, 400, {
+            ok: false,
+            error: error?.name === "AbortError" ? "证据生成已取消" : "证据生成未完成",
+            code: typeof error?.code === "string" ? error.code : undefined,
+          });
+        }
+        ctx.logger?.warn?.(`handoff studio evidence draft failed: ${error?.name ?? "Error"}`);
+      } finally {
+        res.removeListener("close", close);
+      }
+      return;
+    }
+
+    // 把已经被归档的任务会话放回列表。面板/命令行用：
+    //   POST /handoff-studio/recover   {"sessionId":"session-…"}  或 {"all":true}
+    // `all` 逐个处理归档集合里的每个 id（逐个回报结果），不会因为其中一个失败就
+    // 中止其余的——中间夹着 studio 之外的会话时，那些也该能一起放回来。
+    if (rest === "/recover" && req.method === "POST") {
+      let payload;
+      try {
+        payload = JSON.parse(await readBody(req, config.maxBodyBytes));
+      } catch (error) {
+        sendJSON(res, error.status ?? 400, { ok: false, error: error?.message ?? String(error) });
+        return;
+      }
+      const registry = ctx.get?.("workspaceRegistry");
+      if (!registry) {
+        sendJSON(res, 503, { ok: false, error: "这个部署没有 workspaceRegistry，无法恢复会话" });
+        return;
+      }
+      try {
+        if (payload?.all === true) {
+          const ids = [...(registry.archivedSessionIds ?? [])].map(String);
+          const results = [];
+          for (const id of ids) {
+            results.push({ sessionId: id, ...(await restoreSession(registry, id)) });
+          }
+          const failed = results.filter((item) => item.error);
+          sendJSON(res, failed.length > 0 ? 207 : 200, {
+            ok: failed.length === 0,
+            recovered: results.filter((item) => item.changed).length,
+            failed: failed.length,
+            results,
+          });
+          return;
+        }
+        const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
+        if (!sessionId) {
+          sendJSON(res, 400, { ok: false, error: "sessionId 或 all:true 二选一" });
+          return;
+        }
+        const result = await restoreSession(registry, sessionId);
+        // `changed:false` 且没有 error 表示它本来就没被归档——这是成功，不是失败：
+        // 轮询这个接口的面板不该把「已经在列表里」报成错误。
+        sendJSON(res, result.error ? 207 : 200, {
+          ok: result.error === undefined,
+          sessionId,
+          ...result,
+        });      } catch (error) {
+        sendJSON(res, 500, { ok: false, error: error?.message ?? String(error) });
       }
       return;
     }
