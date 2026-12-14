@@ -111,10 +111,20 @@ function fakeContext() {
   };
 }
 
-/** Boot the plugin's single route on an ephemeral port. */
-async function serve(ctx, routes) {
-  const route = routes[0];
-  const server = createServer((req, res) => route.handler(req, res));
+/** Emulate DSH's route matching and pre-handler admission without a DSH login. */
+async function serve(_ctx, routes, { remoteAddress } = {}) {
+  const server = createServer((req, res) => {
+    const { pathname } = new URL(req.url, "http://localhost");
+    const route = routes.find((r) => r.kind === "exact" && r.path === pathname)
+      ?? routes.find((r) => r.kind === "prefix" && (r.path === pathname || pathname.startsWith(`${r.path}/`)));
+    if (!route || route.auth !== "anonymous") {
+      res.writeHead(route ? 401 : 404, { "content-type": "text/plain" });
+      res.end(route ? "unauthorized" : "not found");
+      return;
+    }
+    if (remoteAddress) Object.defineProperty(req.socket, "remoteAddress", { value: remoteAddress });
+    return route.handler(req, res);
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   return { server, origin: `http://127.0.0.1:${port}`, close: () => new Promise((r) => server.close(r)) };
@@ -227,6 +237,7 @@ test("prompt requires a bearer token", async () => {
       body: JSON.stringify({ sessionId: "session-a", requestId: "r1", text: "hi" }),
     });
     assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: "unauthorized" });
     assert.equal(prompts.length, 0);
 
     const wrong = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
@@ -235,6 +246,26 @@ test("prompt requires a bearer token", async () => {
       body: JSON.stringify({ sessionId: "session-a", requestId: "r1", text: "hi" }),
     });
     assert.equal(wrong.status, 401);
+    assert.deepEqual(await wrong.json(), { error: "unauthorized" });
+    assert.equal(prompts.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("the default loopback restriction rejects remote requests even with a correct bearer token", async () => {
+  const { ctx, routes, prompts } = fakeContext();
+  apply(ctx, parse({ token: "t0ken" }));
+  const server = await serve(ctx, routes, { remoteAddress: "192.0.2.1" });
+  try {
+    const health = await fetch(`${server.origin}/v1/handoff/dsh/health`);
+    assert.equal(health.status, 403);
+    const prompt = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({ sessionId: "session-a", requestId: "r1", text: "hi" }),
+    });
+    assert.equal(prompt.status, 403);
     assert.equal(prompts.length, 0);
   } finally {
     await server.close();
@@ -553,10 +584,15 @@ test("unknown paths 404 and non-POST 405", async () => {
   }
 });
 
-test("route disposer releases the registration", () => {
-  const { ctx, routes, disposed } = fakeContext();
-  const effect = apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "disp.token") }));
-  assert.equal(routes.length, 1);
-  assert.equal(typeof effect, "undefined");
-  assert.equal(disposed(), false);
+test("only the two bridge endpoints are registered and both are released on unload", () => {
+  const { ctx, routes, effects } = fakeContext();
+  apply(ctx, parse({ path: "/custom/bridge/", token: "t0ken" }));
+  assert.deepEqual(routes.map(({ kind, path, auth }) => ({ kind, path, auth })), [
+    { kind: "exact", path: "/custom/bridge/health", auth: "anonymous" },
+    { kind: "exact", path: "/custom/bridge/prompt", auth: "anonymous" },
+  ]);
+  for (const { label, disposer } of effects) {
+    if (label !== "handoff-bridge: endpoint") disposer();
+  }
+  assert.equal(routes.length, 0);
 });

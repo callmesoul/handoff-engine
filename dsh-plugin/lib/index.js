@@ -5,7 +5,7 @@
  * `sessionController.prompt()`：它是唯一会做 requestId 幂等、按需 resume
  * 会话、并把消息当作 owner 用户消息入队的入口。
  *
- * 因此本插件在本地 DSH webserver 上开一个前缀路由，由 handoff 前端监听器
+ * 因此本插件在本地 DSH webserver 上注册两个精确路由，由 handoff 前端监听器
  * （`handoffctl frontend-listener`）用 HTTP POST 投递；插件校验令牌与来源后
  * 调用 `prompt()`。这条路由不走 `/api` 的 cookie 认证层，所以令牌与
  * loopback 限制都由本插件自己守。
@@ -340,6 +340,10 @@ function apply(ctx, config) {
   const token = () => (tokenPromise ??= resolveToken(config));
 
   const handle = async (req, res) => {
+    if (config.loopbackOnly && !isLoopback(req.socket?.remoteAddress)) {
+      sendJSON(res, 403, { error: "loopback only" });
+      return;
+    }
     const target = new URL(req.url ?? "/", "http://localhost");
     if (target.pathname === healthPath) {
       // 健康检查顺手确认令牌可用：前端监听器启动时会先打这里，
@@ -366,10 +370,6 @@ function apply(ctx, config) {
     if (req.method !== "POST") {
       res.writeHead(405, { allow: "POST" });
       res.end();
-      return;
-    }
-    if (config.loopbackOnly && !isLoopback(req.socket?.remoteAddress)) {
-      sendJSON(res, 403, { error: "loopback only" });
       return;
     }
     const expected = await token();
@@ -420,7 +420,14 @@ function apply(ctx, config) {
     }
   };
 
-  ctx.effect(() => ctx.webServer.register({ kind: "prefix", path: prefix, handler: handle }), "handoff-bridge: route");
+  // 监听器没有 DSH 登录态。仅这两个端点交给插件鉴权：两者默认限本机，
+  // 投递还必须通过上面的共享 Bearer 令牌校验。
+  for (const path of [healthPath, promptPath]) {
+    ctx.effect(
+      () => ctx.webServer.register({ kind: "exact", path, auth: "anonymous", handler: handle }),
+      `handoff-bridge: route ${path}`,
+    );
+  }
 
   // 卸载时清掉端点文件，免得 handoff 读到一个已经不在监听的端口。
   ctx.effect(() => () => removeEndpoint(endpointFile), "handoff-bridge: endpoint");
