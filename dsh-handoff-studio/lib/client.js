@@ -888,31 +888,68 @@ window.__ModuleLoader__.load({
     function RunModal(props) {
       var options = props.options || { executors: [] };
       var taskId = props.taskId;
-      var execState = useState("dsh");
+      // 上次提交过的选项：打开弹窗时优先按它还原，让「再跑一单」不用重填。
+      var lastRun = options.last_run || {};
+      // 初始值直接取「上次提交过的那组」：用 useEffect 事后 setState 会让
+      // 弹窗先按默认值渲染一帧再跳变，人能看见闪一下，静态渲染也测不出来。
+      // 没有记录时才退回面板当前选择 + 硬编码默认值。
+      var seedExecutor = lastRun.executor || "dsh";
+      var seedExecutorRow = null;
+      var allExecutors = options.executors || [];
+      for (var ei = 0; ei < allExecutors.length; ei += 1) {
+        if (allExecutors[ei].id === seedExecutor) {
+          seedExecutorRow = allExecutors[ei];
+          break;
+        }
+      }
+      if (!seedExecutorRow) seedExecutorRow = allExecutors[0] || {};
+      var seedModel = lastRun.model || seedExecutorRow.selected_model || "";
+      var seedProvider = lastRun.provider || seedExecutorRow.selected_provider || "";
+      var seedEffort = lastRun.effort || seedExecutorRow.selected_effort || "";
+      var seedSandbox =
+        lastRun.sandbox ||
+        lastRun.codex_sandbox ||
+        options.codex_sandbox_default ||
+        "";
+      var seedDirMode =
+        lastRun.dir_mode === "custom" && lastRun.work_dir ? "custom" : "worktree";
+
+      var execState = useState(seedExecutor);
       var executor = execState[0];
       var setExecutor = execState[1];
-      var modelState = useState("");
+      var modelState = useState(seedModel);
       var model = modelState[0];
       var setModel = modelState[1];
-      var effortState = useState("");
+      // 选中的 provider：同名模型会挂在多条路由下（档位还可能不同），只记
+      // 裸 model id 时下拉里两个同名选项分不出来，还原「上次那条」也无从谈起。
+      var providerState = useState(seedProvider);
+      var provider = providerState[0];
+      var setProvider = providerState[1];
+      var effortState = useState(seedEffort);
       var effort = effortState[0];
       var setEffort = effortState[1];
-      var dirModeState = useState("worktree");
+      var dirModeState = useState(seedDirMode);
       var dirMode = dirModeState[0];
       var setDirMode = dirModeState[1];
-      var dirPathState = useState("");
+      var dirPathState = useState(lastRun.work_dir || "");
       var dirPath = dirPathState[0];
       var setDirPath = dirPathState[1];
-      var automergeState = useState(true);
+      var automergeState = useState(
+        typeof lastRun.auto_merge === "boolean" ? lastRun.auto_merge : true,
+      );
       var autoMerge = automergeState[0];
       var setAutoMerge = automergeState[1];
-      var waitDeployState = useState(true);
+      var waitDeployState = useState(
+        typeof lastRun.wait_deployment === "boolean" ? lastRun.wait_deployment : true,
+      );
       var waitDeploy = waitDeployState[0];
       var setWaitDeploy = waitDeployState[1];
-      var autoCommitState = useState(false);
+      var autoCommitState = useState(
+        typeof lastRun.auto_commit === "boolean" ? lastRun.auto_commit : false,
+      );
       var autoCommit = autoCommitState[0];
       var setAutoCommit = autoCommitState[1];
-      var sandboxState = useState("");
+      var sandboxState = useState(seedSandbox);
       var sandbox = sandboxState[0];
       var setSandbox = sandboxState[1];
       var sessionsState = useState([]);
@@ -939,12 +976,18 @@ window.__ModuleLoader__.load({
         [options, executor],
       );
 
-      // 打开时带入当前选择
+      // 打开时带入选择：优先还原「上次提交过的那组」，没有记录才退回
+      // 面板当前模型 + 硬编码默认值。这就是「默认选择我上次提交的选项」。
+      // 这里不再用 effect 事后 setState——初始值已经算好了（见上面的 seed*），
+      // 再跑一遍只会让首帧和后续状态打架。
       useEffect(
         function () {
+          // 只做一件事：没有上次记录时，把面板当前选择补进来（初始值已经
+          // 按 seed 算过一次，这里只在 lastRun 完全为空时兜底）。
+          if (lastRun.model) return;
           if (current.selected_model) setModel(current.selected_model);
+          if (current.selected_provider) setProvider(current.selected_provider);
           if (current.selected_effort) setEffort(current.selected_effort);
-          if (options.codex_sandbox_default) setSandbox(options.codex_sandbox_default);
         },
         // 只跑一次：之后由用户操作驱动
         [],
@@ -955,8 +998,16 @@ window.__ModuleLoader__.load({
         function () {
           var models = current.models || [];
           var has = false;
-          for (var i = 0; i < models.length; i += 1) if (models[i].id === model) has = true;
-          if (!has) setModel(current.selected_model || (models[0] ? models[0].id : ""));
+          for (var i = 0; i < models.length; i += 1) {
+            if (models[i].id !== model) continue;
+            // 带了 provider 就要求一起对上：同名模型在不同路由下都可能存在
+            if (provider && models[i].provider && models[i].provider !== provider) continue;
+            has = true;
+          }
+          if (!has) {
+            setModel(current.selected_model || (models[0] ? models[0].id : ""));
+            setProvider(current.selected_provider || (models[0] ? models[0].provider : "") || "");
+          }
           var efforts = current.efforts || [];
           if (effort && efforts.indexOf(effort) < 0) setEffort("");
         },
@@ -970,10 +1021,10 @@ window.__ModuleLoader__.load({
         function () {
           if (!effort || !model) return;
           // 目录里查不到就别动:拿不到元数据不等于「它不支持」
-          if (!modelRow(current, null, model)) return;
-          if (effortsFor(current, null, model).indexOf(effort) < 0) setEffort("");
+          if (!modelRow(current, provider || null, model)) return;
+          if (effortsFor(current, provider || null, model).indexOf(effort) < 0) setEffort("");
         },
-        [model],
+        [model, provider],
       );
 
       // 载入会话列表（用于续跑）
@@ -995,15 +1046,19 @@ window.__ModuleLoader__.load({
       // 档位跟着「选中的模型」走，而不是执行器的静态全集。
       // 未选模型时（跟随配置）才退回执行器全集。
       var efforts = model
-        ? effortsFor(current, null, model)
+        ? effortsFor(current, provider || null, model)
         : (current.efforts || []).slice();
 
       function submit() {
         setWorking(true);
         setError("");
+        // provider 一起提交：同名模型会挂在多个 provider 下（档位还可能不同），
+        // 只发裸 model id 时后端只能按目录顺序猜一条路由，还原出来的
+        // 「上次那条」就悄悄换成了另一条。
         var payload = {
           executor: executor,
           model: model || null,
+          provider: provider || null,
           effort: effort || null,
           resume_session_id: resumeSession || null,
           // codex 的 sandbox 走 --sandbox；dsh 的 sandbox 走 session 的
@@ -1094,11 +1149,21 @@ window.__ModuleLoader__.load({
                   {
                     className: "hs-select",
                     style: { flex: "1 1 auto" },
-                    value: model,
+                    // value 用 `provider/model`：同名模型挂在多条路由下时，
+                    // 只有带上 provider 才分得清「上次选的是哪一条」。
+                    value: (provider ? provider + "/" : "") + model,
                     onChange: function (event) {
-                      setModel(event.target.value);
+                      var raw = event.target.value;
+                      var cut = raw.indexOf("/");
+                      var nextProvider = cut < 0 ? "" : raw.slice(0, cut);
+                      var nextModel = cut < 0 ? raw : raw.slice(cut + 1);
+                      setProvider(nextProvider);
+                      setModel(nextModel);
                       if (executor === "dsh") {
-                        apiPost("/api/studio/options", { model: event.target.value }).catch(function () {});
+                        apiPost("/api/studio/options", {
+                          model: nextModel,
+                          provider: nextProvider || null,
+                        }).catch(function () {});
                       }
                     },
                   },
@@ -1109,7 +1174,7 @@ window.__ModuleLoader__.load({
                     var key = (item.provider ? item.provider + "/" : "") + item.id;
                     var label = item.name || item.id;
                     if (item.provider_name) label += " · " + item.provider_name;
-                    return h("option", { key: key, value: item.id }, label);
+                    return h("option", { key: key, value: key }, label);
                   }),
                 )
               : h("input", {
@@ -3226,6 +3291,13 @@ window.__ModuleLoader__.load({
       var bannerState = useState(true);
       var bannerShown = bannerState[0];
       var setBannerShown = bannerState[1];
+      // 横幅正在盯哪一单。null = 跟着最近一单（active），保持老行为。
+      //
+      // 多任务并行时「最近一单」会被后开的那单抢走，人在看 A 的日志、刷新一下
+      // 就跳到了 B。点了某一单之后这里就钉住它，直到那单从 runs 里消失。
+      var watchState = useState(null);
+      var watchedTaskId = watchState[0];
+      var setWatchedTaskId = watchState[1];
       var followState = useState(true);
       var follow = followState[0];
       var setFollow = followState[1];
@@ -3331,10 +3403,30 @@ window.__ModuleLoader__.load({
       useEffect(
         function () {
           var node = logRef.current;
+          // 跟随的是**横幅正在盯的那一单**，不是最近一单：并行时钉住了 B，
+          // 还按 active（A）的 log_total 触发，就会「B 出新日志但滚不动」。
+          var list = (state && state.runs) || [];
           var run = state && state.active;
+          if (watchedTaskId) {
+            for (var i = 0; i < list.length; i += 1) {
+              if (list[i] && list[i].task_id === watchedTaskId) {
+                run = list[i];
+                break;
+              }
+            }
+          }
           if (node && follow) node.scrollTop = node.scrollHeight;
         },
-        [state && state.active && state.active.log_total, follow],
+        [
+          watchedTaskId,
+          follow,
+          // 直接依赖「那一单的日志条数」：换了盯的对象或它长了日志都会重跑。
+          state && state.runs
+            ? (state.runs.find(function (item) {
+                return item && item.task_id === (watchedTaskId || (state.active && state.active.task_id));
+              }) || {}).log_total
+            : state && state.active && state.active.log_total,
+        ],
       );
 
       function openDetail(taskId) {
@@ -3522,10 +3614,24 @@ window.__ModuleLoader__.load({
         [fail, notify, refreshAll],
       );
 
-      var run = state && state.active;
+      var activeRun = state && state.active;
       // 并发执行时不止一单：`runs` 是在跑的全部记录，`active` 只是最近一单。
       // 单并发下两者指向同一单，所以老界面照旧读 active 也不会漏。
-      var runningRuns = (state && state.runs) || (run ? [run] : []);
+      var runningRuns = (state && state.runs) || (activeRun ? [activeRun] : []);
+      // 横幅盯哪一单：钉住了就盯它，否则跟随最近一单。
+      //
+      // 钉住的 id 已经不在 runs 里（那一单跑完/被清理）时退回 active：否则人会
+      // 盯着一条永远不再更新的日志，以为任务卡住了。这里不做「自动清空 state」
+      // 的 effect——渲染期直接算出来，避免多一次重渲染。
+      var run = activeRun;
+      if (watchedTaskId) {
+        for (var wi = 0; wi < runningRuns.length; wi += 1) {
+          if (runningRuns[wi] && runningRuns[wi].task_id === watchedTaskId) {
+            run = runningRuns[wi];
+            break;
+          }
+        }
+      }
       var concurrency = (state && state.concurrency) || null;
       var mode = (state && state.mode) || "manual";
       var auto = (state && state.auto) || {};
@@ -3668,6 +3774,7 @@ window.__ModuleLoader__.load({
                 runningRuns.length + "/" + ((concurrency && concurrency.effective) || runningRuns.length),
               ),
               runningRuns.map(function (item) {
+                var watching = Boolean(run && run.task_id === item.task_id);
                 return h(
                   "span",
                   {
@@ -3678,7 +3785,22 @@ window.__ModuleLoader__.load({
                   h("span", {
                     className: "hs-dot " + (item.phase === "running" ? "on" : "off"),
                   }),
-                  item.task_id,
+                  // 点任务 id 把横幅切到这一单的日志。并行时这是「看另一单」的入口：
+                  // 横幅只有一个，但人得能在几单之间来回看。
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "hs-btn sm" + (watching ? " primary" : ""),
+                      title: watching ? "正在看这一单的日志" : "切到这一单的日志",
+                      onClick: function () {
+                        setWatchedTaskId(item.task_id);
+                        setBannerShown(true);
+                        setFollow(true);
+                      },
+                    },
+                    item.task_id,
+                  ),
                   executorChip(item.executor),
                   item.phase === "running"
                     ? h(
@@ -3715,6 +3837,22 @@ window.__ModuleLoader__.load({
                 executorChip(run.executor),
                 run.error ? h("span", { className: "hs-err" }, run.error) : null,
                 h("span", { className: "hs-spacer" }),
+                // 钉住了某一单时给出「回到最近一单」的出口：并行时人常常只想
+                // 看其中一单，看完还得能回到默认跟随状态。
+                watchedTaskId && run && run.task_id === watchedTaskId && runningRuns.length > 1
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "hs-btn",
+                        title: "回到跟随最近开始的那一单",
+                        onClick: function () {
+                          setWatchedTaskId(null);
+                        },
+                      },
+                      "跟随最近",
+                    )
+                  : null,
                 h(
                   "button",
                   {

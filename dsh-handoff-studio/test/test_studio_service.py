@@ -749,6 +749,39 @@ def test_the_runner_is_built_with_the_fallback_chain(service, monkeypatch):
     ]
 
 
+def test_the_runner_gets_a_twelve_hour_budget_not_the_codex_one(service, monkeypatch):
+    """这一单 Agent 的预算必须是 12 小时，不能沿用 codex 的 1 小时。
+
+    真机踩到的坑：`_build_runner` 直接拿 `config.codex.timeout_seconds`（3600）
+    当 Agent 的时间预算，于是一单做到一半、agent 还在改工作区，引擎就判
+    「DSH 执行超时（3600s）」并作废那一轮。
+    """
+    monkeypatch.delenv("HANDOFF_STUDIO_RUN_TIMEOUT", raising=False)
+    service.remember_catalog(CATALOG)
+    service.set_mode({"mode": "manual", "auto": {"executor": "dsh", "model": "m1"}})
+    service._pending.provider = "p1"
+
+    runner = service._build_runner("dsh", model="m1", effort=None)
+
+    assert runner.timeout_seconds == 12 * 3600
+    # 与 codex 的 1 小时刻意分开：两者是不同的东西，不能共用一个数
+    assert runner.timeout_seconds != service.config.codex.timeout_seconds
+
+
+def test_the_run_budget_can_be_overridden_by_the_environment(service, monkeypatch):
+    """插件 spawn 引擎时会注入 HANDOFF_STUDIO_RUN_TIMEOUT；它要能覆盖默认值。"""
+    monkeypatch.setenv("HANDOFF_STUDIO_RUN_TIMEOUT", "7200")
+
+    assert service._run_timeout_seconds() == 7200
+
+
+def test_an_unusable_run_budget_falls_back_instead_of_failing(service, monkeypatch):
+    """环境变量填错不该让整单跑不了：非法值一律回退默认 12 小时。"""
+    for bad in ("", "abc", "0", "-5"):
+        monkeypatch.setenv("HANDOFF_STUDIO_RUN_TIMEOUT", bad)
+        assert service._run_timeout_seconds() == 12 * 3600, bad
+
+
 def test_the_runner_uses_the_configured_sandbox_when_the_request_omits_it(service, monkeypatch):
     """配置里选的访问权限必须真的生效，不能只在请求里带才生效。
 
@@ -1650,4 +1683,3 @@ def test_force_deliver_writes_pass_real_store_validation(store_root, monkeypatch
         assert store.peek(report_id)["revision"] == 2
     finally:
         service.shutdown()
-

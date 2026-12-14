@@ -80,6 +80,18 @@ _POLL_REQUEST_TIMEOUT = 30
 #: 单个候选模型最多保留的日志长度（与 zcode 执行器一致）。
 _EVENT_TEXT_LIMIT = 400
 
+#: 单轮 Agent 的默认时间预算：12 小时。
+#:
+#: 为什么不是一小时：这些任务是「读一个真实仓库 + 改代码 + 跑完整测试套件」
+#: （本仓常见的是 Go 全量 `go test`、前端构建与迁移验证），一小时对它们只是
+#: 刚热完身。旧默认 3600 秒在真机上把一单做到一半的任务判成了
+#: 「DSH 执行超时（3600s）」——agent 还在改工作区，Python 侧却已经放弃等待，
+#: 那一轮的产物全部作废。
+#:
+#: 12 小时是两头的折中：长到不会误杀正常的长任务，又短到一单真的挂死时不会
+#: 永久占着并发额度。超时后仍然会 `_cancel()` 掉 Agent，不会无限跑。
+DEFAULT_RUN_TIMEOUT_SECONDS = 12 * 3600
+
 #: 这些失败码表示「这个模型/provider 当前用不了」，换下一个候选模型有意义。
 #:
 #: 取值与 `@deepseek-ai/dsh-llm` 的 `LLM_FAILURE_CODES` 逐字一致（那一层是把
@@ -220,7 +232,7 @@ class DshAgentRunner:
         *,
         bridge_url: str,
         token: str,
-        timeout_seconds: float = 3600,
+        timeout_seconds: float = DEFAULT_RUN_TIMEOUT_SECONDS,
         log_dir: str | Path | None = None,
         model: str | None = None,
         provider: str | None = None,

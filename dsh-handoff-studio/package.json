@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Backend-only Handoff Studio: run handoff tasks with a DSH Agent on a model chosen in the panel.",
@@ -35,6 +35,7 @@
     }
   },
   "engines": {
+    "dsh": "^0.3.0-rc.1",
     "node": "^22.19.0 || >=24.0.0"
   },
   "peerDependencies": {

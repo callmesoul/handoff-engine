@@ -381,6 +381,21 @@ handoffctl notifier（独立常驻进程）
 查找顺序（Python 侧）：`HANDOFF_STUDIO_URL` 环境变量 → 端点文件 → `DSH_WEB_URL`。
 令牌：`HANDOFF_STUDIO_TOKEN` 环境变量 → 令牌文件。
 
+## DSH 版本要求
+
+`package.json` 声明 `engines.dsh: "^0.3.0-rc.1"`。本版本适配 0.3.0-rc.1，用到的
+宿主接口在这个版本上全部可用：
+
+| 宿主接口 | 说明 |
+| --- | --- |
+| `webServer.register({ auth: "anonymous" })` | **必须显式声明**。0.2.2-rc.2 起路由默认 `required`，宿主的连接认证层会在插件拿到请求**之前**回 401。本插件带的是自己的共享令牌（Python worker 用），没有 DSH 的浏览器 Cookie，所以自己鉴权。漏掉这个字段的表现就是「插件明明 active，所有路由却全 401」。 |
+| `ctx.agents.create()` / `ctx.agents.resume()` | 0.2.3-alpha.4 起 `agentLoop.createAgent/resume` 变为私有，创建与恢复改走注册表。 |
+| `modelController.catalog()` | `sessionController.modelCatalog()` 已移除；模型目录迁到 `modelController`，返回结构不变。 |
+| `sessionData.create()` + `sessions.prepare/enter/announce` | 0.2.3-alpha.3 起 `ctx.sessions.create()` 已移除，会话按这四步建立。 |
+
+`engines.dsh` 一旦存在就**单独**决定兼容性，`peerDependencies` 里的 DSH 范围会被忽略。
+升级到更高的 DSH 大版本时，先改这里再改代码，否则插件会被宿主直接跳过。
+
 ## 配置（可选）
 
 在 profile 的 `cordis.patch.yml` 里给这一行加配置：
@@ -401,8 +416,12 @@ handoffctl notifier（独立常驻进程）
     workspaceRoot: ''
     # 引擎包所在目录；默认本插件包内的 engine/
     engineModulePath: ''
-    # 单轮 Agent 的最长执行时间
-    runTimeoutMs: 3600000
+    # 单轮 Agent 的最长执行时间（默认 12 小时）。
+    #
+    # 这些任务是「读真实仓库 + 改代码 + 跑全量测试」，1 小时会把做到一半的
+    # 任务判成超时并作废那一轮。宿主与引擎共用这一个数（引擎侧另有
+    # HANDOFF_STUDIO_RUN_TIMEOUT 可覆盖），改一处即可。
+    runTimeoutMs: 43200000
     # 宿主侧同时能跑几个 Agent；默认 1。这只是**上限**，不是开关：
     # 引擎只有在隔离 worktree 模式下才会真的同时派第二单（见「并行执行」）。
     maxConcurrentRuns: 1

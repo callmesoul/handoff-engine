@@ -409,6 +409,27 @@ def has_observation(body: str) -> bool:
     return bool(_HAS_OBSERVATION.search(body or ""))
 
 
+def passes_engine_gate(body: str) -> bool:
+    """用引擎自己的放行判据判断正文能不能让 deliver 放行。
+
+    判据必须和引擎 `acceptance_report.has_environment_evidence` 完全一致：
+    没有自认拿不到（HTTP 401/403、"未能取得"…），且至少有一个真实观测字段
+    （含 HTTP 状态码、`observed_sha=<40hex>`、价格/时长等通用域）。
+
+    刻意在这里直连引擎实现，而不是再抄一份正则：studio 过去抄的那份
+    `_HAS_OBSERVATION` 少了 `HTTP 200` 这一支，导致散文被误判为「无观测」而
+    丢弃，接着 `compose()` 又把上一轮被拒的报告原文塞回来——那正是任务
+    永远停在「待补证据」的循环。以引擎为准才能从根上消除这种漂移。
+
+    引擎不在导入路径上（独立跑 studio 的部署）时退回本地判据。
+    """
+    try:
+        from handoff import acceptance_report as engine_report
+    except ImportError:
+        return has_observation(body) and not has_conflicting_gap_claim(body)
+    return bool(engine_report.has_environment_evidence(body))
+
+
 def observation_from_checks(task: dict) -> dict | None:
     """从本轮**已通过的 http 检查输出**里提炼真实观测。
 
@@ -491,9 +512,13 @@ def compose(task: dict, obs: dict, prose: str | None) -> str:
     heading = "# 业务证据（attempt " + str(task.get("attempt")) + "，自动采集）\n"
     parts.append(heading)
 
-    if prose:
+    if prose and passes_engine_gate(prose):
         parts.append(prose.strip() + "\n")
-    elif previous.strip():
+    elif previous.strip() and passes_engine_gate(previous):
+        # 上一轮分析只有在**本身就能过引擎判据**时才保留。被拒的旧报告通常
+        # 含「未能取得 / HTTP 401」这类自认缺口的话，原样塞回来会让 deliver
+        # 再次判 awaiting——任务就永远停在这一档，每 90 秒重提一次同样的正文。
+        # 宁可只保留事实块（全是真数据），也不把已知会让门禁失败的正文带进来。
         parts.append(
             "## 上一轮分析（原样保留，本轮未重新生成）\n" + previous.strip()[:6000] + "\n"
         )
