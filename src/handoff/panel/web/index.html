@@ -819,10 +819,16 @@ function renderDrawer() {
     if (c.type === "openapi_diff") return `openapi_diff ${c.expected_path} ≡ ${c.actual_url}`;
     return `${c.type} ${c.repo || ""}:${c.name || ""}`;
   }).join("\n");
+  rows.push(`<div class="sec"><h3>验收（环境 ${esc(acc.environment || "—")}）</h3><div class="pre">${esc(checks || "（无）")}</div></div>`);
+  const report = t.attempt > 0 && r.report?.attempt === t.attempt ? r.report : null;
+  const reportSource = new Map([["runner", "交付方提供"], ["submitted", "交付方补交"], ["engine", "引擎自动摘要（不算业务证据）"]]);
+  const provenance = report?.body ? ` · 来源：${reportSource.get(report.source) ?? "来源未标记"}` : "";
+  const reportInstructions = acc.report ? `<div class="pre">报告要求：
+${esc(acc.report)}</div>` : "";
   const evidenceHint = awaitingEvidence
-    ? `<div class="hint">用 <code>handoffctl submit-evidence</code> 提交本轮脱敏证据，再运行 deliver。</div>`
+    ? `<div class="hint">在共享报告中补充本轮实测证据（<code>handoffctl submit-evidence</code>），然后重新验收。</div>`
     : "";
-  rows.push(`<div class="sec"><h3>验收（环境 ${esc(acc.environment || "—")}）</h3><div class="pre">${esc(checks || "（无）")}</div>${evidenceHint}</div>`);
+  rows.push(`<div class="sec"><h3>共享报告</h3><div class="hint">业务实测证据：${t.require_business_evidence === true ? "必须提供" : "非必需"}${provenance}</div>${reportInstructions}<div class="pre">${esc(report?.body || "本轮尚无共享报告。")}</div>${evidenceHint}</div>`);
   rows.push(`<div class="sec"><h3>范围</h3><div class="pre">允许：\n${esc((scope.allowed_paths||[]).join("\n"))}\n\n禁止：\n${esc((scope.forbidden_paths||[]).join("\n") || "（无额外）")}</div></div>`);
   const activeRun = (panelState && panelState.active && panelState.active.phase === "running") ? panelState.active : null;
   const isRunning = !!activeRun && activeRun.task_id === t.id;

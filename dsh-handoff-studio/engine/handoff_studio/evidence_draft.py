@@ -105,7 +105,7 @@ def build_prompt(task: dict, facts: dict | None = None) -> str:
     require = task.get("require_business_evidence") is True
 
     lines = [
-        "你在为一单前后端交接任务撰写**脱敏业务证据**正文。只输出 Markdown 证据正文，不要将整篇正文包进代码围栏，不要自我介绍。",
+        "你在为一单前后端交接任务撰写**共享报告**，在同一正文内记录脱敏业务实测证据。只输出 Markdown 报告正文，不要将整篇正文包进代码围栏，不要自我介绍。",
         "",
         "## 任务",
         f"- 任务 ID：{task.get('id')}",
@@ -136,14 +136,16 @@ def build_prompt(task: dict, facts: dict | None = None) -> str:
             if item.get("observed_sha"):
                 lines.append(f"  - observed_sha={item.get('observed_sha')}")
 
-    if result.get("report") and isinstance(result["report"], dict):
-        prev = str(result["report"].get("body") or "").strip()
-        if prev:
-            lines += [
-                "",
-                "## 上一轮已提交的证据（本轮不要照抄；如果它被退回过，说明它哪里不足）",
-                prev[:4000],
-            ]
+    report = result.get("report")
+    if isinstance(report, dict) and report.get("source") in ("runner", "submitted"):
+        body = str(report.get("body") or "").strip()
+        if body:
+            heading = (
+                "## 本轮已有共享报告（保留经过核实的事实；不要重复添加场景证据块）"
+                if report.get("attempt") == task.get("attempt")
+                else "## 历史共享报告（仅供背景参考，不得作为本轮实测证据）"
+            )
+            lines += ["", heading, body[:4000]]
 
     if facts.get("rejection"):
         lines += ["", "## 退回意见（必须正面回应）", str(facts["rejection"])[:2000]]

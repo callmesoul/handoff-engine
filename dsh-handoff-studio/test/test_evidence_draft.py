@@ -66,10 +66,24 @@ def test_prompt_forbids_credentials_and_asks_for_unverified():
 
 
 def test_prompt_includes_rejection_and_previous_report():
-    task = _task(result={"report": {"body": "上一轮说已修复"}})
+    task = _task(result={"report": {"body": "上一轮说已修复", "source": "submitted", "attempt": 2}})
     prompt = ev.build_prompt(task, {"rejection": "前端验收不通过：Pending 无数据"})
     assert "前端验收不通过" in prompt
     assert "上一轮说已修复" in prompt
+    assert "不得作为本轮实测证据" in prompt
+
+
+@pytest.mark.parametrize("source", ["engine", None])
+def test_prompt_excludes_automated_and_unattributed_report_bodies(source):
+    task = _task(result={"report": {"body": "不可当作本轮实测", "source": source, "attempt": 3}})
+    assert "不可当作本轮实测" not in ev.build_prompt(task)
+
+
+def test_prompt_includes_this_attempts_runner_report():
+    task = _task(result={"report": {"body": "同轮已验证的事实", "source": "runner", "attempt": 3}})
+    prompt = ev.build_prompt(task)
+    assert "本轮已有共享报告" in prompt
+    assert "同轮已验证的事实" in prompt
 
 
 def test_prompt_survives_minimal_task():

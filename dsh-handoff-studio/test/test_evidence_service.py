@@ -192,11 +192,34 @@ def test_submit_requires_deployed_status():
     assert svc.submitted == []
 
 
+@pytest.mark.parametrize("submit", [True, False])
+def test_stale_editor_attempt_is_refused_before_drafting_or_submitting(submit):
+    svc = _svc(_task(attempt=4))
+    with pytest.raises(ConflictError, match="共享报告轮次已变化（当前第 4 轮）"):
+        svc.generate_evidence("ho-ev-1", attempt=3, body=_CLEAN if submit else None, submit=submit)
+    assert svc.model_calls == []
+    assert svc.submitted == []
+
+
 def test_submit_then_deliver_when_asked():
     svc = _svc(_task())
     out = svc.generate_evidence("ho-ev-1", body=_CLEAN, submit=True, deliver_after=True)
     assert out["submitted"] is True
     assert out["deliver"] == {"result": "verified"}
+
+
+def test_report_saved_even_when_deliver_cannot_start():
+    svc = _svc(_task())
+
+    def busy(_task_id):
+        raise ConflictError("已有验收在进行")
+
+    svc.deliver = busy
+    out = svc.generate_evidence("ho-ev-1", attempt=3, body=_CLEAN, submit=True, deliver_after=True)
+    assert out["submitted"] is True
+    assert svc.submitted == [out["body"]]
+    assert out["deliver"] is None
+    assert out["deliver_error"] == "已有验收在进行"
 
 
 def test_submit_does_not_deliver_by_default():

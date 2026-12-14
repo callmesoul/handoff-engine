@@ -178,6 +178,7 @@ class StudioServer:
                                     model=payload.get("model"),
                                     provider=payload.get("provider"),
                                     effort=payload.get("effort"),
+                                    attempt=payload.get("attempt"),
                                     submit=bool(payload.get("submit")),
                                     deliver_after=bool(payload.get("deliver_after")),
                                     body=payload.get("body"),

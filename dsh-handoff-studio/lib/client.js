@@ -287,8 +287,14 @@ window.__ModuleLoader__.load({
       return status === "deployed" && outcome === AWAITING_BUSINESS_EVIDENCE;
     }
 
-    function acceptanceReportSource(task, report) {
-      if (!report || !task.attempt || report.attempt !== task.attempt || !report.body) return null;
+    function currentSharedReport(task) {
+      var report = (task.result || {}).report;
+      return report && task.attempt > 0 && report.attempt === task.attempt && report.body
+        ? report
+        : null;
+    }
+
+    function acceptanceReportSource(report) {
       switch (report.source) {
         case "runner": return "执行器提交";
         case "submitted": return "交付方补交";
@@ -326,7 +332,7 @@ window.__ModuleLoader__.load({
       if (deliver.error) return prefix + " ✘ " + deliver.error;
       var result = deliver.result || {};
       if (result.result === AWAITING_BUSINESS_EVIDENCE) {
-        return prefix + " · " + BUSINESS_EVIDENCE_PENDING_LABEL;
+        return prefix + " · " + BUSINESS_EVIDENCE_PENDING_LABEL + (result.evidence_gap ? "：" + result.evidence_gap : "");
       }
       if (result.result === "verified" || result.result === "already_verified") return prefix + " ✔";
       return prefix + " · " + (result.message || (result.result === "failed" ? "验收未通过" : "验收已结束"));
@@ -1263,9 +1269,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // -- AI 证据弹窗 ---------------------------------------------------------
+    // -- 共享报告编辑弹窗 -----------------------------------------------------
     /**
-     * 「AI 生成证据」：选模型 + 思考档位，让模型读任务事实写一版业务证据。
+     * 手工编辑共享报告，或让模型从任务事实生成草稿。实测证据写在同一正文里。
      *
      * 刻意分成两步：
      *   1. 生成草稿（submit=false）：只回填到文本框，可改。
@@ -1279,6 +1285,9 @@ window.__ModuleLoader__.load({
      */
     function EvidenceModal(props) {
       var task = props.task || {};
+      var report = currentSharedReport(task);
+      // 自动摘要和来源未标记的报告只供阅读，不预填成可提交的业务证据。
+      var currentBody = report && (report.source === "runner" || report.source === "submitted") ? report.body : "";
       var options = props.options || { models: [] };
       var models = options.models || [];
       var modelState = useState("");
@@ -1287,7 +1296,7 @@ window.__ModuleLoader__.load({
       var effortState = useState("");
       var effort = effortState[0];
       var setEffort = effortState[1];
-      var bodyState = useState("");
+      var bodyState = useState(currentBody);
       var body = bodyState[0];
       var setBody = bodyState[1];
       var busyState = useState(false);
@@ -1393,6 +1402,7 @@ window.__ModuleLoader__.load({
         var picked = split(model);
         return {
           task_id: task.id,
+          attempt: task.attempt,
           // provider 与 model 必须成对：宿主侧缺一个就整轮拒掉
           provider: picked.provider || null,
           model: picked.model || null,
@@ -1411,17 +1421,18 @@ window.__ModuleLoader__.load({
           setError("请先选择模型");
           return;
         }
+        if (body.trim() && !window.confirm("用 AI 草稿替换编辑框中的内容？已提交的共享报告不会改变，直到你提交新正文。")) return;
         setBusy(true);
         setError("");
         setInfo("");
         apiPost("/api/evidence/generate", payloadFor(false, false))
           .then(function (result) {
-            setBody(result.body || "");
             setWarnings(result.warnings || []);
             if (!result.ok) {
               setError(result.error || "生成结果不可提交");
               return;
             }
+            setBody(result.body || "");
             setInfo(
               "已生成草稿（" +
                 (result.length || 0) +
@@ -1643,7 +1654,7 @@ window.__ModuleLoader__.load({
 
       function submit(alsoDeliver) {
         if (!body.trim()) {
-          setError("还没有正文可提交，请先生成或粘贴");
+          setError("请先填写共享报告正文");
           return;
         }
         setBusy(true);
@@ -1656,13 +1667,18 @@ window.__ModuleLoader__.load({
         apiPost("/api/evidence/generate", payload)
           .then(function (result) {
             setWarnings(result.warnings || []);
+            if (result.submitted !== true) {
+              setError(result.error || "共享报告未提交，请核对正文后重试");
+              return;
+            }
             setInfo(
-              "已提交 attempt " +
+              "已提交第 " +
                 result.attempt +
-                " 的证据；revision " +
+                " 轮共享报告；revision " +
                 ((result.submit && result.submit.revision) || "?") +
-                (alsoDeliver ? "。验收已启动，稍后刷新看结果。" : "。"),
+                (alsoDeliver && !result.deliver_error ? "。验收已启动，请查看验收结果。" : "。请重跑验收以核对报告。"),
             );
+            if (result.deliver_error) setError("未能启动验收：" + result.deliver_error);
             props.onDone(result);
           })
           .catch(fail)
@@ -1674,7 +1690,7 @@ window.__ModuleLoader__.load({
       return h(
         Modal,
         {
-          title: "AI 生成业务证据",
+          title: "编辑共享报告",
           wide: true,
           onClose: props.onClose,
           footer: [
@@ -1735,7 +1751,7 @@ window.__ModuleLoader__.load({
                   submit(false);
                 },
               },
-              "提交证据",
+              "提交共享报告",
             ),
             h(
               "button",
@@ -2024,14 +2040,15 @@ window.__ModuleLoader__.load({
         h(
           Field,
           {
-            label: "证据正文（可编辑）",
-            hint: "生成后请通读。模型可能把推断写成已确认事实；提交会进 Git 历史并向验收方展示。",
+            label: "共享报告正文（可编辑）",
+            hint: "把业务实测写在同一份报告里。生成后请通读，核对事实并脱敏；提交将更新本轮共享报告，写入 Git 历史并向验收方展示。",
           },
           h("textarea", {
             className: "hs-input",
             style: { minHeight: 320, fontFamily: "monospace" },
             value: body,
-            placeholder: "点「生成草稿」，或直接把已验证的证据粘贴进来。",
+            disabled: busy,
+            placeholder: "填写实测场景、执行者、环境与版本、预期、实际结果和未覆盖项；也可以先生成草稿。",
             onChange: function (event) {
               setBody(event.target.value);
             },
@@ -2194,7 +2211,7 @@ window.__ModuleLoader__.load({
         ),
         h(
           Field,
-          { label: "验收要求", hint: "勾选后，即使自动检查通过，也要补充业务证据才能标记验收通过。" },
+          { label: "共享报告", hint: "勾选后，即使自动检查通过，本轮共享报告也必须包含脱敏的业务实测证据。" },
           h(
             "div",
             { className: "hs-checks" },
@@ -2209,7 +2226,7 @@ window.__ModuleLoader__.load({
                   setRequireBusinessEvidence(event.target.checked);
                 },
               }),
-              "要求业务证据",
+              "必须提供业务实测证据",
             ),
           ),
         ),
@@ -2795,7 +2812,11 @@ window.__ModuleLoader__.load({
         (failure && failure.stage ? "，失败阶段 " + failure.stage : "") +
         "）。";
 
-      var checks = (task.acceptance && task.acceptance.checks) || [];
+      var acceptance = task.acceptance || {};
+      var checks = acceptance.checks || [];
+      var report = currentSharedReport(task);
+      var requiresEvidence = task.require_business_evidence === true;
+      var canEditReport = requiresEvidence && task.status === "deployed" && task.attempt > 0;
       var notifyInfo = props.notifyInfo;
 
       return h(
@@ -2883,8 +2904,6 @@ window.__ModuleLoader__.load({
               { className: "hs-kv" },
               kv("任务 ID", task.id),
               kv("状态", task.status),
-              task.require_business_evidence === true ? kv("业务证据", "必须提供") : null,
-              kv("验收报告来源", acceptanceReportSource(task, result.report)),
               kv("尝试次数", task.attempt),
               kv("目标仓库", (task.target || {}).repo),
               kv("基线分支", (task.target || {}).base_ref),
@@ -2903,6 +2922,34 @@ window.__ModuleLoader__.load({
               kv("创建时间", fmtTime(task.created_at)),
               kv("更新时间", fmtTime(task.updated_at)),
             ),
+          ),
+
+          h(
+            "div",
+            { className: "hs-sec" },
+            h("h3", null, "共享报告"),
+            h(
+              "div",
+              { className: "hs-kv" },
+              kv("业务实测证据", requiresEvidence ? "必须提供" : "非必需"),
+              report ? kv("来源", acceptanceReportSource(report)) : null,
+            ),
+            acceptance.report ? h("div", { className: "hs-pre" }, "报告要求：\n" + acceptance.report) : null,
+            report
+              ? h("div", { className: "hs-pre" }, report.body)
+              : h("div", { className: "hs-hint" }, "本轮尚无共享报告。"),
+            pendingEvidence ? h("div", { className: "hs-hint" }, "请在共享报告中补充本轮业务实测证据，再重跑验收。") : null,
+            canEditReport
+              ? h(ActionButton, {
+                  label: "编辑共享报告…",
+                  title: "手工补充实测结果，或用 AI 起草后确认提交",
+                  onClick: function () {
+                    props.onOpenEvidence(task);
+                  },
+                })
+              : requiresEvidence && ["verified", "frontend_accepted", "cancelled"].indexOf(task.status) === -1
+                ? h("div", { className: "hs-hint" }, "仅在任务已有执行轮次且处于已部署状态时可提交实测证据。")
+                : null,
           ),
 
           h(
@@ -2953,17 +3000,6 @@ window.__ModuleLoader__.load({
                     { reason: "studio 释放租约" },
                     "租约已释放",
                   );
-                },
-              }),
-              h(ActionButton, {
-                label: "AI 生成证据",
-                title:
-                  "选模型和思考档位，让模型读任务事实写一版脱敏业务证据。先生成草稿、通读确认后再提交；提交会进 Git 历史，可顺带重跑验收。",
-                disabled: task.require_business_evidence !== true,
-                reason: "只有要求业务证据（require_business_evidence）的任务需要补交证据。",
-                onBlocked: props.onBlocked,
-                onClick: function () {
-                  props.onOpenEvidence(task);
                 },
               }),
               h(ActionButton, {

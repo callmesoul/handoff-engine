@@ -245,8 +245,12 @@
       <div class="form-row">
         <label for="task-requirement">需求正文</label>
         <textarea id="task-requirement" rows="6" placeholder="要做什么、验收标准、不要碰什么…"></textarea>
-        <label for="task-report">共享验收报告要求（可留空使用默认要求）</label>
-        <textarea id="task-report" rows="3" maxlength="4000" placeholder="例：回答三个排查问题，区分已证实结论和待核实项。正文随交接单共享，请勿填写敏感信息。"></textarea>
+      </div>
+      <div class="form-row">
+        <label for="task-report">共享报告要求（可留空使用默认要求）</label>
+        <textarea id="task-report" rows="3" maxlength="4000" placeholder="例：回答三个排查问题，区分已证实结论和待核实项。请勿填写敏感信息。"></textarea>
+        <label><input type="checkbox" id="task-require-business-evidence" aria-describedby="task-business-evidence-hint"> 必须提供业务实测证据</label>
+        <div class="hint" id="task-business-evidence-hint">默认不启用。勾选后，即使自动检查通过，本轮共享报告也必须包含脱敏的业务实测证据。</div>
       </div>
       <div class="form-row">
         <label for="task-scope-profile">后端路径模板</label>
@@ -261,10 +265,6 @@
       <div class="form-row">
         <label for="task-environment">验收环境</label>
         <select id="task-environment"></select>
-      </div>
-      <div class="form-row">
-        <label><input type="checkbox" id="task-require-business-evidence" aria-describedby="task-business-evidence-hint"> 必须提供业务验收证据</label>
-        <div class="hint" id="task-business-evidence-hint">默认不启用。勾选后，自动检查通过仍需本轮脱敏业务证据，任务才可完成验收。</div>
       </div>
       <div class="form-row">
         <label for="task-source-repo">来源项目（必选，必须是前端项目）</label>
@@ -859,14 +859,16 @@ function renderDrawer() {
   const checks = (Array.isArray(acceptance.checks) ? acceptance.checks : []).map(describeCheck).join("\n");
   sections.push(`<section class="section"><h3>验收 · ${escapeHtml(acceptance.environment || deployment.environment || "—")}</h3><div class="pre">${escapeHtml(checks || "（无预设检查项）")}</div></section>`);
 
-  const report = result.report?.attempt === task.attempt ? result.report : null;
-  if (acceptance.report || report) {
-    const instructions = acceptance.report ? `<div class="action-note">要求：${escapeHtml(acceptance.report)}</div>` : "";
-    const provenance = report?.body
-      ? `<div class="action-note">来源：${reportSourceLabels.get(report.source) ?? "来源未标记"}</div>`
-      : "";
-    sections.push(`<section class="section"><h3>共享验收报告</h3>${instructions}${provenance}<div class="pre">${escapeHtml(report?.body || "本轮尚未交付报告")}</div></section>`);
-  }
+  const report = task.attempt > 0 && result.report?.attempt === task.attempt ? result.report : null;
+  const instructions = acceptance.report ? `<div class="pre">报告要求：
+${escapeHtml(acceptance.report)}</div>` : "";
+  const provenance = report?.body
+    ? ` · 来源：${reportSourceLabels.get(report.source) ?? "来源未标记"}`
+    : "";
+  const evidenceHint = awaitingEvidence
+    ? '<div class="action-note">在共享报告中补充本轮实测证据（<code>handoffctl submit-evidence</code>），然后重新验收。</div>'
+    : "";
+  sections.push(`<section class="section"><h3>共享报告</h3><div class="action-note">业务实测证据：${task.require_business_evidence === true ? "必须提供" : "非必需"}${provenance}</div>${instructions}<div class="pre">${escapeHtml(report?.body || "本轮尚无共享报告。")}</div>${evidenceHint}</section>`);
 
   const requiredSecrets = Array.isArray(task.required_secrets) ? task.required_secrets : [];
   if (requiredSecrets.length) {
@@ -890,19 +892,17 @@ function renderDrawer() {
     const notes = [];
     if (canDeliver) {
       buttons.push('<button class="primary" id="deliver-button">拉取交付并验收</button>');
-      notes.push(awaitingEvidence
-        ? "用 <code>handoffctl submit-evidence</code> 提交本轮脱敏证据，再重新验收"
-        : `仅可对状态为「${deliverableStatuses.map(taskStatusLabel).join("、")}」的任务发起验收`);
+      if (!awaitingEvidence) notes.push(`仅可对状态为「${deliverableStatuses.map(taskStatusLabel).join("、")}」的任务发起验收`);
     }
     if (canAccept) {
       buttons.push('<button class="primary" id="accept-button">确认前端验收通过</button>');
-      notes.push(acceptance.report ? "请先核对共享报告的证据与结论，再确认接收" : `仅可确认「${taskStatusLabel("verified")}」的任务`);
+      notes.push(report?.body || task.require_business_evidence === true ? "请先核对共享报告的证据与结论，再确认接收" : `仅可确认「${taskStatusLabel("verified")}」的任务`);
     }
     if (canCancel) {
       buttons.push('<button class="danger" id="cancel-task-button">取消任务</button>');
       notes.push(`仅可取消「${taskStatusLabel("failed")}」的任务，取消后不可恢复`);
     }
-    sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div><div class="action-note">${notes.join("；")}。</div></section>`);
+    sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div>${notes.length ? `<div class="action-note">${notes.join("；")}。</div>` : ""}</section>`);
   }
 
   const timeline = selectedTask.events.slice(-50).map((event) => {

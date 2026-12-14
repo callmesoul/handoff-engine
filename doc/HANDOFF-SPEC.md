@@ -108,6 +108,7 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 - `acceptance.report` 描述报告要求：场景、执行者、观测环境与 SHA、预期/实际结果、证据及未覆盖项。新建前端→后端任务的默认共享报告要求本身不启用下述门禁。`require_business_evidence` 是草稿和任务顶层的可选布尔值，缺省 `false`，省略时不改变原有部署和检查流程。需要真实场景结果才能验收时才设为 `true`；报告不能代替可自动化的阻断检查。
 - 开启门禁后，当前 attempt 的 `result.report` 必须来自实际执行器报告（`source: "runner"`）或目标侧显式提交（`source: "submitted"`）。引擎生成的检查摘要（`source: "engine"`）、来源未标记的历史报告或其他 attempt 的报告均不满足门禁。机器校验来源和轮次；负责人仍须核对业务结论。
 - 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。目标侧可在该任务仍为 `deployed` 时运行 `handoffctl submit-evidence <task-id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 为当前 attempt（至少为 1）。文件须为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。
+- 业务实测证据写进本轮共享报告正文，不另存一份。Studio 在任务详情的「共享报告」里展示，符合补交条件时可在同处手工编辑，或先生成 AI 草稿再核对提交。
 - 前端用 `handoffctl report <id>` 阅读报告；`/version` 只证明部署版本。任务进入 `verified` 后，仍须由前端验收负责人核对证据并确认前端验收，才可 `accept`。
 
 **逐场景机器核对（可选）**：启用 `require_business_evidence` 后，可以在任务草稿的 `acceptance.evidence_scenarios` 里独立约定预期，例如 `{"anonymous-denied": {"expected": 403}, "legacy-entry": {"expected": 200, "required": false}}`。默认必验，至少要有一个必验场景。`acceptance.report` 仍写场景步骤、数据别名和负责方。共享报告的 Markdown 正文除脱敏说明外，加上一个 `handoff-evidence` 围栏（下面的 SHA 为格式示例，提交时必须换成实测版本）：

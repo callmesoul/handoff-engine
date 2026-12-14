@@ -752,6 +752,7 @@ class StudioService(PanelService):
         model: str | None = None,
         provider: str | None = None,
         effort: str | None = None,
+        attempt: int | None = None,
         submit: bool = False,
         deliver_after: bool = False,
         facts: dict | None = None,
@@ -769,10 +770,13 @@ class StudioService(PanelService):
 
         `body`：调用方已经有的最终文本（人改过的，或纯手工粘贴的）。给了就
         **不再调模型**——重新生成会把人改的内容冲掉。
+        `attempt` 是编辑器打开时的轮次；避免把旧稿生成或提交到新轮次。
         """
         task = self._store(push=False).peek(task_id)
         if not isinstance(task, dict) or task.get("id") != task_id:
             raise HandoffError(f"任务不存在: {task_id}")
+        if attempt is not None and (type(attempt) is not int or attempt != task.get("attempt")):
+            raise ConflictError(f"共享报告轮次已变化（当前第 {task.get('attempt')} 轮），请重新打开报告")
 
         supplied = (body or "").strip()
         if supplied:
@@ -805,7 +809,11 @@ class StudioService(PanelService):
         out["submit"] = self._submit_evidence_text(task_id, out["body"], attempt=task["attempt"])
         out["submitted"] = True
         if deliver_after:
-            out["deliver"] = self.deliver(task_id)
+            try:
+                out["deliver"] = self.deliver(task_id)
+            except HandoffError as exc:
+                # 报告已写入；验收无法启动不应让用户误以为保存失败。
+                out["deliver_error"] = str(exc)
         return out
 
     def _call_model(

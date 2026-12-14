@@ -294,8 +294,8 @@ test("the force-accept button posts force=true to /api/deliver", () => {
 
 test("the new-task modal offers an unchecked business evidence requirement", () => {
   const html = renderTestComponent("NewTaskModal", { options: OPTIONS, onClose() {}, onDone() {} });
-  assert.match(html, /<label><input type="checkbox" name="require_business_evidence">要求业务证据<\/label>/);
-  assert.match(html, /即使自动检查通过，也要补充业务证据才能标记验收通过/);
+  assert.match(html, /<label><input type="checkbox" name="require_business_evidence">必须提供业务实测证据<\/label>/);
+  assert.match(html, /即使自动检查通过，本轮共享报告也必须包含脱敏的业务实测证据/);
 });
 
 test("evidence pending is separate from verified in the task drawer", () => {
@@ -304,6 +304,7 @@ test("evidence pending is separate from verified in the task drawer", () => {
     require_business_evidence: true,
     status: "deployed",
     attempt: 2,
+    acceptance: { ...DETAIL.task.acceptance, report: "说明测试未覆盖项" },
     result: {
       ...DETAIL.task.result,
       verification_outcome: "awaiting_business_evidence",
@@ -319,7 +320,11 @@ test("evidence pending is separate from verified in the task drawer", () => {
   const html = renderToStaticMarkup(React.createElement(Capture));
   assert.match(html, /class="hs-chip st-deployed hs-pending-evidence" title="deployed">自动检查通过，待补证据<\/span>/);
   assert.match(html, /必须提供/);
+  assert.match(html, /<h3>共享报告<\/h3>/);
+  assert.match(html, /报告要求：\n说明测试未覆盖项/);
   assert.match(html, /引擎自动摘要（不算业务证据）/);
+  assert.match(html, /验收日志摘要/);
+  assert.match(html, /在共享报告中补充本轮业务实测证据/);
   assert.doesNotMatch(html, /class="hs-chip st-verified"/);
   for (const label of ["前端已验收", "重发完成通知"]) {
     assert.equal(findButton(element, label)[0].props.disabled, true);
@@ -334,7 +339,8 @@ test("evidence pending is separate from verified in the task drawer", () => {
     ...props,
     detail: { task: { ...task, attempt: 3 }, events: [] },
   });
-  assert.doesNotMatch(previousAttempt, /引擎自动摘要/);
+  assert.doesNotMatch(previousAttempt, /引擎自动摘要|验收日志摘要/);
+  assert.match(previousAttempt, /本轮尚无共享报告/);
 });
 
 test("direct delivery and recovered advancement distinguish pending evidence from verification success", () => {
@@ -344,6 +350,7 @@ test("direct delivery and recovered advancement distinguish pending evidence fro
   const deliver = { task_id: TASK.id, done: true, started_at: "2026-11-19", result: { result: waiting } };
   const advance = { task_id: TASK.id, done: true, started_at: "2026-11-18", result: waiting };
   assert.equal(acceptanceProgress(deliver, advance, null), `上次验收：${TASK.id} · ${label}`);
+  assert.match(acceptanceProgress({ ...deliver, result: { result: waiting, evidence_gap: "缺少场景 checkout" } }, advance, null), /缺少场景 checkout/);
   assert.equal(acceptanceProgress(null, advance, { pending: 2 }), `恢复推进：${label}`);
   assert.equal(acceptanceProgress(deliver, advance, null, "other-task"), "");
   assert.match(acceptanceProgress({ ...deliver, result: { result: "verified" } }, null, null), /✔$/);
@@ -1032,7 +1039,7 @@ test("the evidence modal keeps submit disabled until there is a body", () => {
   const footer = element.props.footer;
   const byLabel = (label) =>
     footer.filter((node) => Array.isArray(node.children) && node.children[0] === label);
-  const submit = byLabel("提交证据");
+  const submit = byLabel("提交共享报告");
   assert.equal(submit.length, 1);
   assert.equal(submit[0].props.disabled, true, "empty body must not be submittable");
   const both = byLabel("提交并重跑验收");
@@ -1052,11 +1059,21 @@ test("the evidence modal renders a draft textarea the human can edit", () => {
     onDone() {},
   });
   assert.match(html, /<textarea/, "the draft must be editable in place");
-  assert.ok(html.includes("证据正文（可编辑）"));
+  assert.ok(html.includes("共享报告正文（可编辑）"));
   assert.ok(html.includes("生成后请通读"), "the modal must warn that the model may overclaim");
 });
 
-test("the drawer offers one AI evidence action that passes the task", () => {
+test("the report editor only preloads this attempt's runner or submitted report", () => {
+  for (const [attempt, source, prefilled] of [
+    [3, "runner", true], [3, "submitted", true], [3, "engine", false], [3, undefined, false], [2, "runner", false],
+  ]) {
+    const task = { ...evidenceTask(), result: { report: { attempt, source, body: "已有报告正文" } } };
+    const html = renderTestComponent("EvidenceModal", { task, options: EVIDENCE_OPTIONS });
+    assert.equal(html.includes("已有报告正文"), prefilled, `${attempt}/${source}`);
+  }
+});
+
+test("the drawer offers one shared-report editor that passes the task", () => {
   const mod = loadModule();
   const opened = [];
   let element = null;
@@ -1079,11 +1096,24 @@ test("the drawer offers one AI evidence action that passes the task", () => {
     return element;
   }
   renderToStaticMarkup(React.createElement(Capture));
-  const buttons = findButton(element, "AI 生成证据");
-  assert.equal(buttons.length, 1, "the drawer must offer one AI evidence action");
+  const buttons = findButton(element, "编辑共享报告…");
+  assert.equal(buttons.length, 1, "the drawer must offer one report editing action");
+  assert.equal(findButton(element, "AI 生成证据").length, 0);
   buttons[0].props.onClick();
   assert.equal(opened.length, 1);
   assert.equal(opened[0].id, evidenceTask().id);
+  assert.equal(opened[0].attempt, 3);
+});
+
+test("the drawer shows the current report even when evidence submission is unavailable", () => {
+  for (const over of [{ require_business_evidence: false }, { status: "verifying" }, { attempt: 0 }]) {
+    const task = { ...evidenceTask(), ...over };
+    task.result = { report: { attempt: task.attempt, source: "runner", body: "原交付报告内容" } };
+    const html = renderTestComponent("Drawer", { detail: { task, events: [] }, logFiles: [] });
+    assert.match(html, /<h3>共享报告<\/h3>/);
+    assert.equal(html.includes("原交付报告内容"), task.attempt > 0);
+    assert.doesNotMatch(html, /编辑共享报告/);
+  }
 });
 
 
