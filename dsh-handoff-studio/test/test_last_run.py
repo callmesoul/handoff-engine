@@ -21,8 +21,8 @@ class Fake(studio.StudioService):
         self.state_path.write_text(json.dumps(self._panel_state), encoding="utf-8")
 
 
-def test_records_and_restores(tmp: Path):
-    svc = Fake(tmp)
+def test_records_and_restores(tmp_path: Path):
+    svc = Fake(tmp_path)
     svc._remember_last_run(
         "dsh",
         provider="workbuddy",
@@ -49,26 +49,25 @@ def test_records_and_restores(tmp: Path):
     assert got["dir_mode"] == "worktree", got
     # 续跑会话不该被记住：那会让下一个任务静默跑进别人的会话
     assert "resume_session_id" not in got, got
-    return got
 
 
-def test_custom_dir_round_trip(tmp: Path):
-    svc = Fake(tmp)
+def test_custom_dir_round_trip(tmp_path: Path):
+    svc = Fake(tmp_path)
     svc._remember_last_run("dsh", model="m", work_dir=r"D:\project\repo")
     got = svc.last_run_options()
     assert got["dir_mode"] == "custom", got
     assert got["work_dir"] == r"D:\project\repo", got
 
 
-def test_empty_state_returns_empty(tmp: Path):
-    svc = Fake(tmp)
+def test_empty_state_returns_empty(tmp_path: Path):
+    svc = Fake(tmp_path)
     assert svc.last_run_options() == {}
 
 
-def test_survives_restart(tmp: Path):
-    first = Fake(tmp)
+def test_survives_restart(tmp_path: Path):
+    first = Fake(tmp_path)
     first._remember_last_run("dsh", model="m1", effort="low")
-    second = Fake(tmp)
+    second = Fake(tmp_path)
     second._panel_state = json.loads(first.state_path.read_text(encoding="utf-8"))
     assert second.last_run_options()["model"] == "m1"
     assert second.last_run_options()["effort"] == "low"

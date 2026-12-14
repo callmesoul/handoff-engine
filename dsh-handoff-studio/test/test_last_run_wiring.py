@@ -21,8 +21,8 @@ class Fake(studio.StudioService):
         self.state_path.write_text(json.dumps(self._panel_state), encoding="utf-8")
 
 
-def test_run_options_exposes_last_run(tmp):
-    svc = Fake(tmp)
+def test_run_options_exposes_last_run(tmp_path):
+    svc = Fake(tmp_path)
     svc._remember_last_run("dsh", model="m1", provider="p1", effort="high")
     # run_options 需要 config/studio 目录，这里只验证它取的那份数据源
     exposed = svc.last_run_options()
@@ -31,13 +31,13 @@ def test_run_options_exposes_last_run(tmp):
     assert exposed["effort"] == "high"
 
 
-def test_run_options_would_carry_it(tmp):
+def test_run_options_would_carry_it(tmp_path):
     """run_options 里确实引用了 last_run_options（源码级断言，避开 config 依赖）。"""
     src = Path(studio.__file__).read_text(encoding="utf-8")
     assert '"last_run": self.last_run_options()' in src, "run_options 没有透传 last_run"
 
 
-def test_run_task_records_before_validation(tmp):
+def test_run_task_records_before_validation(tmp_path):
     """run_task 必须在校验前记录，否则人填过的值会在报错单里丢掉。"""
     src = Path(studio.__file__).read_text(encoding="utf-8")
     marker = "self._remember_last_run(executor, provider=provider, **kwargs)"
