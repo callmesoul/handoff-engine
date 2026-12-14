@@ -48,7 +48,7 @@ from ..store import Actor, TaskStore
 from ..timeutil import iso, now, parse
 from ..worker import Worker, WorkerOptions
 from ..zcode_runner import ZcodeRunner, session_uuid
-from . import sessions
+from . import frontend_check, sessions
 
 EXECUTORS = ("zcode", "codex")
 _HEALTH_TTL_SECONDS = 30.0
@@ -391,7 +391,7 @@ class PanelService:
             return out
 
     def _require_frontend(self, operation: str) -> None:
-        """密钥值只能从前端本机面板发起，后端控制台不得代填。"""
+        """仅允许前端本机面板执行的操作。"""
         if self.role != "frontend":
             raise HandoffError(f"后端面板不支持前端操作: {operation}")
 
@@ -514,6 +514,10 @@ class PanelService:
             "store_root": str(self.root),
             "now": iso(),
         }
+
+    def frontend_check(self) -> dict:
+        self._require_frontend("测试前端服务")
+        return frontend_check.check_frontend(self.config.notifications)
 
     def _executor_options(self) -> dict:
         """面板执行对话框用：每个执行器可选的模型/思考程度。"""

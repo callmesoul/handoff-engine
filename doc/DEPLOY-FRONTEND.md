@@ -99,6 +99,12 @@ notifications:
 
 省略 `codex` / `dsh`（或设为 `null`）时不会切换模型，由恢复会话沿用自己的选择；配置后则在每次恢复、投递完成消息之前切换。DSH 必须同时给出 `provider` 和 `model`，因为模型 id 在不同 provider 下可能重名。DSH 使用宿主官方 `selectModel` 接口，该接口还会把成功选择保存为当前 profile 的新会话默认模型。
 
+## DSH 升级后自测
+
+打开前端任务面板，点击工具栏的 **测试前端服务**。面板逐项检查本机完成通知监听器、DSH 桥接地址与健康响应，并用当前令牌访问实际投递路由。测试不指定会话，不会发送通知或改动任务；它不验证后端到本机的网络，也不验证特定会话能否恢复。
+
+若出现 HTTP 401，结果会区分 DSH 宿主在插件之前拦截和插件拒绝令牌。修复后可点 **重新测试**。
+
 ## Skills
 
 `handoff` / `deliver` skill 从 `$HANDOFF_ENGINE_ROOT/.agents/skills/` 安装。skill 通过 `HANDOFF_ROOT` 找数据仓并调用 PATH 中的 `handoffctl`，不会把引擎目录当成 store。

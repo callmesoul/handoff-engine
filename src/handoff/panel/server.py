@@ -29,6 +29,7 @@ _PANEL_ROLES = frozenset({"backend", "frontend"})
 # stays unreachable unless it is deliberately added here. The backend panel is
 # the full operator console (a superset), so it keeps every route.
 _FRONTEND_POST_ROUTES = frozenset({"/api/sync", "/api/tasks", "/api/deliver"})
+_FRONTEND_CHECK_ROUTE = "/api/frontend/check"
 
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
@@ -166,6 +167,9 @@ class PanelServer:
                         self._send_json(_role_forbidden(path, owner.role), status=HTTPStatus.FORBIDDEN)
                         return
                     payload = self._read_json_body()
+                    if path == _FRONTEND_CHECK_ROUTE:
+                        self._send_json(owner.service.frontend_check())
+                        return
                     if path == "/api/sync":
                         self._send_json({"ok": True, **owner.service.sync()})
                         return
@@ -331,7 +335,9 @@ class PanelServer:
 
 
 def _post_allowed(role: str, path: str) -> bool:
-    """Frontend uses a strict allow-list; backend keeps the full operator console."""
+    """Frontend uses a strict allow-list; its local self-test is frontend-only."""
+    if path == _FRONTEND_CHECK_ROUTE:
+        return role == "frontend"
     if role != "frontend":
         return True
     if path in _FRONTEND_POST_ROUTES:

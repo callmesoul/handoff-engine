@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .errors import ExecutionError, TransportError
 
@@ -46,11 +46,13 @@ class HttpClient:
         retries: int = 2,
         retry_backoff: float = 0.5,
         sleep: Callable[[float], None] | None = None,
+        use_proxy: bool = True,
     ):
         self.timeout = timeout
         self.allow_private = allow_private
         self._deny = [ipaddress.ip_network(c, strict=False) for c in deny_cidrs]
-        self._opener = build_opener(_NoRedirect)
+        handlers = [_NoRedirect] if use_proxy else [_NoRedirect, ProxyHandler({})]
+        self._opener = build_opener(*handlers)
         # 连接类错误（SSL 握手超时、DNS、连接拒绝）是瞬时抖动，重试几次再判失败；
         # HTTP 4xx/5xx 是确定的业务响应，不重试。retries=额外尝试次数。
         self.retries = max(0, int(retries))

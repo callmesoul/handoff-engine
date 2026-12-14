@@ -72,8 +72,9 @@
   td.task-actions { background: var(--panel); }
   tbody tr:hover .task-actions, tbody tr.selected .task-actions { background: var(--panel-2); }
   .task-session { min-height: 24px; padding: 1px 8px; color: var(--accent-2); font-size: 12px; }
-  #session-dialog { padding: 0; width: min(480px, calc(100vw - 28px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-  #session-dialog::backdrop { background: #000a; }
+  #session-dialog, #frontend-check-dialog { padding: 0; width: min(480px, calc(100vw - 28px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  #frontend-check-dialog { width: min(560px, calc(100vw - 28px)); }
+  #session-dialog::backdrop, #frontend-check-dialog::backdrop { background: #000a; }
   .task-id { cursor: copy; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
   .empty { padding: 36px 12px !important; color: var(--muted); text-align: center; }
   .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; background: #8b93a722; color: var(--muted); }
@@ -130,6 +131,12 @@
   .form-row label { display: block; margin-bottom: 5px; color: var(--muted); font-size: 12.5px; }
   .hint { margin-top: 5px; color: var(--muted); font-size: 12px; }
   details summary { color: var(--muted); font-size: 12.5px; cursor: pointer; }
+  #frontend-check-results { padding: 0; margin: 10px 0; list-style: none; }
+  #frontend-check-results li { padding: 8px 0; border-top: 1px solid var(--line); }
+  #frontend-check-results .chip { margin-right: 8px; }
+  .check-ok { color: var(--green); }
+  .check-fail { color: var(--red); }
+  .check-skip { color: var(--amber); }
 
   #toast { display: none; position: fixed; left: 50%; bottom: 22px; z-index: 100; max-width: min(620px, calc(100vw - 28px)); padding: 9px 16px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px #0009; transform: translateX(-50%); text-align: center; }
   #toast.error { color: var(--red); border-color: var(--red); }
@@ -169,6 +176,7 @@
       <option value="">全部状态</option>
     </select>
     <div class="spacer"></div>
+    <button id="frontend-check-button" type="button" aria-haspopup="dialog">测试前端服务</button>
     <button id="sync-button" title="显式从交接仓拉取最新任务">⟳ 拉取最新</button>
     <button class="primary" id="new-button">+ 新建后端任务</button>
   </div>
@@ -319,6 +327,19 @@
   </form>
 </dialog>
 
+<dialog id="frontend-check-dialog" aria-labelledby="frontend-check-title" aria-describedby="frontend-check-scope">
+  <div class="modal-head" id="frontend-check-title">测试前端服务</div>
+  <div class="modal-body">
+    <p class="hint" id="frontend-check-scope">只检查本机监听和 DSH 桥接，不发送真实通知，不验证后端网络或具体会话是否可用。</p>
+    <div id="frontend-check-summary" role="status"></div>
+    <ul id="frontend-check-results"></ul>
+  </div>
+  <form method="dialog" class="modal-foot">
+    <button id="frontend-check-retry" type="button">重新测试</button>
+    <button autofocus>关闭</button>
+  </form>
+</dialog>
+
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -455,6 +476,45 @@ async function api(path, body) {
   const data = await response.json().catch(() => ({error: `HTTP ${response.status}`}));
   if (!response.ok) throw new Error(data.error || data.message || `HTTP ${response.status}`);
   return data;
+}
+
+async function runFrontendCheck() {
+  const button = byId("frontend-check-button");
+  if (button.disabled) return;
+  const dialog = byId("frontend-check-dialog");
+  const retry = byId("frontend-check-retry");
+  const summary = byId("frontend-check-summary");
+  const rows = byId("frontend-check-results");
+  if (!dialog.open) dialog.showModal();
+  button.disabled = retry.disabled = true;
+  summary.className = "";
+  summary.textContent = "正在检查本机通知链路…";
+  rows.replaceChildren();
+  try {
+    const result = await api("/api/frontend/check", {});
+    for (const check of result.checks) {
+      const row = document.createElement("li");
+      const chip = document.createElement("span");
+      const label = document.createElement("strong");
+      const detail = document.createElement("div");
+      const state = check.status === "ok" ? "ok" : check.status === "fail" ? "fail" : "skip";
+      chip.className = `chip check-${state}`;
+      chip.textContent = {ok: "通过", fail: "失败", skip: "未检查"}[state];
+      label.textContent = check.name;
+      detail.className = "hint";
+      detail.textContent = check.detail;
+      row.append(chip, label, detail);
+      rows.append(row);
+    }
+    const when = new Date(result.checked_at).toLocaleString();
+    summary.className = result.ok ? "check-ok" : "check-fail";
+    summary.textContent = `${result.ok ? "本机检查全部通过" : "自测未通过，请查看失败项"} · ${when}`;
+  } catch (error) {
+    summary.className = "check-fail";
+    summary.textContent = `无法完成自测：${error.message}`;
+  } finally {
+    button.disabled = retry.disabled = false;
+  }
 }
 
 function toast(message, isError) {
@@ -1169,6 +1229,8 @@ byId("page-size").addEventListener("change", (event) => {
   refreshTasks(true);
 });
 byId("sync-button").addEventListener("click", syncTasks);
+byId("frontend-check-button").addEventListener("click", runFrontendCheck);
+byId("frontend-check-retry").addEventListener("click", runFrontendCheck);
 byId("new-button").addEventListener("click", openNewTask);
 byId("new-task-cancel").addEventListener("click", closeNewTask);
 byId("new-task-submit").addEventListener("click", submitNewTask);
@@ -1190,7 +1252,7 @@ byId("cancel-task-overlay").addEventListener("click", (event) => {
   if (event.target === byId("cancel-task-overlay")) closeCancelTask();
 });
 document.addEventListener("keydown", (event) => {
-  if (byId("session-dialog").open) return;
+  if (byId("session-dialog").open || byId("frontend-check-dialog").open) return;
   if (event.key === "Escape") {
     if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
     else if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();

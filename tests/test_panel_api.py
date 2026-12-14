@@ -345,6 +345,7 @@ def test_frontend_panel_serves_dedicated_page_and_minimal_state(frontend_env):
     status, html = _get_text(f"{frontend_env.base_url}/")
     assert status == 200
     assert "前端任务面板" in html
+    assert 'id="frontend-check-button"' in html
     assert "更新任务密钥" in html
     assert "双端更新并确认" in html
     assert "取消任务" in html
@@ -360,6 +361,29 @@ def test_frontend_panel_serves_dedicated_page_and_minimal_state(frontend_env):
     assert "projects" in state and "environments" in state
     for backend_field in ("mode", "auto", "active", "advance", "executors", "executor_options"):
         assert backend_field not in state
+
+
+def test_frontend_self_check_is_on_demand_and_frontend_only(frontend_env, env, monkeypatch):
+    from handoff.panel import frontend_check
+
+    calls = []
+    result = {"ok": False, "checks": [{"name": "listener", "status": "fail", "detail": "not running"}]}
+
+    def probe(config):
+        calls.append(config)
+        return result
+
+    monkeypatch.setattr(frontend_check, "check_frontend", probe)
+
+    _get(f"{frontend_env.base_url}/api/state")
+    assert _get_error(f"{frontend_env.base_url}/api/frontend/check")[0] == 404
+    assert _post(f"{env.base_url}/api/frontend/check", {})[0] == 403
+    with pytest.raises(HandoffError, match="后端面板不支持前端操作"):
+        env.service.frontend_check()
+    assert calls == []
+
+    assert _post(f"{frontend_env.base_url}/api/frontend/check", {}) == (200, result)
+    assert calls == [frontend_env.service.config.notifications]
 
 
 def test_frontend_panel_rejects_backend_routes(frontend_env, env):
