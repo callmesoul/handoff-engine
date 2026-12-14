@@ -584,6 +584,45 @@ function renderTestComponent(name, props) {
 }
 
 /**
+ * 读出 RunModal 的初始 state 值。
+ *
+ * 为什么不在 HTML 上断言 `selected`：react-dom/server 的静态渲染不输出
+ * `<option selected>`（受控 select 的选择状态在客户端才落地），所以静态 HTML
+ * 里看不出「哪个选项被选中」。这里直接截出组件里那段 seed 计算并求值，
+ * 测的是真正决定默认值的那几行，而不是去猜渲染结果。
+ */
+function readRunModalSeed(options) {
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  const start = source.indexOf("var seedExecutor =");
+  assert.ok(start > 0, "RunModal 的 seed 初始化不见了");
+  const end = source.indexOf("var sessionsState = useState", start);
+  assert.ok(end > start, "seed 初始化块不完整");
+  const block = source.slice(start, end);
+  // 组件里用 var allExecutors 之类的局部变量，这里原样重放。
+  // useState 只需要能返回 [初始值, setter]，不关心后续更新。
+  const useState = (initial) => [initial, () => {}];
+  const fn = new Function(
+    "lastRun",
+    "options",
+    "useState",
+    `${block}
+     return {
+       executor: seedExecutor,
+       model: seedModel,
+       provider: seedProvider,
+       effort: seedEffort,
+       sandbox: seedSandbox,
+       dirMode: seedDirMode,
+       autoMerge: autoMerge,
+       waitDeploy: waitDeploy,
+       autoCommit: autoCommit,
+       dirPath: dirPath,
+     };`,
+  );
+  return fn(options.last_run || {}, options, useState);
+}
+
+/**
  * 全自动配置必须能选模型 / 思考档位 / 隔离模式。
  *
  * 这三项都是引擎已有的字段（auto.model / auto.effort / work_dir），之前界面没暴露，
@@ -777,6 +816,130 @@ test("thinking-depth options follow the selected model, not the executor", () =>
   assert.match(html, /<option value="medium">/);
   // dsh 分支要给出访问权限隔离
   assert.match(html, /访问权限隔离/);
+});
+
+test("the run modal defaults to the options submitted last time", () => {
+  // 上一次提交过的一组选项：再开弹窗应当直接还原，而不是退回面板默认值。
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "high"],
+        // 面板当前模型是 sol，但上次跑的是 flash —— 必须以上次提交的为准
+        selected_model: "gpt-6.1-sol",
+        selected_provider: "codex",
+        models: [
+          {
+            id: "deepseek-v4.1-flash",
+            name: "Flash",
+            provider: "workbuddy",
+            provider_name: "WorkBuddy",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+          {
+            id: "gpt-6.1-sol",
+            name: "Sol",
+            provider: "codex",
+            provider_name: "Codex",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+        ],
+      },
+    ],
+    last_run: {
+      executor: "dsh",
+      provider: "workbuddy",
+      model: "deepseek-v4.1-flash",
+      effort: "high",
+      sandbox: "danger-full-access",
+      auto_merge: false,
+      wait_deployment: true,
+      auto_commit: false,
+      dir_mode: "worktree",
+    },
+  };
+  const html = renderTestComponent("RunModal", {
+    options,
+    taskId: "ho-1",
+    onClose: () => {},
+    onDone: () => {},
+  });
+  // 服务端静态渲染不输出 selected 属性，所以按「上次提交的那组值是否真的
+  // 进了渲染树」来断言：下拉里必须有这条 provider/model，档位里必须有 high，
+  // 权限档位必须是上次的完全权限，隔离模式仍是 worktree。
+  assert.ok(
+    html.includes('value="workbuddy/deepseek-v4.1-flash"'),
+    "上次提交的模型必须作为下拉选项存在",
+  );
+  assert.ok(html.includes(">high<"), "上次提交的档位必须可选");
+  assert.match(html, /完全权限/, "上次提交的权限档位要还原");
+  assert.ok(html.includes("隔离 worktree"), "上次是隔离 worktree，默认还应是它");
+  // 关键：不能退回面板当前模型（sol）当默认值
+  const seed = readRunModalSeed(options);
+  assert.equal(seed.model, "deepseek-v4.1-flash", "必须以上次提交的模型为准");
+  assert.equal(seed.provider, "workbuddy", "provider 必须跟着上次提交的走");
+  assert.equal(seed.effort, "high", "档位必须跟着上次提交的走");
+  assert.equal(seed.sandbox, "danger-full-access", "权限档位必须跟着上次提交的走");
+  assert.equal(seed.autoMerge, false, "上次关掉的自动合并要保持关");
+  assert.equal(seed.dirMode, "worktree", "上次是隔离 worktree");
+});
+
+test("the run modal restores a custom directory from the last run", () => {
+  const options = {
+    executors: [{ id: "dsh", label: "DSH Agent", efforts: [], models: [] }],
+    last_run: {
+      executor: "dsh",
+      model: "m",
+      work_dir: "D:\\project\\repo",
+      dir_mode: "custom",
+    },
+  };
+  const html = renderTestComponent("RunModal", {
+    options,
+    taskId: "ho-1",
+    onClose: () => {},
+    onDone: () => {},
+  });
+  // 上次是指定目录：模式要还原成「指定目录」，且把路径填回去
+  assert.ok(html.includes("指定目录"), "上次是指定目录，模式要还原");
+  assert.ok(html.includes("D:\\project\\repo"), "上次的目录路径要填回去");
+  assert.equal(readRunModalSeed(options).dirMode, "custom");
+});
+
+test("the run modal falls back to the panel model when nothing was submitted yet", () => {
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "high"],
+        selected_model: "gpt-6.1-sol",
+        selected_provider: "codex",
+        selected_effort: "low",
+        models: [
+          {
+            id: "gpt-6.1-sol",
+            name: "Sol",
+            provider: "codex",
+            provider_name: "Codex",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+        ],
+      },
+    ],
+    // 没有 last_run：首次使用
+  };
+  const html = renderTestComponent("RunModal", {
+    options,
+    taskId: "ho-1",
+    onClose: () => {},
+    onDone: () => {},
+  });
+  assert.ok(html.includes('value="codex/gpt-6.1-sol"'), "面板模型必须出现在下拉里");
+  const seed = readRunModalSeed(options);
+  assert.equal(seed.model, "gpt-6.1-sol", "没有上次记录时应退回面板当前模型");
+  assert.equal(seed.provider, "codex", "provider 也要退回面板当前选择");
 });
 
 test("SandboxPicker offers the three real sandbox modes", () => {
@@ -1187,4 +1350,41 @@ test("the interview request carries the accumulated Q&A so it never re-asks", ()
   const source = String(mod.__test.EvidenceModal);
   assert.ok(source.includes("known: asked"), "the request must resend prior context");
   assert.ok(source.includes("qa: answeredList()"), "the request must resend answered items");
+});
+
+test("the workbench can switch which running task the banner follows", () => {
+  // 多任务并行时横幅只有一个，人必须能在几单之间切换着看。
+  //
+  // 这里断言的是「切换这件事真的被接上了」：有钉住的 id、有切换入口、有回到
+  // 默认的出口，而且自动滚动认的是钉住那单的日志条数——只认 active 的话，
+  // 钉住 B 却按 A 的 log_total 触发，就会「B 出新日志但滚不动」。
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+
+  // 1) 钉住的 id 与它的 setter
+  assert.match(source, /var watchedTaskId = watchState\[0\]/, "需要记录当前盯的是哪一单");
+  assert.match(source, /setWatchedTaskId/, "需要能改盯哪一单");
+
+  // 2) 横幅按钉住的 id 从 runs 里挑，而不是无条件用 active
+  assert.match(
+    source,
+    /if \(watchedTaskId\) \{[\s\S]{0,400}?runningRuns\[wi\]\.task_id === watchedTaskId/,
+    "横幅必须能按钉住的 task_id 选中那一单",
+  );
+
+  // 3) 并行列表里点任务 id 就切过去（这是「切窗口看任务」的入口）
+  assert.match(source, /setWatchedTaskId\(item\.task_id\)/, "点任务 id 应切换横幅到那一单");
+
+  // 4) 切过去要顺手恢复跟随与展开，否则点了没反应
+  assert.match(source, /setWatchedTaskId\(item\.task_id\);[\s\S]{0,120}?setBannerShown\(true\)/);
+  assert.match(source, /setWatchedTaskId\(item\.task_id\);[\s\S]{0,200}?setFollow\(true\)/);
+
+  // 5) 有「回到跟随最近一单」的出口
+  assert.match(source, /setWatchedTaskId\(null\)/, "必须能回到默认跟随状态");
+
+  // 6) 自动滚动跟着钉住的那单走
+  assert.match(
+    source,
+    /watchedTaskId[\s\S]{0,200}?log_total/,
+    "自动滚动必须依赖钉住那单的 log_total",
+  );
 });

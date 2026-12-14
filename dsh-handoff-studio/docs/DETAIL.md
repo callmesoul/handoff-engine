@@ -131,7 +131,8 @@ Handoff Studio 把执行器接到 DSH 的模型目录上：你在面板顶部选
     enginePort: 8791
     pythonPath: 'C:\Users\you\code\handoff-engine\.venv-win\Scripts\python.exe'
     engineRoot: 'C:\Users\you\code\handoff-store'
-    runTimeoutMs: 3600000
+    # 单轮 Agent 的时间预算，默认 12 小时（宿主与引擎共用同一个数）
+    runTimeoutMs: 43200000
     # 所有任务会话共用的那一个左侧工作区；留空 = 从本轮目录按引擎布局反推仓库根
     workspaceRoot: 'C:\Users\you\code\handoff-store'
 ```

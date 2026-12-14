@@ -1,8 +1,9 @@
 /**
  * Host-half tests with a minimal fake Cordis context.
  *
- * No DSH is started: `webServer`, `sessionController`, `agentLoop` and `ctx.on`
- * are replaced with just enough behaviour to exercise the real routes over HTTP.
+ * No DSH is started: `webServer`, `modelController`, `agents`, `sessionController`
+ * and `ctx.on` are replaced with just enough behaviour to exercise the real
+ * routes over HTTP.
  *
  * Run: node --test test/host.test.js
  */
@@ -96,7 +97,6 @@ async function withPlugin(t, options = {}) {
       },
     },
     sessionController: {
-      modelCatalog: async () => catalog,
       prompt: async (request) => {
         prompts.push(request);
         assert.equal(request.mode, "queue");
@@ -144,7 +144,14 @@ async function withPlugin(t, options = {}) {
       resumed: [],
       // 每次创建 agent 的入参:档位有没有被下发,就看这里的 agentOptions
       optsSeen: [],
-      createAgent: async (_owner, opts) => {
+      /** Agent 私有 scope：真实实现里 preset 挂在这上面，这里只需是个能拿到的对象。 */
+      agentCtxFor: (agent) => ({ agent }),
+    },
+    // 0.2.3-alpha.4 起创建与恢复走 ctx.agents（agentLoop 只负责把自己的工厂
+    // 注册进去）。入参/返回与旧的 agentLoop.createAgent/resume 完全一致，所以
+    // 断言仍然看 agentLoop 上那几张记录表。
+    agents: {
+      create: async (opts) => {
         ctx.agentLoop.optsSeen.push(opts);
         const agent = makeAgent(opts.sessionId, opts.meta?.cwd);
         // 真实宿主在 publish 之前 await setup：组成就是在这里挂上去的
@@ -155,7 +162,7 @@ async function withPlugin(t, options = {}) {
           dispose: async () => { ctx.agentLoop.disposed.push(agent.id); },
         };
       },
-      resume: async (_owner, opts) => {
+      resume: async (opts) => {
         ctx.agentLoop.resumed.push(opts.resumeSessionId);
         const agent = makeAgent(opts.resumeSessionId, options.resumedCwd);
         // 续跑时会话里已经记着上一轮的组成，宿主把它算回 projection
@@ -167,8 +174,11 @@ async function withPlugin(t, options = {}) {
           dispose: async () => { ctx.agentLoop.disposed.push(agent.id); },
         };
       },
-      /** Agent 私有 scope：真实实现里 preset 挂在这上面，这里只需是个能拿到的对象。 */
-      agentCtxFor: (agent) => ({ agent }),
+    },
+    // 模型目录 0.3.0 起由 modelController.catalog() 提供（sessionController
+    // 上的 modelCatalog() 已移除），形状不变。
+    modelController: {
+      catalog: async () => catalog,
     },
     approval: {
       // 无人值守兜底会调它：记下来才能断言「走权限预设时不再二次改审批策略」，
@@ -249,6 +259,24 @@ async function withPlugin(t, options = {}) {
       effects.push(factory());
       return () => {};
     },
+    // /conflict/resolve 会把模型可见输入先记进一个只读记录会话。0.2.3-alpha.3
+    // 起会话由 sessionData.create → sessions.prepare/enter/announce 四步建成
+    // （ctx.sessions.create 已移除），这里给出最小可用的那一套。
+    sessionData: {
+      create: async (id) => ({ id }),
+    },
+    sessions: {
+      prepare: (data, _options) => ({
+        id: data.id,
+        appended: [],
+        append(type, payload) { this.appended.push({ type, data: payload }); },
+      }),
+      enter: () => () => {},
+      announce: () => {},
+      flush: async () => true,
+    },
+    // 暴露事件注册表供测试触发 workspace/session-activity 守卫
+    _testListeners: listeners,
   };
 
   const config = {
@@ -258,7 +286,12 @@ async function withPlugin(t, options = {}) {
     loopbackOnly: true,
     maxBodyBytes: 4 * 1024 * 1024,
     panelProxy: options.panelProxy ?? false,
-    enginePort: options.enginePort ?? 8791,
+    // 刻意不用 8791：那是**线上**引擎的默认端口。测试里任何一次 `/selfcheck`
+    // 都会走 ensureEngine()，探测失败时 freePort() 会把端口占用者 SIGKILL 掉——
+    // 用线上端口就等于让跑测试顺手杀掉真引擎、连带打断正在执行的任务
+    // （真机上发生过：跑 host.test.js 把 8791 上的引擎杀了，两个在跑的任务被中断）。
+    // 这里换成一个不会与真引擎相撞的高位端口；需要真端口时由调用方显式传入。
+    enginePort: options.enginePort ?? 8799,
     pythonPath: options.pythonPath ?? "",
     engineRoot: options.engineRoot ?? "",
     engineModulePath: options.engineModulePath ?? "",
@@ -307,6 +340,52 @@ test("health needs no token and publishes the route", async (t) => {
   assert.equal(body.ok, true);
   assert.equal(body.name, "dsh-handoff-studio");
   assert.equal(body.path, `${ROUTE}/agent/run`);
+});
+
+// /health 报的版本号必须和 package.json 一致：两处各写一遍，
+// 下次发版漏改一处就会让「装的是哪一版」从外面看不出来。
+test("/health reports the manifest version", async (t) => {
+  const { call } = await withPlugin(t);
+  const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const body = await (await call("/health")).json();
+  assert.equal(body.version, manifest.version);
+});
+
+// 0.2.2-rc.2 起 webServer 的 auth 默认是 required，宿主连接认证层会在插件
+// 拿到请求之前回 401。本插件带的是自己的共享令牌（Python worker 用），
+// 没有 DSH 的浏览器 Cookie，所以必须显式声明 anonymous 才收得到请求。
+test("the route is registered anonymous so its own token gate runs", async (t) => {
+  const { routes } = await withPlugin(t);
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].kind, "prefix");
+  assert.equal(routes[0].path, ROUTE);
+  assert.equal(
+    routes[0].auth,
+    "anonymous",
+    "declaring no auth would let the host answer 401 before the plugin sees the request",
+  );
+});
+
+// 创建/恢复走 ctx.agents（0.2.3-alpha.4 起 agentLoop.createAgent/resume 私有）。
+// 少了这个服务必须给出可照做的原因，而不是 "cannot get property without inject"。
+test("a deployment without ctx.agents fails the run with a readable reason", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t);
+  delete ctx.agents;
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: tmpdir(), prompt: "do it" }),
+  });
+  assert.equal(started.status, 202);
+  const { runId } = await started.json();
+  let body = null;
+  for (let i = 0; i < 60; i += 1) {
+    body = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
+    if (body.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(body.phase, "finished");
+  assert.match(body.error, /ctx\.agents/);
 });
 
 test("token file is created when no token is configured", async (t) => {
@@ -1257,6 +1336,49 @@ test("开跑时就把会话从归档集合里放回来，且不越权改置顶",
   );
 });
 
+test("跑完之后会话不会被归档：收尾时再拨一次归档集合", async (t) => {
+  // 真机症状：一单跑完，会话立刻从侧边栏消失，要手动 recover 才回来。
+  // 只在「会话一建立」时拨一次不够——一轮结束后宿主没有任何活动可拦，
+  // 会话正处在「可以被归档」的窗口里（真机上 91 个工作台会话就是这样没的）。
+  // 这里让「等 Agent 闲下来」这一拍顺手把会话归档，模拟宿主/人跑完就归档；
+  // 收尾守卫必须把它拨回来。
+  const registry = fakeArchiveRegistry();
+  const want = await withPlugin(t, {
+    finalText: "{}",
+    workspaceRegistry: registry,
+    workingDirectory: true,
+  });
+  // 开跑时会 unarchive 一次（changed:false），所以先清空调用记录，
+  // 这样下面断言的 unarchive 只可能是收尾那一次。
+  const originalWait = want.ctx.sessionController.wait;
+  want.ctx.sessionController.wait = async (request) => {
+    await registry.archiveSession(request.sessionId);
+    return originalWait(request);
+  };
+
+  const { handle, state } = await runOnce(want, "D:\\project\\dropspot-api", "handoff-ho-archive-3");
+  const finished = handle.sessionId;
+
+  assert.equal(state.phase, "finished");
+  // 跑完那一刻它确实被归档了（证明这个测试真的走到了那条路）
+  assert.ok(
+    registry.calls.some(([op, id]) => op === "archive" && id === finished),
+    `测试前提不成立：应先把 ${finished} 归档，实际：${JSON.stringify(registry.calls)}`,
+  );
+  // 而收尾守卫把它拨了回来
+  assert.deepEqual(
+    registry.archivedSessionIds,
+    [],
+    `跑完的会话不该留在归档集合里，实际：${JSON.stringify(registry.archivedSessionIds)}`,
+  );
+  assert.ok(
+    registry.calls.some(([op, id]) => op === "unarchive" && id === finished),
+    `收尾时应调用 unarchiveSession(${finished})，实际：${JSON.stringify(registry.calls)}`,
+  );
+  // 依然不碰置顶
+  assert.ok(!registry.calls.some(([op]) => op === "pin"));
+});
+
 test("已被归档的同名会话会在开跑时被恢复，并在日志里说明", async (t) => {
   // 复用一个「上一轮跑过、然后被归档」的会话 id：续跑路径也必须救回来，
   // 否则人点「继续上次会话」，agent 确实接着跑，但会话仍然不在列表里。
@@ -1315,6 +1437,25 @@ test("/recover 把指定会话放回列表，未归档时也算成功", async (t
   const again = await response.json();
   assert.equal(again.ok, true);
   assert.equal(again.changed, false);
+});
+
+test("跑完的任务会话在归档准入 waterfall 里报告活动，宿主无法归档它", async (t) => {
+  // 真机症状：任务跑完、进入验收、空闲一阵后，会话又从侧边栏消失了。
+  // 事后 unarchive 只能补救一次，之后还能再被归档；根治要占用宿主的
+  // `workspace/session-activity` 准入接缝——任何非空回答都会让归档拒绝写入。
+  const want = await withPlugin(t, { finalText: "{}" });
+  const { handle } = await runOnce(want, "D:\\project\\dropspot-api", "handoff-ho-archive-guard");
+  const sid = handle.sessionId;
+
+  const listeners = want.ctx._testListeners?.get("workspace/session-activity") ?? [];
+  assert.ok(listeners.size > 0, "插件应注册 workspace/session-activity 归档守卫");
+
+  const next = async () => [];
+  const mine = await listeners.values().next().value({ sessionId: sid }, next);
+  assert.ok(Array.isArray(mine) && mine.length > 0, `任务会话必须报告活动：${JSON.stringify(mine)}`);
+
+  const unrelated = await listeners.values().next().value({ sessionId: "session-other" }, next);
+  assert.deepEqual(unrelated, [], "不是本插件的会话不该拦归档");
 });
 
 test("/recover all:true 把归档集合里的会话逐个放回并逐个回报", async (t) => {

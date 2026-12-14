@@ -36,6 +36,15 @@ import { streamConflictText } from "./conflict-llm.js";
 /** Stable Cordis plugin name. */
 const name = "dsh-handoff-studio";
 
+/**
+ * The plugin's own version, as `package.json` declares it.
+ *
+ * Reported by `/health` so a stale copy on disk is visible from the outside
+ * instead of needing a look at the profile. Kept in one place: a literal here
+ * silently disagrees with the manifest after the next release.
+ */
+const PACKAGE_VERSION = "0.2.0";
+
 const execFileAsync = promisify(execFile);
 
 /** engineAlive 探测超时（毫秒）。 */
@@ -51,8 +60,23 @@ const ENGINE_PROBE_TIMEOUT_MS = 1200;
 const ENGINE_PROBE_INTERVAL_MS = 50;
 const ENGINE_STOP_TIMEOUT_MS = 3000;
 
-/** Services required before the routes can be claimed. */
-const inject = ["webServer", "agentLoop", "sessionController", "agentPresets", "llm", "sessions"];
+/**
+ * Services required before the routes can be claimed.
+ *
+ * `agentLoop` stays in the list even though the plugin no longer calls it:
+ * mounting it is what registers the agent-creation factory on `ctx.agents`, and
+ * `agents` is where creation/resume now live (0.2.3-alpha.4 made the loop's own
+ * `createAgent`/`resume` private). Declaring both makes that ordering explicit.
+ */
+const inject = [
+  "webServer",
+  "agentLoop",
+  "agents",
+  "sessionController",
+  "agentPresets",
+  "llm",
+  "sessions",
+];
 
 /** Endpoint file format version; bump together with the Python side. */
 const ENDPOINT_VERSION = 1;
@@ -317,7 +341,13 @@ const FIELDS = {
   keepTaskSessions: { kind: "boolean", fallback: true, check: () => true },
   runTimeoutMs: {
     kind: "number",
-    fallback: 3_600_000,
+    // 12 小时，与引擎侧 runner.DEFAULT_RUN_TIMEOUT_SECONDS 一致。
+    //
+    // 这里是**宿主等 Agent 闲下来**的上限，引擎那边还有一份自己的预算
+    // （HANDOFF_STUDIO_RUN_TIMEOUT）。两边必须同量级：宿主先到点只会把
+    // timedOut 标记打上，而 Agent 其实还在改工作区——真机上就是这样把一单
+    // 做到一半的任务记成了「DSH 执行超时（3600s）」，那一轮产物全部作废。
+    fallback: 43_200_000,
     check: (v) => (Number.isInteger(v) && v >= 1000) || "must be an integer >= 1000",
   },
   /**
@@ -470,6 +500,77 @@ function sendJSON(res, status, body) {
     "content-length": Buffer.byteLength(payload),
   });
   res.end(payload);
+}
+
+/**
+ * The agent-creation registry (`ctx.agents`), read the optional way.
+ *
+ * Agent creation moved off the concrete `agentLoop` service in 0.2.3-alpha.4:
+ * `AgentLoop.createAgent()` / `resume()` became private and `ctx.agents.create()`
+ * / `resume()` took over, with ownership bound to the calling context. Reading it
+ * through `ctx.get` keeps this module usable in compositions that mount no
+ * factory at all — the failure then names the missing service instead of
+ * throwing a bare "cannot get property without inject" from a property access.
+ *
+ * @param ctx - plugin context.
+ * @returns the `ctx.agents` service.
+ * @throws when the composition provides no agent-creation registry.
+ */
+function agentsOf(ctx) {
+  const service = ctx.get?.("agents");
+  if (service === undefined || service === null) {
+    throw new Error("这个部署没有 ctx.agents（agent 创建注册表），无法创建或恢复 Agent");
+  }
+  if (typeof service.create !== "function" || typeof service.resume !== "function") {
+    throw new Error("ctx.agents 没有暴露 create/resume，DSH 版本可能不匹配");
+  }
+  return service;
+}
+
+/**
+ * Create one durable Session that only records a prompt, with no Agent attached.
+ *
+ * `ctx.sessions.create()` was removed in 0.2.3-alpha.3: Session data moved to
+ * the `sessionData` library and a Session is now built in four explicit steps
+ * that each caller owns — create the data, prepare the store-owned Session,
+ * enter it, then announce it. `enter` returns the detach disposer and must be
+ * yielded by the caller's effect *before* `announce`, so a throwing
+ * `session/created` listener rolls the attach back instead of leaking it.
+ *
+ * This helper keeps that order for the one-shot recording paths here, which
+ * only need the log written and flushed.
+ *
+ * @param ctx - plugin context.
+ * @param id - fresh Session identity.
+ * @returns the entered, announced Session.
+ */
+async function createRecordingSession(ctx, id) {
+  const data = ctx.get?.("sessionData");
+  if (data === undefined || data === null || typeof data.create !== "function") {
+    throw new Error("这个部署没有 sessionData 服务，无法建立记录会话");
+  }
+  const sessions = ctx.sessions;
+  if (sessions === undefined || sessions === null ||
+      typeof sessions.prepare !== "function" || typeof sessions.enter !== "function" ||
+      typeof sessions.announce !== "function") {
+    throw new Error("ctx.sessions 没有暴露 prepare/enter/announce，DSH 版本可能不匹配");
+  }
+  const writable = await data.create(id, {});
+  const session = sessions.prepare(writable, { mode: "create" });
+  // `enter` returns the detach disposer (publication hooks + store removal).
+  // Announce can reject on a throwing `session/created` listener; detaching in
+  // that case keeps the failed session out of the store instead of leaking an
+  // entry nothing will ever remove. A successful announce hands the Session to
+  // the store for the rest of the process, which is what the recording paths
+  // want — the log stays readable in the sidebar.
+  const detach = sessions.enter(session);
+  try {
+    sessions.announce(session);
+  } catch (error) {
+    detach?.();
+    throw error;
+  }
+  return session;
 }
 
 /**
@@ -692,12 +793,70 @@ function apply(ctx, config) {
   let tokenPromise;
   let engine = null;
 
+  /**
+   * 本插件跑过/正在跑的任务会话。归档守卫只认这张表，绝不靠猜测。
+   *
+   * DSH 左侧侧边栏的可见性由 `workspaceRegistry.archivedSessionIds` 决定：会话
+   * 一旦进那个全局集合就从所有分组隐藏。宿主提供的拦阻机制是 waterfall 事件
+   * `workspace/session-activity`：任何一个 listener 返回非空 activity，归档就
+   * **不会写入**。这是唯一能"禁止归档"的官方接缝——事后 unarchive 只能补救，
+   * 而且宿主/人在之后任何时候（任务等待验收、空闲）都能再次归档，所以只在
+   * 开跑/收尾各拨一次根本挡不住（真机上就是反复消失，事后恢复 38 条）。
+   *
+   * 因此这里常驻一个守卫：只要会话 id 在这张表里，就永远拒绝归档它。
+   */
+  const protectedSessions = new Set();
+
   const token = () => (tokenPromise ??= resolveToken(config));
 
+  /**
+   * 从引擎落盘的会话索引回填守卫表。
+   *
+   * 插件重启后内存表是空的，但历史任务会话仍然需要在侧边栏里——否则重启一次
+   * 就把它们的归档拦阻全丢了。索引文件是每行一条 JSON 的 jsonl，取 session_id
+   * 即可；读失败不影响启动（只是暂时退化成旧的事后恢复）。
+   */
+  (async () => {
+    if (config.keepTaskSessions === false) return;
+    try {
+      // 索引由 Python 侧写在 `<engineRoot>/.handoff-run/studio-sessions.jsonl`
+      // （见 engine/handoff_studio/session_index.py），engineRoot 就是交接仓根。
+      const root = config.engineRoot || process.env.HANDOFF_ROOT || "";
+      if (!root) return;
+      const path = join(root, ".handoff-run", "studio-sessions.jsonl");
+      const text = await readFile(path, "utf8");
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line);
+          if (row && typeof row.session_id === "string" && row.session_id.startsWith("session-")) {
+            protectedSessions.add(row.session_id);
+          }
+        } catch {
+          // 跳过坏行
+        }
+      }
+    } catch {
+      // 索引不存在或读不到：本次会话仍能靠 run 时 add 保护新任务
+    }
+  })();
+
   // -- 模型目录 -------------------------------------------------------------
-  /** The live catalog the panel's picker shows. Never cached: models come and go. */
+  /**
+   * The live catalog the panel's picker shows. Never cached: models come and go.
+   *
+   * `sessionController.modelCatalog()` was removed; the catalog now lives on the
+   * `modelController` service (`catalog()`), which describes every currently
+   * routable model grouped by provider plus the deployment default and any
+   * isolated provider failures. The shape the panel consumes (`groups[].id`,
+   * `groups[].models[].id`, `reasoning.efforts[].id`) is unchanged.
+   */
   async function modelCatalog() {
-    return await ctx.sessionController.modelCatalog();
+    const service = ctx.get?.("modelController");
+    if (service === undefined || service === null || typeof service.catalog !== "function") {
+      throw new Error("这个部署没有 modelController 服务，读不到模型目录");
+    }
+    return await service.catalog();
   }
 
   /**
@@ -1026,7 +1185,10 @@ function apply(ctx, config) {
         }
         pushLine(run, `▶ 接着上一轮 DSH 会话 ${run.sessionId}（仍在册，上下文不丢）`);
       } else if (run.resumeSessionId) {
-        handle = await ctx.agentLoop.resume(ctx, {
+        // `agentLoop.resume()` 自 0.2.3-alpha.4 起是私有的：创建与恢复都改走
+        // `ctx.agents`（agent-loop 在启动时把自己的工厂注册进去）。语义不变——
+        // 同一个 owner 上下文、同样的 AgentHandle，所有权仍绑在调用方。
+        handle = await agentsOf(ctx).resume({
           resumeSessionId: run.resumeSessionId,
           agentOptions,
           ...(setup ? { setup } : {}),
@@ -1034,7 +1196,7 @@ function apply(ctx, config) {
         });
         run.sessionId = handle.agent.id;
       } else {
-        handle = await ctx.agentLoop.createAgent(ctx, {
+        handle = await agentsOf(ctx).create({
           sessionId: run.sessionId,
           // 会话头挂**共享根**（见 sharedWorkspaceRoot）：这是工作区归属的唯一依据，
           // 每个任务各自一个 worktree 的话，左侧就会一单一文件夹。宿主挪不动当前
@@ -1051,6 +1213,12 @@ function apply(ctx, config) {
       run.handle = handle;
       // 只有真正新建/装载成功的句柄才留存；复用的早已在表里，别重复登记。
       if (!reused) retained.set(run.sessionId, handle);
+      // 纳入归档守卫：从这一刻起，无论任务跑到哪一阶段（含跑完后的空闲窗口），
+      // 宿主都无法把这个会话塞进归档集合。面板里"任务会话不消失"靠的是这道
+      // 常驻拦阻，不是开跑时那一次 unarchive。
+      if (config.keepTaskSessions !== false && run.sessionId) {
+        protectedSessions.add(run.sessionId);
+      }
 
       // 会话归属到左侧工作区：宿主的 `sessionController.create()` 会在建会话后
       // 调 `workspace.attachSession()`，而这里走的是 `agentLoop.createAgent()`，
@@ -1145,7 +1313,13 @@ function apply(ctx, config) {
           break;
         }
       }
-      if (run.cancelRequested) {
+      // 取消与超时都要真的把 Agent 停下来。
+      //
+      // 旧实现只在 cancelRequested 时 cancel：超时只是把 timedOut 打个标记就
+      // 返回，Agent 仍在继续跑——真机上表现为「引擎已经判失败，agent 还在改
+      // 工作区、还在烧额度」，而且它会一直占着这一轮。超时的语义是「这一轮
+      // 到此为止」，那就必须真的结束它。
+      if (run.cancelRequested || run.timedOut) {
         try {
           ctx.sessionController.cancel({ sessionId: run.sessionId });
         } catch {
@@ -1162,6 +1336,19 @@ function apply(ctx, config) {
       run.controller = null;
       // 刻意不 dispose：句柄留存（见 retained 注释），会话继续留在 ctx.sessions，
       // DSH 侧边栏不会在任务完成后把它弄丢。真正释放留到工厂/插件卸载。
+      //
+      // 收尾时再拨一次归档集合。只在「会话一建立」时拨一次是不够的：一轮跑完
+      // 之后宿主没有任何活动可拦，会话正处在「可以被归档」的窗口里，而真机上
+      // 91 个工作台任务会话就是这样进了 archivedSessionIds、从侧边栏消失的。
+      // 跑完、失败、被取消、超时——四条出口都走这里，所以拨一次就全覆盖。
+      if (config.keepTaskSessions !== false) {
+        try {
+          const restored = await restoreSession(ctx.get?.("workspaceRegistry"), run.sessionId);
+          if (restored.changed) pushLine(run, "▶ 会话已结束，保持在侧边栏列表里（未被归档）");
+        } catch {
+          // 归档状态是界面问题，不能让它把这一轮的结论带崩
+        }
+      }
     }
   }
 
@@ -1266,6 +1453,13 @@ function apply(ctx, config) {
       PYTHONUTF8: "1",
       PYTHONIOENCODING: "utf-8",
       PYTHONUNBUFFERED: "1",
+      // 把宿主这一侧的时间预算交给引擎，两边用同一个数。
+      //
+      // 两个上限必须一致：宿主等 Agent 闲下来用 runTimeoutMs，引擎自己轮询
+      // 也有预算（service._run_timeout_seconds）。若只改一边，短的那边照样
+      // 提前把一单做到一半的任务判成超时——这正是「DSH 执行超时（3600s）」
+      // 的成因。引擎侧把它当作可覆盖的默认值（见 _run_timeout_seconds）。
+      HANDOFF_STUDIO_RUN_TIMEOUT: String(Math.round(config.runTimeoutMs / 1000)),
     };
     const args = ["-m", "handoff_studio", "--port", String(port)];
     if (paths.root) args.push("--root", paths.root);
@@ -1423,6 +1617,19 @@ function apply(ctx, config) {
   }
 
   // -- 路由 -----------------------------------------------------------------
+  //
+  // 准入策略：这条路由**自己**做鉴权，所以必须显式声明 `auth: "anonymous"`。
+  //
+  // 0.2.2-rc.2 起 `webServer.register` 的 `auth` 默认值是 `required`，含义是
+  // 「交给宿主的连接认证层」——宿主的 `webserver/authorize` 监听器拿 Cookie /
+  // 根令牌判 Peer，判不出来就在插件拿到请求**之前**回 401。本插件跑在 Python
+  // worker 后面，它带的是自己的共享令牌（`handoff-studio.token`，Bearer），
+  // 从来没有 DSH 的浏览器 Cookie；不声明 anonymous 的话，请求一律被宿主挡在
+  // 门外，连 `/health` 都拿不到——表现就是「插件明明 active，却全部 401」。
+  //
+  // 声明 anonymous 不等于不设防：下面的 handler 里既有 loopback 限制，也有
+  // `tokenMatches()` 常量时间比对（`/health` 与 `/panel/*` 除外，前者本来就
+  // 免令牌，后者由浏览器同源 + DSH 会话认证层负责）。
   const handle = async (req, res) => {
     const target = new URL(req.url ?? "/", "http://handoff-studio.invalid");
     let rest = target.pathname.slice(prefix.length);
@@ -1451,7 +1658,7 @@ function apply(ctx, config) {
       sendJSON(res, 200, {
         ok: true,
         name,
-        version: "0.1.0",
+        version: PACKAGE_VERSION,
         path: `${prefix}/agent/run`,
         panel: `${prefix}/panel`,
         ...(typeof port === "number" && port > 0 ? { port } : {}),
@@ -1484,7 +1691,7 @@ function apply(ctx, config) {
           JSON.stringify({ task: payload.prompt, files: payload.files });
         // The exact model-visible input is first recorded in a durable DSH Session.
         // This is a one-shot model call with no Agent and no tools.
-        const session = ctx.sessions.create(newSessionId(), { meta: {} });
+        const session = await createRecordingSession(ctx, newSessionId());
         session.append("user/message", {
           role: "user", content: [{ type: "text", text: prompt }], source: { kind: "user" },
         }, { surfaceOp: "append" });
@@ -1826,7 +2033,32 @@ function apply(ctx, config) {
     sendJSON(res, 404, { ok: false, error: `unknown studio endpoint: ${rest}` });
   };
 
-  ctx.effect(() => ctx.webServer.register({ kind: "prefix", path: prefix, handler: handle }), "handoff-studio: routes");
+  ctx.effect(
+    () => ctx.webServer.register({ kind: "prefix", path: prefix, handler: handle, auth: "anonymous" }),
+    "handoff-studio: routes",
+  );
+  // 任务会话常驻归档守卫（见 protectedSessions 注释）：只要会话是本插件派过的，
+  // 就向 `workspace/session-activity` waterfall 报告一条活动项，让宿主拒绝归档。
+  // 这与任务是否还在运行无关——它要护住的是「任务完成、进入验收之后」那段
+  // 没有活动的窗口，那正是会话反复从侧边栏消失的原因。
+  // 用可选链：没有这个事件机制的宿主上插件照常工作，只是退化成旧的事后恢复。
+  if (config.keepTaskSessions !== false) {
+    ctx.effect(
+      () =>
+        ctx.on?.("workspace/session-activity", async ({ sessionId }, next) => {
+          const rest = typeof next === "function" ? await next() : [];
+          if (!sessionId || !protectedSessions.has(String(sessionId))) return rest;
+          return [
+            {
+              kind: "handoff-studio",
+              items: [{ id: String(sessionId), label: "Handoff 工作台任务会话（保持可见）" }],
+            },
+            ...rest,
+          ];
+        }) ?? (() => {}),
+      "handoff-studio: keep task sessions visible",
+    );
+  }
   ctx.effect(() => () => stopEngine(), "handoff-studio: engine");
   ctx.effect(() => () => removeEndpoint(endpointFile), "handoff-studio: endpoint");
   // 留存的 Agent 句柄在插件卸载时统一释放：工厂 teardown 只清理它自己追踪的、

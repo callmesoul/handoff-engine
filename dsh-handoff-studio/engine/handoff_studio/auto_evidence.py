@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import re
 
-from handoff.acceptance_report import missing_evidence_reason
+from handoff.acceptance_report import AUTO_MARKER, has_environment_evidence, missing_evidence_reason
 from handoff.evidence import is_version_endpoint
 
 #: 与引擎 `acceptance_report.AWAITING_BUSINESS_EVIDENCE` 对齐（此处独立声明，
@@ -462,14 +462,19 @@ def compose(task: dict, obs: dict, prose: str | None) -> str:
     模型输出或旧报告只作引用，不影响引擎对当前事实的判定。
     """
     parts: list[str] = []
-    previous = ((task.get("result") or {}).get("report") or {}).get("body") or ""
-    heading = "# 业务证据（attempt " + str(task.get("attempt")) + "，自动采集）\n"
-    parts.append(heading)
+    previous = (task.get("result") or {}).get("report") or {}
+    previous_body = (previous.get("body") or "").strip()
+    parts.append("# 业务证据（attempt " + str(task.get("attempt")) + "，自动采集）\n")
 
-    if prose or previous.strip():
-        # Quote advisory text so neither model analysis nor old observations can count as current facts.
-        notes = (prose or previous).strip()[:6000]
-        parts.append("## 补充分析（不作为本轮实测）\n" + "\n".join("> " + line for line in notes.splitlines()) + "\n")
+    notes, heading = (prose or "").strip(), "补充分析"
+    if (not notes and previous.get("source") in ("runner", "submitted")
+            and AUTO_MARKER not in previous_body.partition("\n")[0]
+            and has_environment_evidence(previous_body)):
+        # Ignore recycled engine summaries, and keep old observations out of this round's gate.
+        notes, heading = previous_body, "上一轮分析"
+    if notes:
+        quoted = "\n".join("> " + line for line in notes[:6000].splitlines())
+        parts.append(f"## {heading}（不作为本轮实测）\n" + quoted + "\n")
 
     if obs.get("source") == "acceptance_checks":
         parts.append(facts_block_from_checks(obs))

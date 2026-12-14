@@ -36,6 +36,7 @@ for extra in (str(ENGINE_SRC), str(ENGINE_DIR)):
         sys.path.insert(0, extra)
 
 from handoff_studio.runner import (  # noqa: E402
+    DEFAULT_RUN_TIMEOUT_SECONDS,
     DshAgentRunner,
     FALLBACK_FAILURE_CODES,
     can_fall_back,
@@ -476,3 +477,23 @@ def test_a_rejected_effort_that_the_default_also_fails_still_moves_to_the_next_m
     # 先同一个模型去掉档位重试,仍然不行才换候选:这一次候选才该被消耗
     assert [body["model"] for body in bridge.starts] == ["m1", "m1", "m2"]
     assert bridge.starts[2]["effort"] is None
+
+
+# -- 时间预算 ----------------------------------------------------------------
+
+
+def test_the_default_run_budget_is_twelve_hours():
+    """默认预算必须是 12 小时，不是 1 小时。
+
+    真机上出现过「DSH 执行超时（3600s）」：一单做到一半、agent 还在改工作区，
+    Python 侧却因为 1 小时预算到了就放弃等待，那一轮的产物全部作废。这个断言
+    把「默认值」本身钉住——它一旦被改回小时级，这组测试就会失败。
+    """
+    assert DEFAULT_RUN_TIMEOUT_SECONDS == 12 * 3600
+
+
+def test_a_runner_built_without_an_explicit_budget_gets_twelve_hours():
+    """不显式传 timeout_seconds 时用的就是 12 小时。"""
+    runner = DshAgentRunner(bridge_url="http://127.0.0.1:1/handoff-studio", token="t")
+
+    assert runner.timeout_seconds == 12 * 3600

@@ -50,7 +50,7 @@ from . import dev_probe as _dev_probe
 from . import auto_evidence as _auto_evidence
 from .notifier import NotificationPump
 from . import session_index
-from .runner import DEFAULT_ROUTE, DshAgentRunner
+from .runner import DEFAULT_ROUTE, DEFAULT_RUN_TIMEOUT_SECONDS, DshAgentRunner
 from .secrets_bridge import SecretStatus, discover_docs_key, discover_notify_secret
 
 #: studio 的执行器表。dsh 排第一：默认执行器就是它。
@@ -648,6 +648,31 @@ class StudioService(PanelService):
         return "单并发"
 
     # -- 执行器构造 ----------------------------------------------------------
+    def _run_timeout_seconds(self) -> float:
+        """这一轮 Agent 的时间预算（秒）。
+
+        刻意**不**复用 `config.codex.timeout_seconds`：那个值是给 codex 子进程
+        设的 1 小时上限，而 DSH 这边跑的是「读仓库 + 改代码 + 跑全量测试」，
+        一单做到一半就被判超时（真机上出现过「DSH 执行超时（3600s）」）会把这
+        一轮的产物整个作废。
+
+        取值优先级：
+          1. 环境变量 `HANDOFF_STUDIO_RUN_TIMEOUT`（秒）—— 插件 spawn 引擎时注入，
+             也方便人在不改配置的情况下临时调；
+          2. `runner.DEFAULT_RUN_TIMEOUT_SECONDS`（12 小时）。
+
+        非法/非正数一律回退默认值：一个填错的环境变量不该让整单跑不了。
+        """
+        raw = (os.environ.get("HANDOFF_STUDIO_RUN_TIMEOUT") or "").strip()
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = 0.0
+            if value > 0:
+                return value
+        return float(DEFAULT_RUN_TIMEOUT_SECONDS)
+
     def _build_runner(
         self,
         executor: str,
@@ -696,7 +721,9 @@ class StudioService(PanelService):
         return DshAgentRunner(
             bridge_url=self._require_route(),
             token=studio_token(),
-            timeout_seconds=self.config.codex.timeout_seconds,
+            # 这一单 Agent 的时间预算：12 小时（见 _run_timeout_seconds），
+            # 不是 codex 子进程那个 1 小时。
+            timeout_seconds=self._run_timeout_seconds(),
             log_dir=self.root / ".handoff-run" / "logs",
             model=target_model,
             provider=target_provider,
@@ -1449,6 +1476,10 @@ class StudioService(PanelService):
     def run_task(self, task_id: str, *, executor: str = "dsh", **kwargs) -> dict:
         executor = self._ensure_executor(executor)
         provider = kwargs.pop("provider", None)
+        # 记住「上一次真正提交的执行选项」：执行弹窗再次打开时按这份还原，
+        # 而不是每次都退回面板的模型选择 + 硬编码默认值。放在校验之前，
+        # 因为人看到的就是自己填过的那些值。
+        self._remember_last_run(executor, provider=provider, **kwargs)
         if executor == "dsh":
             studio = self._studio_state()
             kwargs.setdefault("model", None)
@@ -1697,6 +1728,9 @@ class StudioService(PanelService):
             ],
             "codex_sandbox_options": list(CODEX_SANDBOX_MODES),
             "codex_sandbox_default": self.config.codex.sandbox,
+            # 上次真正提交过的那组选项：执行弹窗打开时按它还原，而不是每次都
+            # 退回面板模型 + 硬编码默认值。没有记录时是空 dict。
+            "last_run": self.last_run_options(),
             "permission_modes": list(ZCODE_PERMISSION_MODES),
             "projects": self._projects(),
             "environments": list(self.config.environments.keys()),
@@ -1764,6 +1798,62 @@ class StudioService(PanelService):
     # -- studio 自己的状态 ---------------------------------------------------
     def _studio_state(self) -> dict:
         return dict(self._panel_state.get("studio") or {})
+
+    #: 执行弹窗「上次提交」记哪些键。刻意**不**包含 resume_session_id：
+    #: 那是「这一单要接哪个会话」，跟着具体任务走；记住上一次的值再默认选上，
+    #: 会让人在另一个任务里静默续跑到别人的会话里。
+    LAST_RUN_KEYS = (
+        "provider",
+        "model",
+        "effort",
+        "sandbox",
+        "codex_sandbox",
+        "auto_merge",
+        "wait_deployment",
+        "auto_commit",
+        "work_dir",
+        "permission_mode",
+    )
+
+    def _remember_last_run(self, executor: str, **kwargs) -> None:
+        """把这次真正提交的选项落盘，供下次打开执行弹窗时还原。
+
+        为什么不复用 `auto` 那份配置：`auto` 是「全自动派单」的设置，人在自动
+        配置里存的是无人值守时该用的档位；而执行弹窗是**手动**跑一单，两者可以
+        不一样（比如自动走 workspace-write，手动这次想全开）。混用会让手动选
+        的权限档位在下一次自动派单时被悄悄继承。
+
+        `work_dir` 只记显式给了值的那次：留空 = 隔离 worktree，是弹窗的默认
+        语义；把它记成空串会和「没记过」分不开，下次就还原不出「隔离 worktree」。
+        """
+        record: dict = {"executor": executor}
+        for key in self.LAST_RUN_KEYS:
+            value = kwargs.get(key)
+            if isinstance(value, bool):
+                record[key] = value
+            elif value is not None:
+                text = str(value).strip()
+                if text:
+                    record[key] = text
+        try:
+            self._remember_studio({"last_run": record})
+        except (OSError, ValueError):
+            # 记不住不该让整单失败：这只是下次弹窗的默认值
+            pass
+
+    def last_run_options(self) -> dict:
+        """执行弹窗要还原的「上次提交」，外加它自己选过的隔离模式。
+
+        `dir_mode` 由 `work_dir` 反推而不是单独存一份：两者必须一致，存两份就会
+        出现「模式说隔离、目录却填着」的自相矛盾状态。
+        """
+        studio = self._studio_state()
+        record = studio.get("last_run")
+        if not isinstance(record, dict):
+            return {}
+        out = dict(record)
+        out["dir_mode"] = "custom" if str(out.get("work_dir") or "").strip() else "worktree"
+        return out
 
     def _remember_studio(self, patch: dict, *, clear: tuple[str, ...] = ()) -> None:
         """合并 studio 自己的键。
@@ -1835,6 +1925,10 @@ class StudioService(PanelService):
             "models": studio.get("models") or [],
             "efforts": self._efforts_for(studio.get("model"), studio.get("provider")),
             "catalog_updated_at": studio.get("catalog_updated_at"),
+            # 这一单 Agent 的时间预算（秒）。报出来才能从外部核对「装的是不是
+            # 12 小时那份」，而不用去翻进程里加载的是哪一版代码——真机排查
+            # 「DSH 执行超时（3600s）」时最想知道的就是这个数。
+            "run_timeout_seconds": self._run_timeout_seconds(),
             # 自动配置的候选模型链（与 auto.fallback_models 同源，带可用性判定）
             "fallbacks": self.fallback_options(),
         }

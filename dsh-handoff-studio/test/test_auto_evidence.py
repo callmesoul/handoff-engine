@@ -7,7 +7,7 @@
   1. 会话失效 / 404 / 没有 data → 绝不提交，且原因说人话
   2. 有真实观测（哪怕 checks 全 fail）→ 该提交
   3. 正文只由事实块组成时仍然通过引擎的观测判据
-  4. 模型写「未能取得」与事实矛盾时，退回纯事实正文
+  4. 模型分析及上一轮报告不能替代本轮事实
 """
 
 from __future__ import annotations
@@ -215,6 +215,74 @@ def test_advisory_prose_cannot_add_or_override_observed_facts():
     assert engine_report.has_environment_evidence(actual_body)
     metadata_only = ae.compose(_task(), {"observed_sha": "a" * 40}, "实际：42")
     assert not engine_report.has_environment_evidence(metadata_only)
+
+
+def test_facts_only_body_passes_engine_gate_even_with_bad_previous_report():
+    """旧版本曾把自动摘要标为已提交；不能再次把它带入报告。"""
+    task = _task()
+    task["result"]["report"] = {
+        "attempt": 5,
+        "source": "submitted",
+        "body": (
+            "# 共享验收报告（attempt 5，验收流程自动生成）\n"
+            "- reject-declaration-requires-auth：passed\n"
+            "    - POST .../declarations/reject → HTTP 401（期望 401）\n"
+            "## 未验证项\n未能取得 dev 真实观测，走查不了。\n"
+        ),
+    }
+    obs = ae.observation(_detail_probe())
+    body = ae.compose(task, obs, None)
+    # 被拒的旧正文绝不能出现在新证据里
+    assert "上一轮分析" not in body
+    assert "HTTP 401" not in body
+    assert "走查不了" not in body
+    # 而且新正文必须能过引擎的放行判据
+    assert engine_report.has_environment_evidence(body) is True
+
+
+def test_gap_claim_in_engine_summary_is_not_reused():
+    """引擎自动摘要不复用，即使 401 是预期的检查结果。"""
+    task = _task()
+    task["result"]["report"] = {
+        "attempt": 5,
+        "source": "engine",
+        "body": (
+            "# 共享验收报告（attempt 5，验收流程自动生成）\n"
+            "- reject-declaration-requires-auth：passed（severity=blocking）\n"
+            "    - POST https://api.dev/.../reject → HTTP 401（期望 401）\n"
+            "## 结论\n以本任务 result.checks 为准。\n"
+        ),
+    }
+    obs = ae.observation(_detail_probe())
+    body = ae.compose(task, obs, None)
+    assert "HTTP 401" not in body
+    assert "验收流程自动生成" not in body
+    assert engine_report.has_environment_evidence(body) is True
+
+
+def test_good_previous_report_is_still_preserved():
+    """上一轮分析本身能过门禁时仍然保留，不白白丢掉有用的分析。"""
+    task = _task()
+    task["result"]["report"] = {
+        "attempt": 5,
+        "source": "submitted",
+        "body": "## 根因\n详情 status=pending，coverage=PARTIAL，remainingAmount=188。\n",
+    }
+    obs = ae.observation(_detail_probe())
+    body = ae.compose(task, obs, None)
+    assert "上一轮分析" in body
+    assert "> 详情 status=pending" in body
+    metadata_only = ae.compose(task, {"observed_sha": "a" * 40}, None)
+    assert not engine_report.has_environment_evidence(metadata_only)
+    assert engine_report.has_environment_evidence(body) is True
+
+
+def test_engine_summary_is_not_reused_even_when_it_mentions_observations():
+    task = _task()
+    task["result"]["report"] = {"source": "engine", "attempt": 4, "body": "实际：42"}
+    body = ae.compose(task, {"observed_sha": "a" * 40}, None)
+    assert "实际：42" not in body
+    assert not engine_report.has_environment_evidence(body)
 
 
 # -- paymentId 从需求里取，不写死 -----------------------------------------

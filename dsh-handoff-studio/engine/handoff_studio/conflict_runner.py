@@ -148,7 +148,12 @@ def conflict_sandbox_runner(runner, wt, prompt, task_id, attempt, cancel_event):
         if _cancelled(cancel_event):
             raise ValueError("cancelled")
         timeout = float(runner.timeout_seconds)
-        if not 0 < timeout <= 3600:
+        # 上限跟随 runner 自己的预算（DSH 单轮 12 小时，见
+        # runner.DEFAULT_RUN_TIMEOUT_SECONDS）。这里原先写死 3600，等于把
+        # 「整轮 12 小时」的配置在冲突解决这条路上重新掐回 1 小时：一单跑到
+        # 冲突时既不能用满预算，还会在超出时直接抛 invalid timeout。
+        # 仍然拒绝非正数/非有限值：那才是真正的配置错误。
+        if not (0 < timeout < float("inf")):
             raise ValueError("invalid timeout")
         body = {"prompt": prompt, "files": {p: snapshots[p][0] for p in paths},
                 "provider": runner.provider, "model": runner.model, "effort": runner.effort,
