@@ -115,7 +115,8 @@ def _svc(tasks, *, probe=None, auto_evidence=True, auto_accept=False, store_root
         def _auto_evidence_prose(self, task, obs):
             return None  # 用纯事实正文，避免依赖模型
 
-        def _submit_evidence_text(self, task_id, body):
+        def _submit_evidence_text(self, task_id, body, *, attempt):
+            assert attempt == self._store(push=False).peek(task_id)["attempt"]
             self.submitted.append(body)
             return {"id": task_id, "revision": 61}
 
@@ -206,7 +207,9 @@ def test_verified_task_is_not_accepted_by_default():
 
 def test_verified_task_is_accepted_when_switched_on():
     svc = _svc(
-        [_task(status="verified", result={})], probe=_OK_PROBE, auto_accept=True
+        [_task(status="verified", result={"report": {
+            "source": "submitted", "attempt": _task()["attempt"], "body": "预期 HTTP 403。实际 HTTP 403。",
+        }})], probe=_OK_PROBE, auto_accept=True
     )
     fired = svc.auto_evidence_sweep()
     assert [f["action"] for f in fired] == ["accept"]

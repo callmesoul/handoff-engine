@@ -140,10 +140,11 @@ def test_http_check_output_is_extracted_verbatim():
     assert obs is not None
     assert obs["source"] == "acceptance_checks"
     assert obs["observed_sha"] == "a" * 40
-    assert len(obs["checks"]) == 2
+    assert len(obs["checks"]) == 1
     blob = json.dumps(obs, ensure_ascii=False)
     assert "wallet-pay-auth-required" in blob
     assert "AUTH_UNAUTHORIZED_ACCESS" in blob
+    assert "HTTP 401" in blob
 
 
 # -- 事实块与引擎判据 ------------------------------------------------------
@@ -158,12 +159,15 @@ def test_facts_block_from_checks_used_by_compose():
     assert "wallet-pay-auth-required" in body
 
 
-def test_checks_based_body_passes_engine_evidence_gate():
+@pytest.mark.parametrize("status", [401, 403])
+def test_checks_based_body_passes_engine_evidence_gate(status):
     task = _task()
     task["result"]["checks"] = _passed_http_checks()
+    for check in task["result"]["checks"]:
+        check["output"] = check["output"].replace("HTTP 401", f"HTTP {status}（期望 {status}）")
     obs = ae.observation_from_checks(task)
     body = ae.compose(task, obs, None)
-    # 引擎放行判据：不能自称没拿到，且必须有真实观测字段
+    assert f"HTTP {status}" in body
     assert engine_report.has_environment_evidence(body) is True
 
 

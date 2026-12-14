@@ -174,6 +174,13 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
     if env_name and env_name not in config.environments:
         errs.append(f"acceptance.environment: 环境 {env_name!r} 未在 config/environments.yaml 注册")
 
+    scenarios = acceptance.get("evidence_scenarios")
+    if scenarios:
+        if task.get("require_business_evidence") is not True:
+            errs.append("acceptance.evidence_scenarios: 需要启用 require_business_evidence")
+        if not any(scenario.get("required", True) for scenario in scenarios.values()):
+            errs.append("acceptance.evidence_scenarios: 至少需要一个必验场景")
+
     seen_ids: set[str] = set()
     for idx, check in enumerate(acceptance.get("checks") or []):
         cid = check.get("id")
@@ -241,8 +248,11 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
     failure = task.get("failure")
 
     # 也保护手工 transition、面板及其他经 TaskStore 写状态的入口。
-    if status in ("verified", "frontend_accepted") and acceptance_report.needs_business_evidence(task):
-        errs.append(f"result.report: 状态 {status} 需要本轮交付方提交的业务证据，自动摘要不算证据")
+    if status in ("verified", "frontend_accepted"):
+        if acceptance_report.needs_business_evidence(task):
+            errs.append(f"result.report: 状态 {status} 需要本轮交付方提交的业务证据，自动摘要不算证据")
+        elif scenarios and (gap := acceptance_report.missing_evidence_reason(task)):
+            errs.append(f"result.report: 状态 {status} 缺少合格业务证据：{gap}")
 
     if status not in ("open", "failed", "cancelled") and not target.get("base_sha"):
         errs.append(f"target.base_sha: 状态 {status} 必须已由 worker 固定基线提交")

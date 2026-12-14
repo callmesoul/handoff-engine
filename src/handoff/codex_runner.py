@@ -21,6 +21,7 @@ from typing import Callable
 
 from . import executil, ids, schema
 from .acceptance_report import MAX_LENGTH as REPORT_MAX_LENGTH
+from .acceptance_report import scenario_instructions
 from .errors import ConfigError, HandoffError
 from .sanitize import clean, compact, repair_mojibake
 
@@ -325,6 +326,7 @@ ID: {task['id']}
 
 # 共享验收报告（与自动检查独立）
 {report_text}
+{scenario_instructions(task)}
 前后端仓库互相隔离。把可独立阅读的正文写入最终 JSON 的 report 字段（最多 {REPORT_MAX_LENGTH} 字符），
 引擎会保存到共享任务单。即使没有代码改动，也要交付所要求的报告；不要为报告创建业务仓文件，
 不要只写 PR 链接、后端私有路径或「见附件」。区分已观察事实、推测和未验证项；/version 只能证明部署版本。

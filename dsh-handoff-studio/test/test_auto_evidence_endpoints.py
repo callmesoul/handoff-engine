@@ -170,13 +170,8 @@ def test_decide_still_idle_without_any_real_probe():
     """只有 version 检查、没有探测结果时，不得拿 version 当业务证据。"""
     task = _task()
     out = ae.decide(task, None)
-    # version 检查虽通过，但 observation_from_checks 会提取它——这里要确认
-    # 提取出来的东西过不了引擎门禁（version 输出没有业务观测字段）。
-    obs = ae.observation_from_checks(task)
-    if obs is not None:
-        body = ae.compose(task, obs, None)
-        assert engine_report.has_environment_evidence(body) is False or out["action"] == "evidence"
-    # 关键：不能因为 version 通过就静默标VERIFIED，decide 只产出 evidence/idle/accept
+    assert ae.observation_from_checks(task) is None
+    assert out["action"] == "idle"
 
 
 def test_body_passes_engine_gate():

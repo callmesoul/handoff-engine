@@ -138,8 +138,21 @@ def test_verified_without_auto_accept_is_left_alone():
 
 
 def test_verified_with_auto_accept_proceeds():
-    out = ae.decide(_task(status="verified"), _detail_probe(), auto_accept=True)
+    report = {"source": "submitted", "attempt": 4, "body": "预期 HTTP 403。实际 HTTP 403。"}
+    out = ae.decide(_task(status="verified", result={"report": report}), _detail_probe(), auto_accept=True)
     assert out["action"] == "accept"
+
+
+def test_old_verified_from_only_version_is_not_auto_accepted():
+    report = {"source": "submitted", "attempt": 4, "body": "observed_sha: " + "b" * 40}
+    out = ae.decide(_task(status="verified", result={"report": report}), _detail_probe(), auto_accept=True)
+    assert out["action"] == "idle"
+    assert "需要重验" in out["reason"]
+
+
+def test_named_contract_cannot_be_satisfied_by_generic_automatic_probe():
+    task = _task(acceptance={"evidence_scenarios": {"denied": {"expected": 403}}})
+    assert ae.decide(task, _detail_probe())["action"] == "idle"
 
 
 def test_task_without_evidence_requirement_is_skipped():
@@ -187,7 +200,6 @@ def test_facts_only_body_passes_engine_evidence_gate():
     body = ae.compose(_task(), obs, None)
     # 引擎放行判据：不能自称拿不到，且必须有真实观测字段
     assert engine_report.has_environment_evidence(body) is True
-    assert not ae.has_conflicting_gap_claim(body)
 
 
 def test_facts_only_body_contains_measured_values():
@@ -198,15 +210,11 @@ def test_facts_only_body_contains_measured_values():
     assert "paymentId" in body
 
 
-def test_prose_self_reporting_gap_is_detected():
-    # 模型写的话与事实块矛盾时，调用方据此退回纯事实正文
-    assert ae.has_conflicting_gap_claim("## 根因\n未能取得 dev 会话，走查不了。")
-    assert not ae.has_conflicting_gap_claim("## 根因\n详情 status=paid，coverage=PARTIAL。")
-
-
-def test_prose_without_observation_field_is_rejected():
-    assert not ae.has_observation("## 根因\n联表条件写错了。")
-    assert ae.has_observation("coverage.state=PARTIAL，remainingAmount=188")
+def test_advisory_prose_cannot_add_or_override_observed_facts():
+    actual_body = ae.compose(_task(), ae.observation(_detail_probe()), "## 根因\n尚未执行另一场景")
+    assert engine_report.has_environment_evidence(actual_body)
+    metadata_only = ae.compose(_task(), {"observed_sha": "a" * 40}, "实际：42")
+    assert not engine_report.has_environment_evidence(metadata_only)
 
 
 # -- paymentId 从需求里取，不写死 -----------------------------------------

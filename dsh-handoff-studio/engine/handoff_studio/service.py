@@ -802,7 +802,7 @@ class StudioService(PanelService):
             return out
         if task.get("status") != "deployed":
             raise ConflictError(f"只有 deployed 状态才能补交证据（当前 {task.get('status')}）")
-        out["submit"] = self._submit_evidence_text(task_id, out["body"])
+        out["submit"] = self._submit_evidence_text(task_id, out["body"], attempt=task["attempt"])
         out["submitted"] = True
         if deliver_after:
             out["deliver"] = self.deliver(task_id)
@@ -1033,6 +1033,7 @@ class StudioService(PanelService):
         # 只有确实需要证据时才去探测（避免对 verified 的单白打网络请求）。
         if (task.get("status") == "deployed"
                 and task.get("require_business_evidence") is True
+                and not (task.get("acceptance") or {}).get("evidence_scenarios")
                 and (task.get("result") or {}).get("verification_outcome")
                 == _auto_evidence.AWAITING):
             probe = self._auto_probe(task)
@@ -1066,7 +1067,11 @@ class StudioService(PanelService):
                 "reason": f"自动生成的证据未通过校验：{draft['error']}",
                 "warnings": draft.get("warnings") or [],
             }
-        submitted = self._submit_evidence_text(task_id, draft["body"])
+        from handoff.acceptance_report import report_evidence_gap
+
+        if gap := report_evidence_gap(task, draft["body"]):
+            return {"action": "idle", "reason": gap, "warnings": draft.get("warnings") or []}
+        submitted = self._submit_evidence_text(task_id, draft["body"], attempt=task["attempt"])
         delivered = self.deliver(task_id)
         return {
             "action": "evidence",
@@ -1176,7 +1181,7 @@ class StudioService(PanelService):
         return out
 
     def _auto_evidence_prose(self, task: dict, obs: dict | None) -> str | None:
-        """让模型写「根因/未覆盖」那部分散文；失败或不一致就返回 None。
+        """让模型写作为引用的补充说明；生成失败时返回 None。
 
         为什么允许返回 None：正文可以只由事实块组成（全是真数据）。宁可少一段
         分析，也不要为了凑字数把模型编的话写进交接仓。
@@ -1198,13 +1203,7 @@ class StudioService(PanelService):
             return None
         if not out.get("ok"):
             return None
-        prose = out.get("body") or ""
-        # 与实测矛盾（自称拿不到）或压根没有观测字段：都退回纯事实正文。
-        if _auto_evidence.has_conflicting_gap_claim(prose):
-            return None
-        if not _auto_evidence.has_observation(prose):
-            return None
-        return prose
+        return out.get("body") or None
 
     def _draft_with_model(
         self,
@@ -1260,7 +1259,7 @@ class StudioService(PanelService):
                 return str(event.get("summary") or "")
         return ""
 
-    def _submit_evidence_text(self, task_id: str, body: str) -> dict:
+    def _submit_evidence_text(self, task_id: str, body: str, *, attempt: int) -> dict:
         """把证据正文写成临时文件并走引擎自身的 submit-evidence。
 
         直接复用引擎 CLI 的那条路径（而不是自己 store.update），原因是那里有
@@ -1278,7 +1277,7 @@ class StudioService(PanelService):
             handle.close()
             args = argparse.Namespace(
                 task_id=task_id,
-                attempt=int(self._store(push=False).peek(task_id).get("attempt") or 1),
+                attempt=attempt,
                 from_file=handle.name,
                 actor="studio-evidence",
                 no_push=False,

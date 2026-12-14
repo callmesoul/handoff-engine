@@ -110,6 +110,18 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 - 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。目标侧可在该任务仍为 `deployed` 时运行 `handoffctl submit-evidence <task-id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 为当前 attempt（至少为 1）。文件须为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。
 - 前端用 `handoffctl report <id>` 阅读报告；`/version` 只证明部署版本。任务进入 `verified` 后，仍须由前端验收负责人核对证据并确认前端验收，才可 `accept`。
 
+**逐场景机器核对（可选）**：启用 `require_business_evidence` 后，可以在任务草稿的 `acceptance.evidence_scenarios` 里独立约定预期，例如 `{"anonymous-denied": {"expected": 403}, "legacy-entry": {"expected": 200, "required": false}}`。默认必验，至少要有一个必验场景。`acceptance.report` 仍写场景步骤、数据别名和负责方。共享报告的 Markdown 正文除脱敏说明外，加上一个 `handoff-evidence` 围栏（下面的 SHA 为格式示例，提交时必须换成实测版本）：
+
+````markdown
+```handoff-evidence
+{"observed_sha":"1111111111111111111111111111111111111111","scenarios":{"anonymous-denied":403}}
+```
+````
+
+- 实测值必须是与约定预期类型和值相同的 JSON 标量。`null` 是明确的实测值，不等于缺少该场景。可选场景未覆盖或结果不符只在报告说明，不阻断。只写真实实测；自动探测不能替未覆盖的场景补值。
+- 引擎核对必验场景和本次验收观测的 SHA，`deliver --json` 在 `evidence_gap` 中列出缺失或不匹配的场景 ID。它核对的是**提交的观测记录**，不替代业务负责人复核，也不把 SHA 当成业务结果。
+- 不声明 `evidence_scenarios` 的既有任务继续兼容原报告：将预期/实际写清，例如「预期 HTTP 403；实际 HTTP 403」，未覆盖项单列。自由文本无法可靠核对每个必验项；需要严格核对的任务应声明场景。启用新字段前先更新读写交接仓的引擎实例。
+
 ### 6. 并行，不串行等
 
 `contract` 里定死 openapi，前端先用 MSW 或 Prism 起 mock，页面照写。后端交付后把 baseURL 切到 dev，跑一次契约测试。

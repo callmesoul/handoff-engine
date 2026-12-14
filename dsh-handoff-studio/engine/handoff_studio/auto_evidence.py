@@ -22,9 +22,7 @@
    正是这个门槛当初要拦的东西。这里宁可不动，也不写一份看起来像证据的空文。
 2. **不编造观测值。** 探测器返回什么就写什么：事实块由 `facts_block()` 从探测
    结果原样生成，只做字段白名单裁剪（去签名 URL、去客户身份），不做任何推断。
-3. **不把模型的话当事实。** 模型只负责写「根因/未覆盖项」那部分散文；真实数值
-   一律来自事实块。模型如果写出「未能取得」这类与实际观测矛盾的话，重试一次，
-   仍矛盾就退回**只由事实块组成**的正文——那仍然全是真数据，只是少了分析。
+3. **不把模型的话当事实。** 模型和旧报告只作为引用的补充分析；验收只读取当前取证的事实块。
 
 ## 为什么决策是纯函数
 
@@ -36,6 +34,9 @@ from __future__ import annotations
 
 import json
 import re
+
+from handoff.acceptance_report import missing_evidence_reason
+from handoff.evidence import is_version_endpoint
 
 #: 与引擎 `acceptance_report.AWAITING_BUSINESS_EVIDENCE` 对齐（此处独立声明，
 #: 避免引擎改名时整条自动链路 ImportError）。
@@ -63,24 +64,6 @@ _COVERAGE_FIELDS = (
     "remainingAmount",
     "currency",
 )
-
-#: 与引擎 `acceptance_report._NO_EVIDENCE` 同一组判据：正文出现这些，说明它自称
-#: 没拿到观测。与事实块并存时就是自相矛盾，不能就这么提交。
-_SELF_REPORTED_GAP = re.compile(
-    r"(?i)(?:未能?取[得到]|未取得|拿不到|未拿到|无法(?:走查|取得|访问|完成|核对|复现)"
-    r"|走查不了|没有(?:取得|拿到)|全部\s*(?:返回\s*)?\d{3}|HTTP\s*40[13]"
-    r"|返回\s*401|未能完成|尚未执行|not\s+captured|unable\s+to\s+(?:access|verify))"
-)
-
-#: 正文里至少要出现一个这样的真实观测字段，否则不足以判通过。
-_HAS_OBSERVATION = re.compile(
-    r"(?i)(?:\bstatus\s*[=:]\s*\"?(?:pending|paid|cancelled|refunded)\"?"
-    r"|coverage(?:\.[a-z_]+)?\s*[=:]\s*\"?(?:PARTIAL|PAID|UNPAID)\"?"
-    r"|\bremainingAmount\b|\ballowedActions\b|\bbankReceipts\b"
-    r"|observed_sha\s*[=:]?\s*[0-9a-f]{40}"
-    r"|paymentId\s*[=:]\s*\d+)"
-)
-
 
 def _clean(value):
     """只保留可安全入库的标量；字符串去掉首尾空白。"""
@@ -215,6 +198,8 @@ def decide(task: dict, probe: dict | None, *, auto_accept: bool = False) -> dict
     if status == "verified":
         if not auto_accept:
             return {"action": "idle", "reason": "已 verified，等待前端验收（未开自动验收）"}
+        if gap := missing_evidence_reason(task):
+            return {"action": "idle", "reason": "已验收快照需要重验：" + gap}
         return {"action": "accept", "reason": "自动检查与业务证据均已通过，按配置标记前端已验收"}
 
     if status != "deployed":
@@ -224,6 +209,9 @@ def decide(task: dict, probe: dict | None, *, auto_accept: bool = False) -> dict
         return {"action": "idle", "reason": "本单不要求业务证据"}
     if outcome != AWAITING:
         return {"action": "idle", "reason": f"验收结果是 {outcome or '未标记'}，不需要补证据"}
+
+    if (task.get("acceptance") or {}).get("evidence_scenarios"):
+        return {"action": "idle", "reason": "需由执行方按约定场景提交实际值；通用探测不能代替场景实测"}
 
     obs = observation(probe or {})
     source = "专用探测器"
@@ -366,6 +354,8 @@ def observation_from_endpoints(probe: dict | None) -> dict | None:
     for endpoint in endpoints:
         if not isinstance(endpoint, dict) or endpoint.get("http") != 200:
             continue
+        if is_version_endpoint(str(endpoint.get("path") or "")):
+            continue
         data = endpoint.get("data")
         if not isinstance(data, dict) or not data:
             continue
@@ -399,16 +389,6 @@ def facts_block_from_endpoints(obs: dict) -> str:
     return "## 实测数据（需求声明的只读接口响应，已脱敏）\n```json\n" + text + "\n```\n"
 
 
-def has_conflicting_gap_claim(body: str) -> bool:
-    """正文自称没拿到观测（与事实块矛盾）。"""
-    return bool(_SELF_REPORTED_GAP.search(body or ""))
-
-
-def has_observation(body: str) -> bool:
-    """正文里是否有可核对的真实观测字段（与引擎放行判据同源）。"""
-    return bool(_HAS_OBSERVATION.search(body or ""))
-
-
 def observation_from_checks(task: dict) -> dict | None:
     """从本轮**已通过的 http 检查输出**里提炼真实观测。
 
@@ -427,6 +407,8 @@ def observation_from_checks(task: dict) -> dict | None:
     checks = result.get("checks") or []
     if not isinstance(checks, list):
         return None
+    specs = {item["id"]: item for item in (task.get("acceptance") or {}).get("checks", [])}
+    deployment = task.get("deployment") or {}
     observed: list[dict] = []
     for check in checks:
         if not isinstance(check, dict) or check.get("status") != "passed":
@@ -434,21 +416,16 @@ def observation_from_checks(task: dict) -> dict | None:
         output = str(check.get("output") or "")
         if not output.strip():
             continue
-        # 只留 http 检查（url 以 http 开头），repo_script/test_suite 的输出是测试
-        # 摘要，不是 dev 环境观测，不能混进事实块。
-        url = str(check.get("url") or "")
-        method = str(check.get("method") or "").upper()
-        if not method and not url:
-            # 老任务可能没在 result.checks 里回显 method/url，但 output 里带 "GET/POST ..."
-            if not re.search(r"(?i)\b(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?://", output):
-                continue
-        elif not re.search(r"(?i)https?://", output) and not url:
+        spec = specs.get(check.get("id"), check)
+        if spec.get("type") not in (None, "http"):
             continue
-        # 门禁的 _NO_EVIDENCE 会把 "HTTP 401" 当成「我没拿到数据」；但这里的
-        # 401 是**检查通过时观察到的授权状态码**（期望就是 401），不是失败。
-        # 只做措辞规范化：HTTP 401 → status code 401，数值与结论一字不改。
-        output = re.sub(r"(?i)\bHTTP\s+401\b", "status code 401", output)
-        output = re.sub(r"(?i)\bHTTP\s+403\b", "status code 403", output)
+        request = re.match(r"(GET|POST|PUT|DELETE|PATCH|HEAD)\s+(https?://\S+)\s+→\s+HTTP\s+[1-5]\d{2}\b", output)
+        if not request or is_version_endpoint(request[2]):
+            continue
+        url = str(spec.get("url") or request[2])
+        if is_version_endpoint(url) or check.get("observed_sha") != deployment.get("observed_sha"):
+            continue
+        method = request[1]
         observed.append(
             {
                 "id": check.get("id"),
@@ -461,7 +438,6 @@ def observation_from_checks(task: dict) -> dict | None:
         )
     if not observed:
         return None
-    deployment = task.get("deployment") or {}
     return {
         "source": "acceptance_checks",
         "observed_sha": deployment.get("observed_sha"),
@@ -483,20 +459,17 @@ def facts_block_from_checks(obs: dict) -> str:
 def compose(task: dict, obs: dict, prose: str | None) -> str:
     """拼出最终证据正文：模型的散文（可选）+ 事实块。
 
-    `prose` 为空或与事实矛盾时，正文只剩事实块与前一轮报告的分析——仍然全是
-    真数据。宁可少一段分析，也不写一句「未能取得」去和实测数据打架。
+    模型输出或旧报告只作引用，不影响引擎对当前事实的判定。
     """
     parts: list[str] = []
     previous = ((task.get("result") or {}).get("report") or {}).get("body") or ""
     heading = "# 业务证据（attempt " + str(task.get("attempt")) + "，自动采集）\n"
     parts.append(heading)
 
-    if prose:
-        parts.append(prose.strip() + "\n")
-    elif previous.strip():
-        parts.append(
-            "## 上一轮分析（原样保留，本轮未重新生成）\n" + previous.strip()[:6000] + "\n"
-        )
+    if prose or previous.strip():
+        # Quote advisory text so neither model analysis nor old observations can count as current facts.
+        notes = (prose or previous).strip()[:6000]
+        parts.append("## 补充分析（不作为本轮实测）\n" + "\n".join("> " + line for line in notes.splitlines()) + "\n")
 
     if obs.get("source") == "acceptance_checks":
         parts.append(facts_block_from_checks(obs))

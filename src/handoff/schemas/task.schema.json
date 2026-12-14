@@ -402,6 +402,22 @@
           "maxLength": 4000,
           "pattern": "\\S",
           "description": "前端需要在交接仓中看到的脱敏报告要求。"
+        },
+        "evidence_scenarios": {
+          "type": "object",
+          "description": "以场景 ID 为键的独立预期。required 缺省为 true。",
+          "minProperties": 1,
+          "maxProperties": 30,
+          "propertyNames": {"$ref": "#/$defs/check_id"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["expected"],
+            "properties": {
+              "expected": {"type": ["string", "number", "boolean", "null"], "maxLength": 400},
+              "required": {"type": "boolean", "default": true}
+            }
+          }
         }
       }
     },

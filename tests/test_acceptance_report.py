@@ -617,3 +617,61 @@ def test_invalid_output_without_report_skips_report_gate(report_env, monkeypatch
     except HandoffError:
         pass
     assert probed["called"] is True
+
+
+def test_structured_evidence_deliver_names_gap_and_keeps_attempt(report_env, monkeypatch, tmp_path):
+    env = report_env
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task.update(status="deployed", attempt=2, require_business_evidence=True)
+    task["result"].update(branch="delivery", head_sha=head)
+    task["deployment"].update(status="deployed", target_sha=head, observed_sha=head)
+    task["acceptance"]["evidence_scenarios"] = {
+        "denied": {"expected": 403},
+        "legacy": {"expected": 200, "required": False},
+    }
+    tid = env.store.create(task)["id"]
+    evidence_file = tmp_path / "structured.md"
+    evidence_args = SimpleNamespace(task_id=tid, attempt=2, from_file=str(evidence_file), no_push=True, actor=None)
+    args = SimpleNamespace(task_id=tid, no_push=True)
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (head, None))
+
+    for actuals, expected_outcome, expected_gap in [
+        ({}, "awaiting_business_evidence", "必验场景未提交实测值：denied"),
+        ({"denied": 403}, "verified", None),
+    ]:
+        evidence_file.write_text("```handoff-evidence\n" + json.dumps({
+            "observed_sha": head, "scenarios": actuals,
+        }) + "\n```\n## 未覆盖项\n可选旧入口尚未执行", encoding="utf-8")
+        assert cli.cmd_submit_evidence(evidence_args, env.config)["attempt"] == 2
+        result = cli.cmd_deliver(args, env.config)
+        assert result["result"] == expected_outcome, result
+        assert result.get("evidence_gap") == expected_gap
+        assert env.store.get(tid)["attempt"] == 2
+
+
+@pytest.mark.parametrize(("require", "case_required", "expected"), [
+    (False, True, "需要启用 require_business_evidence"),
+    (True, False, "至少需要一个必验场景"),
+])
+def test_named_scenarios_require_the_gate_and_a_required_case(report_env, require, case_required, expected):
+    env = report_env
+    task = _task(env)
+    task["require_business_evidence"] = require
+    task["acceptance"]["evidence_scenarios"] = {"denied": {"expected": 403, "required": case_required}}
+    with pytest.raises(SchemaError) as exc:
+        schema.validate_task_full(task, env.config)
+    assert any(expected in reason for reason in exc.value.errors)
+
+
+def test_structured_contract_cannot_enter_verified_using_legacy_prose(report_env):
+    env = report_env
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task.update(status="verified", attempt=2, require_business_evidence=True)
+    task["deployment"].update(status="deployed", target_sha=head, observed_sha=head)
+    task["acceptance"]["evidence_scenarios"] = {"denied": {"expected": 403}}
+    task["result"]["report"] = {"attempt": 2, "body": "预期 HTTP 403。实际 HTTP 403。", "source": "runner"}
+    with pytest.raises(SchemaError) as exc:
+        schema.validate_task_full(task, env.config)
+    assert any("需要一份完整的 handoff-evidence" in reason for reason in exc.value.errors)

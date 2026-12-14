@@ -14,12 +14,9 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
-
 import pytest
 
 from handoff import acceptance_report as ar
-from handoff import cli
 
 
 def _task(attempt=2, require=True, body=None, source="submitted", status="deployed"):
@@ -128,3 +125,68 @@ def test_missing_evidence_reason_names_the_actual_gap():
 
     task3 = _task(body=None)
     assert "没有交付方提交" in ar.missing_evidence_reason(task3)
+
+
+@pytest.mark.parametrize("body", [
+    "observed_sha: " + "b" * 40,
+    "GET https://example.invalid/api/version → HTTP 200（期望 200）",
+    "- 预期 HTTP 403；仅完成了隔离测试",
+    "## 预期结果\nstatus: pending\n## 本轮\n未做 dev 走查",
+    "## 本地测试\nstatus: pending\n## 本轮\nPOST /v1/payment/review/detail {paymentId: 86}",
+    "实际：42\n## 未覆盖项\n- 必验：历史用户场景尚未执行",
+    '```json\n{"observed_sha":"' + "b" * 40 + '"}\n```',
+    "## 上一轮分析\n实际：42\n## 本轮\n仅有构建版本",
+    "## 可选场景\n实际：42\n## 本轮\n仅有构建版本",
+    "预期 HTTP 200。实际 HTTP 403。",
+])
+def test_legacy_metadata_expected_only_and_unexpected_auth_are_not_evidence(body):
+    assert ar.lacks_observed_evidence(_task(body=body))
+
+
+@pytest.mark.parametrize("body", [
+    "Expected HTTP 403. Observed HTTP 403; unauthorized user denied as required.",
+    "## 匿名访问\n预期 HTTP 403\n实际 HTTP 403\n## 未覆盖项\n可选旧入口尚未执行",
+    'dev real response: {"eligibleCouponCount": 12, "discountType": "fixed"}',
+    "实际：42\nOptional legacy scenario: not captured",
+])
+def test_legacy_valid_negative_test_and_independent_optional_gaps(body):
+    assert not ar.lacks_observed_evidence(_task(body=body))
+
+
+def _contract_task(actuals, *, sha="b" * 40):
+    body = "# 实测报告\n```handoff-evidence\n" + json.dumps({
+        "observed_sha": sha, "scenarios": actuals,
+    }) + "\n```\n## 可选场景\n可选老入口尚未执行"
+    task = _task(body=body)
+    task["acceptance"] = {"evidence_scenarios": {
+        "anonymous-denial": {"expected": 403},
+        "persisted": {"expected": False},
+        "legacy-entry": {"expected": 200, "required": False},
+    }}
+    return task
+
+
+def test_named_scenarios_match_independent_expected_values():
+    task = _contract_task({"anonymous-denial": 403, "persisted": False})
+    assert ar.missing_evidence_reason(task) is None
+    assert ar.missing_evidence_reason(task, observed_sha="a" * 40) == (
+        "证据的 observed_sha 与本次验收环境不一致，请在当前部署版本重新取证"
+    )
+
+
+def test_named_scenarios_name_missing_and_mismatched_required_results():
+    task = _contract_task({"anonymous-denial": 401, "legacy-entry": 404})
+    gap = ar.missing_evidence_reason(task)
+    assert gap == "必验场景未提交实测值：persisted；必验场景实测值与预期不符：anonymous-denial"
+    assert ar.missing_evidence_reason(_contract_task({"anonymous-denial": 403, "persisted": 0})) == (
+        "必验场景实测值与预期不符：persisted"
+    )
+
+
+def test_exactly_one_valid_scenario_block_is_required_and_prose_cannot_fill_it():
+    task = _contract_task({"anonymous-denial": 403, "persisted": False})
+    report = task["result"]["report"]
+    report["body"] = report["body"].replace('"persisted": false', '"persisted": true, "persisted": false')
+    assert "格式错误" in ar.missing_evidence_reason(task)
+    report["body"] = CAPTURED
+    assert "需要一份完整" in ar.missing_evidence_reason(task)

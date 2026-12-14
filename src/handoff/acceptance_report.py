@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 
+from . import evidence
 from .errors import GateError, SchemaError
 from .sanitize import redact
 from .secrets import redact_task_secrets
@@ -131,79 +133,44 @@ def needs_business_evidence(task: dict) -> bool:
     return not report or report.get("source") not in ("runner", "submitted")
 
 
-def lacks_observed_evidence(task: dict) -> bool:
-    """要求业务证据的任务，本轮报告是否**没有真实环境观测**。
-
-    这是 deliver 放行的内容判据。以前的实现只看来源，于是「我试了但 401，
-    没拿到证据」这种如实说明失败的报告也通过了，任务被判 verified——正是
-    本单第二次交付发生的事：报告自己写明没确认付款 86 的真实数据，验收却过了。
-
-    允许「说明原因」是好的，但不能让它等价于「证据齐全」。
-    """
-    if task.get("require_business_evidence") is not True:
-        return False
-    if needs_business_evidence(task):
-        return True
-    report = current_report(task)
-    return not has_environment_evidence((report or {}).get("body") or "")
-
-
-#: 正文里出现了这些，说明交付方在说「没拿到」「走查不了」。
-#: 命中就必须补证据：如实说明失败是好的，但不能因此算验收通过。
-_NO_EVIDENCE = re.compile(
-    r"(?i)(?:未能?取[得到]|未取得|拿不到|未拿到|无法(?:走查|取得|访问|完成|核对|复现)"
-    r"|走查不了|没有(?:取得|拿到)|全部\s*(?:返回\s*)?\d{3}|HTTP\s*40[13]"
-    r"|返回\s*401|未能完成|尚未执行|not\s+captured|unable\s+to\s+(?:access|verify))"
-)
-
-#: 正文里出现了这些，说明确实记录了某个真实环境的观测事实。
-#:
-#: 这份清单必须覆盖**常见业务域**，不能只认某一单的字段名。历史上它只列了
-#: 付款对账那套（status/coverage/allowedActions/paymentId），于是任何别的任务
-#: ——比如「点位列表按素材时长返回周价」——即使把真实返回的价格、档位、HTTP
-#: 状态码全写进去，也永远判 `lacks_observed_evidence`，任务只能停在
-#: deployed/awaiting_business_evidence 出不去。判据要的是「有没有真实观测」，
-#: 不是「是不是那一单的字段」。
-_ENV_FACT = re.compile(
-    # 付款/对账域
-    r"(?i)(?:\bstatus\s*[=:]\s*\"?(?:pending|paid|cancelled|refunded|active|inactive)\"?"
-    r"|coverage(?:\.[a-z_]+)?\s*[=:]\s*\"?(?:PARTIAL|PAID|UNPAID)\"?"
-    r"|\bremainingAmount\b|\ballowedActions\b|\bbankReceipts\b"
-    r"|paymentId\s*[=:]\s*\d+"
-    # 版本/部署域
-    r"|observed_sha\s*[=:]?\s*[0-9a-f]{40}"
-    r"|(?:HTTP|状态码)\s*[=:]?\s*[1-5]\d{2}\b"
-    # 价格/计价域（周价、档位、金额）
-    r"|\bpricePerWeek\s*[=:]\s*\"?(?:\d+(?:\.\d+)?|null)\"?\b"
-    r"|\blineItems?\b[^\n]{0,40}\bamount\s*[=:]\s*\"?\d+(?:\.\d+)?"
-    r"|\bamount\s*[=:]\s*\"?\d+\.\d{2}\"?\b"
-    r"|(?:时长|播放秒数|durationSeconds)\s*[=:]\s*\"?\d+(?:\.\d+)?\"?[^\n]{0,20}(?:档|tier)"
-    r"|(?:周价|一周总价|周总价|weekly\s*(?:price|total))\s*[=:：]\s*\"?(?:XCG\s*)?\d+(?:\.\d+)?"
-    # 通用：明确写出的「实际 = 具体值」
-    r"|实际\s*[=:：]\s*\"?(?:\d+(?:\.\d+)?|null|true|false)\"?\b)"
-)
-
-
 def has_environment_evidence(body: str) -> bool:
-    """正文是否同时满足「没自认拿不到」和「确有真实观测」。
-
-    两个条件都要：只写「PASS」的隔离测试可能碰巧带了 status=pending 字样，
-    但它没有真实观测；只写「失败原因」的报告则被第一条直接判掉。
-    """
-    text = body or ""
-    if _NO_EVIDENCE.search(text):
-        return False
-    return bool(_ENV_FACT.search(text))
+    """Compatibility check for reports without task-declared scenario assertions."""
+    return evidence.legacy_gap(body or "") is None
 
 
-def missing_evidence_reason(task: dict) -> str:
-    """给面板/CLI 的人话原因，说明为什么还不能算验收通过。"""
+def scenario_instructions(task: dict) -> str:
+    scenarios = (task.get("acceptance") or {}).get("evidence_scenarios")
+    if not scenarios:
+        return ""
+    return (
+        "约定的验收场景（required 缺省为 true）：\n" + json.dumps(scenarios, ensure_ascii=False) + "\n"
+        "若已在部署环境实际验证，报告追加一个 Markdown 围栏 handoff-evidence，内容为 JSON 对象，"
+        "包含 observed_sha（实测的完整版本 SHA）和 scenarios（场景 ID 到 JSON 标量实测值的映射）。"
+        "只写实际取到的值；未实测的场景要说明原因，不要把预期复制成实测，不要用构建 SHA 代替观测 SHA。"
+    )
+
+
+def report_evidence_gap(task: dict, body: str, *, observed_sha: str | None = None) -> str | None:
+    """Check draft/report content only, independently of attempt and provenance."""
+    scenarios = (task.get("acceptance") or {}).get("evidence_scenarios")
+    if scenarios:
+        sha = observed_sha if observed_sha is not None else (task.get("deployment") or {}).get("observed_sha")
+        return evidence.scenario_gap(body, scenarios, sha)
+    return evidence.legacy_gap(body)
+
+
+def missing_evidence_reason(task: dict, *, observed_sha: str | None = None) -> str | None:
+    """A single authoritative content decision and diagnostic for deliver and consumers."""
+    if task.get("require_business_evidence") is not True:
+        return None
     report = current_report(task)
     if not report or report.get("source") not in ("runner", "submitted"):
         return "本轮没有交付方提交的证据报告"
-    if _NO_EVIDENCE.search(report.get("body") or ""):
-        return "本轮报告自述未取得真实环境观测（例如接口 401、走查未完成）"
-    return "本轮报告缺少真实环境的观测字段（status / coverage / allowedActions 等）"
+    return report_evidence_gap(task, report["body"], observed_sha=observed_sha)
+
+
+def lacks_observed_evidence(task: dict) -> bool:
+    return missing_evidence_reason(task) is not None
 
 
 def _redacted_body(raw, config, task: dict) -> str | None:

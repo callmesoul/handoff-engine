@@ -229,9 +229,20 @@ def test_gate_warnings_only_apply_to_evidence_required_tasks():
     assert "真实环境观测" not in joined
 
 
-def test_gate_helpers_match_the_engine_rules():
-    assert ev._self_reported_gap("已尝试 4 次，全部 HTTP 401") is True
-    assert ev._self_reported_gap("无法走查：会话失效") is True
-    assert ev._observed_fact("status: pending") is True
-    assert ev._observed_fact("coverage.state=PARTIAL") is True
-    assert ev._observed_fact("go test PASS，4 个用例通过") is False
+def test_expected_403_and_optional_limitations_do_not_trigger_gate_warning():
+    body = ("## 根因\n" + "该场景覆盖匿名用户访问业务接口。" * 15
+            + "\n## 证据\n预期 HTTP 403。实际 HTTP 403。\n## 未覆盖项\n可选老入口尚未执行。\n## 结论\n符合预期。")
+    result = ev.from_report(body, task={"require_business_evidence": True})
+    assert result["ok"] is True
+    assert not any("待补证据" in message for message in result["warnings"])
+
+
+def test_complete_short_structured_block_is_accepted():
+    sha = "a" * 40
+    task = {"require_business_evidence": True, "deployment": {"observed_sha": sha},
+            "acceptance": {"evidence_scenarios": {"denied": {"expected": 403}}}}
+    body = '```handoff-evidence\n{"observed_sha":"' + sha + '","scenarios":{"denied":403}}\n```'
+    assert len(body) < ev.MIN_LENGTH
+    result = ev.from_report(body, task=task)
+    assert result["ok"] is True
+    assert not any("待补证据" in message for message in result["warnings"])

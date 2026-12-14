@@ -109,7 +109,8 @@ def _svc(task, *, submitted=None, generated=None):
                 "deliver": None,
             }
 
-        def _submit_evidence_text(self, task_id, body):
+        def _submit_evidence_text(self, task_id, body, *, attempt):
+            assert attempt == self._store(push=False).peek(task_id)["attempt"]
             self.submitted.append(body)
             return {"id": task_id, "revision": 9}
 

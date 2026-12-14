@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import re
 
+from handoff.acceptance_report import report_evidence_gap, scenario_instructions
+
 #: 与引擎 `acceptance_report.MAX_LENGTH` 对齐；此处独立声明，避免 studio 在
 #: 引擎升级时因为常量改名直接 ImportError。
 MAX_LENGTH = 12_000
@@ -103,7 +105,7 @@ def build_prompt(task: dict, facts: dict | None = None) -> str:
     require = task.get("require_business_evidence") is True
 
     lines = [
-        "你在为一单前后端交接任务撰写**脱敏业务证据**正文。只输出证据正文（Markdown），不要 JSON、不要代码围栏、不要自我介绍。",
+        "你在为一单前后端交接任务撰写**脱敏业务证据**正文。只输出 Markdown 证据正文，不要将整篇正文包进代码围栏，不要自我介绍。",
         "",
         "## 任务",
         f"- 任务 ID：{task.get('id')}",
@@ -124,6 +126,8 @@ def build_prompt(task: dict, facts: dict | None = None) -> str:
 
     if require and report_contract:
         lines += ["", "## 本轮证据的硬性要求（来自验收契约）", report_contract]
+    if require and (instructions := scenario_instructions(task)):
+        lines += ["", instructions]
 
     if checks:
         lines += ["", "## 自动检查结果（只证明环境/版本，不等于业务验收）"]
@@ -244,7 +248,10 @@ def from_report(raw: str, *, task: dict | None = None) -> dict:
             "error": f"证据正文 {len(body)} 字符，超过上限 {MAX_LENGTH}",
             "warnings": warnings,
         }
-    if len(body) < MIN_LENGTH:
+    required = task is not None and task.get("require_business_evidence") is True
+    gap = report_evidence_gap(task, body) if required else None
+    structured = required and bool((task.get("acceptance") or {}).get("evidence_scenarios"))
+    if len(body) < MIN_LENGTH and not (structured and gap is None):
         return {
             "ok": False,
             "body": body,
@@ -258,44 +265,9 @@ def from_report(raw: str, *, task: dict | None = None) -> dict:
     soft = platitudes(body)
     if soft:
         warnings.append("正文含结论性套话，建议替换为可核对的事实：" + "、".join(soft))
-    if task is not None and task.get("require_business_evidence") is True:
+    if required:
         if "未验证" not in body and "未覆盖" not in body:
-            warnings.append("要求业务证据的任务未写明「未覆盖项」，deliver 很可能仍判待补证据")
-        # 与引擎侧同一套判据（acceptance_report.lacks_observed_evidence）：
-        # 「如实说明拿不到证据」是诚实的，但它仍然不能通过验收——deliver 会
-        # 直接判 awaiting_business_evidence。生成阶段就说清楚，省得提交后才发现。
-        if not _observed_fact(body):
-            warnings.append(
-                "正文没有真实环境观测（status / coverage / allowedActions / paymentId 等），"
-                "按验收门槛这份证据不足以判通过"
-            )
-        if _self_reported_gap(body):
-            warnings.append(
-                "正文自述「未能取得 / 401 / 走查不了」，验收会判待补证据——"
-                "这不算失败，但任务不会进 verified"
-            )
+            warnings.append("建议注明「未覆盖项」，供前端复核")
+        if gap:
+            warnings.append("验收将待补证据：" + gap)
     return {"ok": True, "body": body, "error": None, "warnings": warnings}
-
-
-#: 与引擎 `acceptance_report` 的两组正则保持一致（此处独立副本，避免 studio
-#: 依赖引擎私有实现；判据漂移时以引擎为准）。
-_NO_EVIDENCE = re.compile(
-    r"(?i)(?:未能?取[得到]|未取得|拿不到|未拿到|无法(?:走查|取得|访问|完成|核对|复现)"
-    r"|走查不了|没有(?:取得|拿到)|全部\s*(?:返回\s*)?\d{3}|HTTP\s*40[13]"
-    r"|返回\s*401|未能完成|尚未执行|not\s+captured|unable\s+to\s+(?:access|verify))"
-)
-_ENV_FACT = re.compile(
-    r"(?i)(?:\bstatus\s*[=:]\s*\"?(?:pending|paid|cancelled|refunded)\"?"
-    r"|coverage(?:\.[a-z_]+)?\s*[=:]\s*\"?(?:PARTIAL|PAID|UNPAID)\"?"
-    r"|\bremainingAmount\b|\ballowedActions\b|\bbankReceipts\b"
-    r"|observed_sha\s*[=:]?\s*[0-9a-f]{40}"
-    r"|paymentId\s*[=:]\s*\d+)"
-)
-
-
-def _observed_fact(body: str) -> bool:
-    return bool(_ENV_FACT.search(body or ""))
-
-
-def _self_reported_gap(body: str) -> bool:
-    return bool(_NO_EVIDENCE.search(body or ""))

@@ -527,7 +527,8 @@ def _task_brief(task: dict) -> dict:
         brief["require_business_evidence"] = True
         if task["status"] == "deployed" and task["result"].get("verification_outcome") == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
             brief.update(verification_outcome=acceptance_report.AWAITING_BUSINESS_EVIDENCE,
-                         message=acceptance_report.AWAITING_MESSAGE)
+                         message=acceptance_report.AWAITING_MESSAGE,
+                         evidence_gap=acceptance_report.missing_evidence_reason(task))
     return brief
 
 
@@ -1168,12 +1169,8 @@ def cmd_deliver(args, config: Config) -> dict:
         require_snapshot(store.get(task_id), task)
         # 已 verified 的快照也要按内容复核：历史上有过「报告没拿到观测却判通过」
         # 的单子，重新 deliver 时不能因为状态已经是 verified 就放行。
-        if acceptance_report.lacks_observed_evidence(task):
-            raise ConflictError(
-                "已验收快照缺少本轮业务证据（"
-                + acceptance_report.missing_evidence_reason(task)
-                + "），请先运行 reverify"
-            )
+        if gap := acceptance_report.missing_evidence_reason(task, observed_sha=observed):
+            raise ConflictError(f"已验收快照缺少本轮业务证据（{gap}），请先运行 reverify")
         return {
             "id": task_id, "result": "already_verified", "checks": task["result"]["checks"],
             "target_sha": target_sha, "observed_sha": observed,
@@ -1275,7 +1272,8 @@ def cmd_deliver(args, config: Config) -> dict:
     # 必冲突,整个交接仓卡死。读到对端已是终态就直接复用它的结论,不再重复落盘。
     peer = store.get(task_id)
     peer_result = None
-    if peer["status"] == "verified" and not acceptance_report.needs_business_evidence(peer):
+    peer_gap = acceptance_report.missing_evidence_reason(peer, observed_sha=observed)
+    if peer["status"] == "verified" and peer_gap is None:
         peer_result = "verified"
     elif peer["status"] == "failed":
         peer_result = "failed"
@@ -1283,12 +1281,13 @@ def cmd_deliver(args, config: Config) -> dict:
         if (peer.get("failure") or {}).get("category") == "environment":
             peer_result = "verification_deferred"
         elif (peer["result"].get("verification_outcome") == acceptance_report.AWAITING_BUSINESS_EVIDENCE
-              and acceptance_report.needs_business_evidence(peer)):
+              and peer_gap):
             peer_result = acceptance_report.AWAITING_BUSINESS_EVIDENCE
     if (
         peer_result
         and peer["revision"] > base_revision
         and delivery_identity(peer) == delivery_identity(task)
+        and peer["acceptance"] == task["acceptance"]
         and peer.get("require_business_evidence") is task.get("require_business_evidence")
         and not (probe_failed or drifted)
         and peer["deployment"].get("observed_sha") == observed
@@ -1303,7 +1302,7 @@ def cmd_deliver(args, config: Config) -> dict:
             "message": "对端已写入同一轮验收结论,沿用对端结果,未重复落盘",
         }
         if peer_result == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
-            reused.update(status="deployed", message=acceptance_report.AWAITING_MESSAGE)
+            reused.update(status="deployed", message=acceptance_report.AWAITING_MESSAGE, evidence_gap=peer_gap)
         if peer.get("failure"):
             reused["failure"] = peer["failure"]
         return reused
@@ -1437,11 +1436,8 @@ def cmd_deliver(args, config: Config) -> dict:
             "failure": failure,
         }
 
-    if acceptance_report.lacks_observed_evidence(task):
+    if reason := acceptance_report.missing_evidence_reason(task, observed_sha=final_observed):
         waiting = acceptance_report.AWAITING_BUSINESS_EVIDENCE
-        # 说清楚**为什么**还缺：光是「待补证据」会让人以为是没交报告，
-        # 而真实情况往往是交了、但自述没拿到真实观测。
-        reason = acceptance_report.missing_evidence_reason(task)
 
         def await_evidence(t: dict) -> None:
             mutate(t)
