@@ -333,7 +333,11 @@ ID: {task['id']}
 # 输出
 最后一条消息必须是符合给定 JSON Schema 的对象：
 {{"status": "completed|blocked|failed", "summary": "...", "changed_paths": [...], "tests": [{{"name": "...", "status": "passed|failed|skipped", "output": "..."}}], "migration_required": false, "risks": [...], "notes": "...", "commit_message": "...", "report": null}}
-commit_message 写一段简洁的提交信息（中文，说明本次改动做了什么、为什么），不要带任务 ID 或 markdown 标题——它会被直接用作 git commit 的提交信息。
+commit_message 写一段简洁的提交信息（中文，说明本次改动做了什么、为什么），它会被直接用作 git commit 的提交信息。
+提交信息只描述本仓库（引擎、前端面板、后端面板）里实际发生的代码改动。以下内容一律不写：
+任务 ID（ho-...）、attempt/run/session 号、验收项与 acceptance 字段、任务单当前状态（卡单、待补证据、
+已推进到某状态）、dry-run 过程、引擎是否已重启之类的流程叙述，以及任何 markdown 标题。
+引擎会再清洗一遍这类内容，写进去只会让提交信息变短，不会留下。
 
 ## status 怎么选（这里最容易判错，务必读完再填）
 

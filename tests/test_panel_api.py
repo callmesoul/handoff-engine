@@ -1118,7 +1118,11 @@ def test_direct_auto_commit_pushes_with_ai_message(env, tmp_path):
 
 
 def test_direct_auto_commit_without_ai_message_uses_fallback(env, tmp_path):
-    """执行器没给 commit_message：退化成带任务 ID 的兜底提交信息，照样提交推送。"""
+    """执行器没给 commit_message：退化成引擎拼的兜底提交信息，照样提交推送。
+
+    兜底信息只讲本仓库改了什么（标题 + 改动清单），不带任务 ID——
+    任务 ID 是交接仓坐标，读 git log 的人打不开，也不该进本仓库历史。
+    """
     direct, remote = _make_direct_repo_with_origin(tmp_path)
     env.service._runner_overrides["zcode"] = FakeZcodeCommit(
         files={"src/orders/Status.java": "enum Status { OPEN }\n"},
@@ -1133,8 +1137,10 @@ def test_direct_auto_commit_without_ai_message_uses_fallback(env, tmp_path):
     current = env.store.peek(env.task["id"])
     assert current["status"] == "delivered", current.get("failure")
     body = git(direct, "log", "-1", "--format=%B")
-    assert env.task["id"] in body
+    assert env.task["id"] not in body
     assert "订单接口增加状态字段" in body
+    # 兜底信息把改动清单写进正文，读者不用回查任务单就知道动了什么
+    assert "src/orders/Status.java" in body
     assert git(remote, "rev-parse", "dev") == current["result"]["head_sha"]
 
 

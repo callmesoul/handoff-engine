@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import acceptance_report, merge_gate, secrets as secret_files, state
+from . import acceptance_report, commit_message, merge_gate, secrets as secret_files, state
 from .codex_runner import CodexRunner, build_prompt
 from .config import Config
 from .deploy import CommitAncestry, VersionProbe, configured_probe_client, wait_for_deployment
@@ -556,12 +556,12 @@ class Worker:
                 self._deliver_direct(task, workspace, paths, worktree, outcome, report_fields)
                 return
 
-            message = (
-                f"{executor}: {task['title']}\n\n"
-                f"task: {task_id}\n"
-                f"attempt: {attempt}\n"
-                f"{executor}-run: {outcome.run_id}\n\n"
-                f"{clean(outcome.result.get('summary', ''), 1000)}\n"
+            message = commit_message.compose(
+                outcome.result.get("commit_message"),
+                task["title"],
+                paths,
+                summary=outcome.result.get("summary"),
+                executor=executor,
             )
             head_sha = workspace.stage_and_commit(message)
             diff_stat = workspace.diff_stat(task["target"]["base_sha"])
@@ -1061,14 +1061,15 @@ class Worker:
             self.log(
                 f"{task_id}: 直接目录模式——{len(paths)} 个文件已改动在 {worktree}，自动提交并推送…"
             )
-            message = clean(outcome.result.get("commit_message") or "", 2000).strip()
-            if not message:
-                # 执行器没给 commit_message（旧输出/被截断）：退化成 GitHub 链路同款格式
-                message = (
-                    f"{self.executor_name}: {task['title']}\n\n"
-                    f"task: {task_id}\nattempt: {attempt}\n\n"
-                    f"{clean(outcome.result.get('summary', ''), 500)}"
-                )
+            # 提交信息的口径与 GitHub 链路一致：只讲本仓库改了什么，
+            # 不带任务 ID、attempt 号这类交接仓坐标（详见 commit_message 模块）。
+            message = commit_message.compose(
+                outcome.result.get("commit_message"),
+                task["title"],
+                paths,
+                summary=outcome.result.get("summary"),
+                executor=self.executor_name,
+            )
             extra_meta["commit_message"] = clean(message, 500)
             self._heartbeat_or_raise(task_id, attempt)
             try:
