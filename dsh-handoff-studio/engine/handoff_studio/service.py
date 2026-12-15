@@ -56,6 +56,38 @@ from .secrets_bridge import SecretStatus, discover_docs_key, discover_notify_sec
 #: studio 的执行器表。dsh 排第一：默认执行器就是它。
 EXECUTORS = ("dsh", "codex", "zcode")
 
+
+def _is_shared_directory(work_dir: str | None, root: str | Path) -> bool:
+    """这条 `work_dir` 是「多单共用的目录」，还是「这一单自己的隔离 worktree」？
+
+    并行是否安全，取决于「两单会不会写同一个目录」。Studio 里有两种 work_dir：
+
+    * **共享目录**——`auto.work_dir`，或手动执行时人显式填的路径。所有任务都往
+      这里写，两单并行会互相提交对方的改动，必须串行；
+    * **这一单自己的隔离 worktree**——`…/.handoff-run/worktrees/<task>/attempt-<n>`。
+      每单一份、互不相干，并行完全安全。
+
+    第二类会被 `run_task` 在**续跑**时自动回填进 `work_dir`（为了让 DSH 回到
+    同一个目录 resume）。早先并发判据只看「有没有值」，于是任意一单续跑就把整台
+    机器压回串行，新单还会被拒。这个函数就是用来把两者分开的。
+
+    @param work_dir - 运行记录上的目录；空表示没指定（走隔离 worktree）。
+    @param root - 交接仓根，隔离 worktree 都在它下面。
+    @returns 是共享目录时为 True（此时必须串行）。
+    """
+    text = str(work_dir or "").strip()
+    if not text:
+        return False
+    try:
+        candidate = Path(text).resolve()
+        worktrees = (Path(root) / ".handoff-run" / "worktrees").resolve()
+    except (OSError, RuntimeError, ValueError):
+        # 路径解析失败（盘符不存在、权限）时保守当成共享目录：宁可串行，
+        # 也不要让两单真去写同一个地方。
+        return True
+    return not candidate.is_relative_to(worktrees)
+
+
 #: 两个 studio 私有自动开关的默认值。
 #:
 #: 单独提出来是因为它有两个用处，而且**必须是同一份**：
@@ -584,8 +616,19 @@ class StudioService(PanelService):
         并行数来自 `auto.max_parallel`（面板「自动配置」里那一栏），默认 1。
 
         注意这是**自动派单**的容量：手动执行不受它约束（人一次只点一单），
-        但如果某个任务被指定了目录（`auto.work_dir` 或续跑时解析出的 cwd），
-        并行就必须关掉——那几单会写同一个目录。
+        但如果某个任务被指定了**共享目录**（`auto.work_dir`，或手动执行时人
+        显式填的目录），并行就必须关掉——那几单会写同一个目录。
+
+        ## 续跑回填的 cwd 不算共享目录（真机 bug）
+
+        续跑「继续上次会话」时，`run_task` 会把上一轮的会话 cwd 塞进 `work_dir`，
+        为的是让 DSH 回到同一个目录 resume。那个 cwd 是**这一单自己的隔离
+        worktree**（`…/worktrees/<task>/attempt-<n>`），不是别人共用的目录。
+
+        早先这里只看「run.work_dir 有没有值」，于是任意一单续跑就把整个进程
+        压回串行，并且只要它还跑着，新单永远被拒——表现就是配了 5 并行，
+        点新任务却报「已有任务在执行: ho-…（dsh），等它结束或先取消」。
+        所以判据要区分「共享目录」与「这一单自己的 worktree」。
         """
         requested = self._parallel_requested()
         if requested <= 1:
@@ -594,9 +637,11 @@ class StudioService(PanelService):
             return 1
         # 有单正在以「指定目录」方式跑时，并行会让新单和它抢同一个目录。
         # 判据看运行记录里的 work_dir，而不是配置：手动执行可以单独指定目录。
+        # 但「这一单自己的隔离 worktree」不占这条限制——那是续跑自动回填的路径，
+        # 每单一份、互不相干。
         with self._lock:
             for run in self._runs:
-                if run.phase == "running" and run.work_dir:
+                if run.phase == "running" and _is_shared_directory(run.work_dir, self.root):
                     return 1
         return requested
 

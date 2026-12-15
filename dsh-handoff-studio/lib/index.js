@@ -2061,9 +2061,22 @@ function apply(ctx, config) {
   }
   ctx.effect(() => () => stopEngine(), "handoff-studio: engine");
   ctx.effect(() => () => removeEndpoint(endpointFile), "handoff-studio: endpoint");
-  // 留存的 Agent 句柄在插件卸载时统一释放：工厂 teardown 只清理它自己追踪的、
-  // 仍在跑的句柄；这里保证「跑完留住」的那些也在插件卸载时归还写句柄、摘掉注册。
+  // 留存的 Agent 句柄**默认不随插件卸载释放**。
+  //
+  // AgentHandle.dispose() 不只释放句柄：agent-loop 的 teardown 还会调
+  // `detachSession()`，把这个会话从 `ctx.sessions` 里摘掉，而 DSH 左侧侧边栏
+  // 就是照 `ctx.sessions` 列会话的。于是「关掉/停用插件」= 本插件派过的任务会话
+  // 从列表里消失。磁盘上一个都没少（`~/.dsh/sessions/**` 原样在，重启后照常回来），
+  // 但人看到的就是「会话被自动删除了」——这跟本插件 keepTaskSessions 的承诺直接矛盾：
+  // 跑完时拼命不 dispose 就是为了别丢会话，卸载时却统一 dispose 一遍。
+  //
+  // 因此只在显式 `keepTaskSessions: false`（用户本来就不要求保住这些会话）时
+  // 才走老行为：卸载时统一 dispose、归还写句柄、摘掉注册。
+  // 默认保留注册，会话继续留在侧边栏。代价是这些写句柄要占到本进程结束，
+  // 且本进程内若用 DSH 原生入口续跑这些 id 会拿到 `writer-held`——但把人的会话
+  // 弄丢比这严重得多，而且重启即恢复。
   ctx.effect(() => async () => {
+    if (config.keepTaskSessions !== false) return;
     const handles = [...retained.values()];
     retained.clear();
     await Promise.allSettled(handles.map((h) => Promise.resolve().then(() => h?.dispose?.())));

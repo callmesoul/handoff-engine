@@ -1243,6 +1243,74 @@ def test_an_isolated_run_does_not_block_parallelism(service):
         service._runs.remove(run)
 
 
+def test_resuming_a_task_does_not_turn_off_parallelism(service, monkeypatch, tmp_path):
+    """续跑「继续上次会话」不能把整台机器的并发压回 1。
+
+    真机故障：配了 5 并行，点「新任务」却报
+    「已有任务在执行: ho-…（dsh），等它结束或先取消」——即 capacity 掉成了 1。
+
+    根因：续跑时 `run_task` 会把上一轮的会话 cwd 塞进 `kwargs["work_dir"]`
+    （为了让 DSH 回到同一个目录 resume）。那个 cwd 是**隔离 worktree**，
+    但 `_max_concurrent_runs()` 只看「run.work_dir 有没有值」就判定
+    「这一单在指定目录里跑」，于是整个进程退回串行——一单续跑就把并行关掉，
+    而且只要它还在跑，新单永远被拒。
+
+    这里钉住两件事：
+      1. 续跑那一单仍然回到它自己的工作区（resume 的语义不能丢）；
+      2. 它不因此被当成「共享目录单」，并发放行。
+    """
+    from handoff.panel.service import ActiveRun
+    from handoff.timeutil import iso
+    from handoff_studio import session_index
+
+    service.set_mode({"mode": "manual", "auto": {"max_parallel": 4}})
+
+    # 隔离 worktree 的布局必须是 <store>/.handoff-run/worktrees/<task>/attempt-<n>：
+    # 判据靠这条路径把「这一单自己的 worktree」与「共享目录」分开。
+    worktree = service.root / ".handoff-run" / "worktrees" / "ho-resume" / "attempt-1"
+    worktree.mkdir(parents=True)
+
+    # 会话索引里记着上一轮的 cwd：这正是续跑时会拿来当 work_dir 的那个值
+    session_index.record(
+        session_index.index_path(service.root),
+        task_id="ho-resume",
+        attempt=1,
+        session_id="session-resume",
+        cwd=str(worktree),
+        status="failed",
+    )
+
+    captured: dict = {}
+
+    def fake_super_run_task(self, task_id, *, executor="dsh", **kwargs):
+        captured.update(kwargs)
+        # 父类在这里把 work_dir 记进 ActiveRun；模拟它「正在跑」
+        run = ActiveRun(
+            task_id=task_id,
+            executor=executor,
+            trigger=kwargs.get("trigger") or "manual",
+            started_at=iso(),
+            cancel_event=threading.Event(),
+            work_dir=kwargs.get("work_dir"),
+            resume_session_id=kwargs.get("resume_session_id"),
+        )
+        self._runs.append(run)
+        return {"task_id": task_id, "result": "started"}
+
+    monkeypatch.setattr(panel_service.PanelService, "run_task", fake_super_run_task)
+
+    service.run_task("ho-resume", executor="dsh", resume_session_id="last")
+    try:
+        # 1) 续跑仍然回到它自己的工作区
+        assert captured.get("work_dir") == str(worktree)
+        # 2) 但并发放行：这一单没有把整台机器锁成串行
+        assert service._max_concurrent_runs() == 4
+        note = service.state()["concurrency"]["note"]
+        assert "指定目录" not in note
+    finally:
+        service._runs.clear()
+
+
 def test_own_running_task_does_not_block_the_auto_busy_gate(service, monkeypatch):
     """并发关键回归：本面板自己正在跑的单不能再把自动派单闸死。
 

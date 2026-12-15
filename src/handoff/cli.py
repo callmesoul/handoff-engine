@@ -328,6 +328,11 @@ def cmd_create(args, config: Config) -> dict:
     draft["id"] = task_id
     draft.setdefault("repro", None)
     draft["acceptance"] = acceptance_report.for_new_task(draft.get("acceptance"), draft["source"], target)
+    # 证据场景的 expected 必须是实测值能等值比对的标量；叙述句在这里就拦下，
+    # 免得发单后每次真实取证都被判「实测值与预期不符」。
+    scenario_errors = schema.evidence_scenario_errors(draft["acceptance"])
+    if scenario_errors:
+        raise SchemaError("业务证据场景的 expected 不是可核对的标量", errors=scenario_errors)
     # 草稿里的 contracts/<id>/ 是占位（含 openapi_diff 的 expected_path），落库前换真实路径
     resolve_id_placeholders(task_id, draft)
 
@@ -579,12 +584,34 @@ def cmd_transition(args, config: Config) -> dict:
     store = TaskStore(config.root, config, push=not args.no_push)
     task = store.get(args.task_id)
     expected = args.expected_revision if args.expected_revision is not None else task["revision"]
+    reason = (args.reason or "").strip()
+    actor = Actor("user", args.actor or "cli")
+
+    if args.to == "failed":
+        # 人工验收发现交付不可用时，这是唯一的正式出口。
+        # 任务单校验要求「状态 failed 必须记录失败阶段与原因」（schema.py），
+        # 所以必须走 store.fail 写入结构化 failure；只改 status 会被拒绝。
+        # 有了 failure.stage=verification，amend / reverify / 重新入队才可用；
+        # 缺了它，任务只能永久停在 deployed，验收标准写错了也改不了。
+        if not reason:
+            raise SchemaError("--to failed 必须提供 --reason，它会写入 failure.message")
+        return _task_brief(
+            store.fail(
+                args.task_id,
+                stage=args.failure_stage,
+                message=reason,
+                observed_sha=(task.get("deployment") or {}).get("observed_sha"),
+                expected_revision=expected,
+                actor=actor,
+            )
+        )
+
     updated = store.transition(
         args.task_id,
         args.to,
         expected_revision=expected,
-        summary=args.reason or f"手动转为 {args.to}",
-        actor=Actor("user", args.actor or "cli"),
+        summary=reason or f"手动转为 {args.to}",
+        actor=actor,
     )
     return _task_brief(updated)
 
@@ -684,6 +711,9 @@ def cmd_amend(args, config: Config) -> dict:
         raise SchemaError("修订文件包含未允许字段", errors=extras)
     if "acceptance" not in amendment:
         raise SchemaError("修订文件必须包含 acceptance")
+    scenario_errors = schema.evidence_scenario_errors(amendment["acceptance"])
+    if scenario_errors:
+        raise SchemaError("业务证据场景的 expected 不是可核对的标量", errors=scenario_errors)
     replacements = amendment.get("requirement_replacements") or []
     if not isinstance(replacements, list):
         raise SchemaError("requirement_replacements 必须是数组")
@@ -703,8 +733,12 @@ def cmd_amend(args, config: Config) -> dict:
 
     def apply_content(task: dict) -> None:
         failure = task.get("failure") or {}
-        if task.get("status") != "failed" or failure.get("stage") != "verification":
-            raise SchemaError("只有 verification 失败的任务允许修订验收契约")
+        # 两个入口：verification 失败（原有行为），以及尚未通过验收的 deployed。
+        # 后者存在的原因：验收标准本身写错时（例如只验了鉴权和 OpenAPI，从没触达业务路径），
+        # 不该先伪造一次失败才有资格修契约。修订后走 reverify，保留 merge SHA 与 attempt，
+        # 不重新运行实现。failed 且非 verification 的任务仍然拒绝。
+        if failure.get("stage") != "verification" and task.get("status") != "deployed":
+            raise SchemaError("只有 verification 失败或尚未通过验收（deployed）的任务允许修订验收契约")
         requirement = task["requirement"]
         for idx, replacement in enumerate(replacements):
             if not isinstance(replacement, dict) or set(replacement) != {"old", "new"}:
@@ -2035,7 +2069,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--to", required=True, choices=list(state.STATUSES))
     p.add_argument("--expected-revision", type=int)
-    p.add_argument("--reason")
+    p.add_argument("--reason", help="事件摘要；--to failed 时必填，并写入 failure.message")
+    p.add_argument(
+        "--failure-stage",
+        default="verification",
+        choices=[
+            "validation", "claim", "workspace", "codex", "gate", "push",
+            "pr", "merge", "deploy", "verification", "internal",
+        ],
+        help="--to failed 时写入 failure.stage（默认 verification）",
+    )
     p.add_argument("--actor", default="cli")
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_transition)
@@ -2060,7 +2103,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_record_result)
 
-    p = _sub("amend", help="受控修订 verification 失败任务的验收契约")
+    p = _sub("amend", help="受控修订未通过验收任务的验收契约（verification 失败或 deployed）")
     p.add_argument("task_id")
     p.add_argument("--from-file", required=True, help="包含 acceptance 和 requirement_replacements 的 JSON")
     p.add_argument("--contract", help="替换后的契约文件")

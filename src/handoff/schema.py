@@ -298,3 +298,35 @@ def validate_task_full(task: dict, config, root: Path | None = None, schema_dir:
     errs = semantic_errors(task, config, root)
     if errs:
         raise SchemaError(f"任务单语义校验失败（{len(errs)} 处）", errors=errs)
+
+
+#: 业务证据场景的 expected 是**实测值要等值比对**的那一个标量。schema 允许
+#: 400 字以内的字符串，所以有人会把整句期望写进去；而实测值永远不可能与一句
+#: 叙述相等，于是每次真实取证都会被判「实测值与预期不符」，验收永远过不去。
+#: 这个检查只挂在写入入口（create / amend），不进 validate_task_full：
+#: 历史任务单不能因为这条新判据突然变成非法，读与状态机推进必须照旧。
+_SENTENCE_MARKS = ("。", "；", "\r", "\n")
+_EXPECTED_STRING_LIMIT = 80
+
+
+def evidence_scenario_errors(acceptance) -> list[str]:
+    """写出叙述式 expected 的场景，在写入前就拒绝，别等验收时才暴露。"""
+    if not isinstance(acceptance, dict):
+        return []
+    scenarios = acceptance.get("evidence_scenarios")
+    if not isinstance(scenarios, dict):
+        return []
+    errors: list[str] = []
+    for scenario_id, spec in scenarios.items():
+        if not isinstance(spec, dict):
+            continue
+        expected = spec.get("expected")
+        if not isinstance(expected, str):
+            continue
+        if len(expected) > _EXPECTED_STRING_LIMIT or any(mark in expected for mark in _SENTENCE_MARKS):
+            errors.append(
+                f"acceptance.evidence_scenarios.{scenario_id}.expected: "
+                f"必须是能与实测值直接比对的短标量（当前是 {len(expected)} 字的叙述句）；"
+                "叙述写进 acceptance.report，expected 只放最终观察到的那个值（如 1、0、401、true）"
+            )
+    return errors

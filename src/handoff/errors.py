@@ -27,6 +27,11 @@ class SchemaError(HandoffError):
         super().__init__(message, **context)
         self.errors = errors or []
 
+    def as_dict(self) -> dict:
+        # 字段级错误也要到 JSON/HTTP 调用方手里：只回一句「校验失败」会让人
+        # 回去逐个猜是哪一项。
+        return {**super().as_dict(), "errors": list(self.errors)}
+
 
 class TaskNotFound(HandoffError):
     code = "task_not_found"

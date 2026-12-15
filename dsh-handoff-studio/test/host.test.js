@@ -50,8 +50,11 @@ function makeAgent(id, headerCwd) {
 /** Minimal Cordis context: webServer.register + effects + a real HTTP listener. */
 async function withPlugin(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "studio-test-"));
-  const listeners = new Map();
-  const effects = [];
+const listeners = new Map();
+const effects = [];
+// 与 effects 一一对应的 effect 名称（ctx.effect 的第二个参数）。测试要单独触发
+// 「插件卸载」那一条清理逻辑，不能把路由/引擎/webserver 一起停掉。
+const effectNames = [];
   const server = createServer((req, res) => {
     const handler = routes[0]?.handler;
     if (handler) handler(req, res);
@@ -255,8 +258,9 @@ async function withPlugin(t, options = {}) {
       sessionEvents.on(event, listener);
       return () => sessionEvents.off(event, listener);
     },
-    effect: (factory) => {
+    effect: (factory, name) => {
       effects.push(factory());
+      effectNames.push(name);
       return () => {};
     },
     // /conflict/resolve 会把模型可见输入先记进一个只读记录会话。0.2.3-alpha.3
@@ -329,7 +333,7 @@ async function withPlugin(t, options = {}) {
   const url = (path) => `http://127.0.0.1:${port}${ROUTE}${path}`;
   const call = (path, init) => fetch(url(path), init);
   const auth = { authorization: "Bearer test-token" };
-  return { call, auth, dir, config, prompts, sessionEvents, port, ctx, effects, routes };
+  return { call, auth, dir, config, prompts, sessionEvents, port, ctx, effects, effectNames, routes };
 }
 
 test("health needs no token and publishes the route", async (t) => {
@@ -532,6 +536,46 @@ test("跑完不 dispose 会话句柄，会话才不会从 DSH 侧边栏消失", 
   // （会话唯一事实来源）摘掉，而 DSH 左侧边栏照着它列会话——一 dispose 会话就消失。
   assert.deepEqual(ctx.agentLoop.disposed, []);
   assert.equal(ctx.agentLoop.created.length, 1);
+});
+
+async function _finishOneRun(call, auth, taskId = "ho-1") {
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: process.cwd(), prompt: "do it", taskId, attempt: 1 }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${handle.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return handle;
+}
+
+test("停用插件不 dispose 留存句柄，任务会话不会从列表里消失", async (t) => {
+  const { call, auth, ctx, effects, effectNames } = await withPlugin(t, { finalText: "ok" });
+  await _finishOneRun(call, auth);
+  // 只触发 agents 那一条卸载清理：路由/引擎/webserver 都还要留着
+  const index = effectNames.indexOf("handoff-studio: agents");
+  assert.ok(index >= 0, "插件应当注册 agent 句柄的卸载清理");
+  await effects[index]();
+  // 关键：卸载不能 dispose。dispose() 会 detachSession()，把会话从 ctx.sessions
+  // 摘掉，而侧边栏就是照它列会话——这正是「一关插件会话就自动没了」的成因。
+  assert.deepEqual(ctx.agentLoop.disposed, []);
+});
+
+test("keepTaskSessions=false 时卸载仍释放留存句柄", async (t) => {
+  const { call, auth, ctx, effects, effectNames } = await withPlugin(t, {
+    finalText: "ok",
+    keepTaskSessions: false,
+  });
+  await _finishOneRun(call, auth);
+  const index = effectNames.indexOf("handoff-studio: agents");
+  await effects[index]();
+  // 用户明确表示不要保住这些会话时，才按老行为归还写句柄、摘掉注册
+  assert.equal(ctx.agentLoop.disposed.length, 1);
 });
 
 test("续跑复用仍在册的会话句柄，不再重复 resume", async (t) => {

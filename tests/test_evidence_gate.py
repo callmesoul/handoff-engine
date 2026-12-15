@@ -190,3 +190,109 @@ def test_exactly_one_valid_scenario_block_is_required_and_prose_cannot_fill_it()
     assert "格式错误" in ar.missing_evidence_reason(task)
     report["body"] = CAPTURED
     assert "需要一份完整" in ar.missing_evidence_reason(task)
+
+
+# -- expected 必须是可核对的标量 ---------------------------------------------
+#
+# 真实事故：任务把叙述句填进 evidence_scenarios[*].expected。schema 允许 400 字
+# 以内的字符串，所以任务写得进去；但验收时实测值要和 expected 等值比对，一句
+# 叙述永远不可能相等，于是每轮真实取证都被判「实测值与预期不符」，任务卡在
+# deployed 出不来。这里把判据前移到写入入口，并保证历史任务不受影响。
+
+from types import SimpleNamespace  # noqa: E402
+
+from handoff import cli, ids  # noqa: E402
+from handoff import schema as task_schema  # noqa: E402
+from handoff.config import Config  # noqa: E402
+from helpers import (  # noqa: E402
+    git,
+    make_bare_remote,
+    make_store_repo,
+    make_task,
+    repo_entry,
+    write_config,
+)
+
+
+def test_prose_expectation_is_rejected():
+    errors = task_schema.evidence_scenario_errors({"evidence_scenarios": {
+        "spot-submit": {"expected": "Host 新提交 Spot 后，独立在线会话收到消息；total +1。"},
+        "spot-auth": {"expected": 401},
+    }})
+    assert len(errors) == 1
+    assert "spot-submit" in errors[0]
+    assert "spot-auth" not in errors[0]
+
+
+def test_scalar_expectations_pass():
+    for value in (1, 0, 401, True, False, None, "approved", "text/event-stream"):
+        assert task_schema.evidence_scenario_errors(
+            {"evidence_scenarios": {"s": {"expected": value}}}
+        ) == []
+    assert task_schema.evidence_scenario_errors({}) == []
+    assert task_schema.evidence_scenario_errors(None) == []
+    # 没有 evidence_scenarios 的任务（不要求业务证据）照旧合法
+    assert task_schema.evidence_scenario_errors({"checks": []}) == []
+
+
+def _scenario_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "evidence test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "evidence-test@example.com")
+    work, _shared = make_store_repo(tmp_path)
+    frontend = make_bare_remote(tmp_path, "web", {"README.md": "# fake frontend\n"})
+    backend = make_bare_remote(tmp_path, "api", {"src/orders/Order.java": "class Order {}\n"})
+    write_config(
+        work,
+        repos=[repo_entry("org/api", "backend", backend), repo_entry("org/web", "frontend", frontend)],
+    )
+    config = Config.load(work)
+    draft = make_task(ids.task_id(), base_sha=git(backend, "rev-parse", "dev"))
+    return SimpleNamespace(work=work, frontend=frontend, backend=backend, config=config, draft=draft)
+
+
+def test_create_rejects_prose_expectation_before_writing(tmp_path, monkeypatch, capsys):
+    env = _scenario_env(tmp_path, monkeypatch)
+    env.draft["require_business_evidence"] = True
+    env.draft["acceptance"]["evidence_scenarios"] = {
+        "spot-submit": {"expected": "Host 新提交后另一会话收到消息；total 加一。"},
+    }
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(env.draft), encoding="utf-8")
+    code = cli.main([
+        "create", "--root", str(env.work), "--json", "--from-file", str(draft_path),
+        "--source-path", str(env.frontend), "--source-thread", "synthetic-evidence-session", "--no-push",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert any("spot-submit" in err for err in payload["errors"])
+
+
+def test_amend_rejects_prose_expectation(tmp_path, monkeypatch, capsys):
+    env = _scenario_env(tmp_path, monkeypatch)
+    env.draft["require_business_evidence"] = True
+    env.draft["acceptance"]["evidence_scenarios"] = {"spot-auth": {"expected": 401}}
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(env.draft), encoding="utf-8")
+    assert cli.main([
+        "create", "--root", str(env.work), "--json", "--from-file", str(draft_path),
+        "--source-path", str(env.frontend), "--source-thread", "synthetic-evidence-session", "--no-push",
+    ]) == 0
+    created = json.loads(capsys.readouterr().out)
+
+    amendment = {
+        "acceptance": {
+            "evidence_scenarios": {"spot-auth": {"expected": "未登录订阅返回 401；有权限会话返回 200。"}},
+        },
+    }
+    amend_path = tmp_path / "amend.json"
+    amend_path.write_text(json.dumps(amendment, ensure_ascii=False), encoding="utf-8")
+    code = cli.main([
+        "amend", created["id"], "--root", str(env.work), "--json",
+        "--from-file", str(amend_path), "--reason", "改回叙述式期望", "--no-push",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert any("spot-auth" in err for err in payload["errors"])
