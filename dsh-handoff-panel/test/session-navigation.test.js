@@ -38,7 +38,7 @@ function host(openSession, child, origin = hostOrigin) {
   return (data, messageOrigin = frameOrigin, source = child) => listeners.get('message')({data, origin: messageOrigin, source})
 }
 
-function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {executor: 'dsh', thread_id: 'session-exact'} } = {}) {
+function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {executor: 'dsh', thread_id: 'session-exact'}, now = Date.now } = {}) {
   const elements = new Map()
   const timers = new Map()
   const listeners = new Map()
@@ -57,7 +57,8 @@ function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {
   window.parent = embedded ? {postMessage: (data, origin) => posted.push({data, origin})} : window
   let timerId = 0
   const fetched = []
-  const context = createContext({ window, URL, URLSearchParams,
+  class PanelDate extends Date { static now() { return now() } }
+  const context = createContext({ window, URL, URLSearchParams, Date: PanelDate,
     document: { getElementById, addEventListener() {} },
     fetch: async (path) => {
       fetched.push(path)
@@ -70,8 +71,8 @@ function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {
   runInContext(script, context)
   return { getElementById, posted, fetched, timers, window,
     render(rows) { context.testRows = rows; runInContext('tasks = testRows; renderTasks()', context) },
-    renderDetail(task, events = []) {
-      context.testSelection = {id: task.id, task, events}
+    renderDetail(task, events = [], frontendAcceptedAt = null) {
+      context.testSelection = {id: task.id, task, events, frontendAcceptedAt}
       runInContext('selectedTask = testSelection; renderDrawer()', context)
     },
     async filter(status) {
@@ -103,7 +104,7 @@ test('only linked DSH rows show the button, and the exact session opens via the 
   assert.match(rows, /<td class="task-actions"><button[^>]*data-return-session="ho-1"[^>]*aria-label="返回会话：&lt;task&gt;">返回会话<\/button><\/td>/)
   assert.equal(rows.match(/<td class="task-actions"><span class="muted">—<\/span><\/td>/g).length, 2)
   page.render([])
-  assert.match(page.getElementById('task-rows').innerHTML, /colspan="9"/)
+  assert.match(page.getElementById('task-rows').innerHTML, /colspan="10"/)
 
   await page.click('ho-1')
   assert.ok(page.fetched.includes('/api/tasks/ho-1'))
@@ -237,4 +238,53 @@ test('frontend list, detail and events localize statuses without hiding pending 
   page.renderDetail({id: 'ho-3', status: 'deployed', result: {verification_outcome: 'awaiting_business_evidence'}})
   assert.equal(status.textContent, '自动检查通过，待补证据')
   assert.equal(status.title, '任务状态：已部署')
+})
+
+
+test('task duration keeps counting until frontend acceptance and then uses the recorded end time', () => {
+  const started = '2026-12-14T08:00:00Z'
+  const accepted = '2026-12-15T09:01:01Z'
+  let now = Date.parse('2026-12-16T08:12:34Z')
+  const page = frontend({now: () => now})
+  const tasks = [
+    {id: 'accepted', status: 'frontend_accepted', created_at: started, frontend_accepted_at: accepted, updated_at: '2026-12-16T08:10:00Z'},
+    {id: 'verified', status: 'verified', created_at: started, updated_at: accepted, frontend_accepted_at: accepted},
+    {id: 'missing', status: 'frontend_accepted', created_at: started, updated_at: accepted},
+    {id: 'skewed', status: 'frontend_accepted', created_at: started, frontend_accepted_at: '2026-12-13T08:00:00Z'},
+    {id: 'cancelled', status: 'cancelled', created_at: started},
+  ]
+  const durations = () => {
+    page.render(tasks)
+    return [...page.getElementById('task-rows').innerHTML.matchAll(/class="task-duration">([^<]*)</g)].map(match => match[1])
+  }
+  assert.deepEqual(durations(), ['1天 1小时 1分 1秒', '已等待 2天 12分 34秒', '—', '—', '已取消'])
+  now += 5000
+  assert.deepEqual(durations(), ['1天 1小时 1分 1秒', '已等待 2天 12分 39秒', '—', '—', '已取消'])
+
+  page.renderDetail(tasks[1], [], accepted)
+  const drawer = page.getElementById('drawer-body')
+  assert.match(drawer.innerHTML, /前端验收通过<\/span><span>未通过/)
+  assert.match(drawer.innerHTML, /当前用时<\/span><strong>已等待 2天 12分 39秒/)
+  page.renderDetail(tasks[2])
+  assert.match(drawer.innerHTML, /总用时<\/span><strong>—/)
+})
+
+test('task detail retains early status transitions and shows elapsed time from creation', () => {
+  const started = '2026-12-14T08:00:00Z'
+  const accepted = '2026-12-14T08:05:03Z'
+  const page = frontend()
+  page.renderDetail({id: 'accepted', status: 'frontend_accepted', created_at: started}, [
+    {type: 'task.created', to_status: 'open', occurred_at: started},
+    {type: 'task.claimed', to_status: 'claimed', occurred_at: '2026-12-14T08:00:15Z', summary: '<claimed>'},
+    {type: 'older-observation'},
+    ...Array.from({length: 50}, () => ({type: 'heartbeat'})),
+    {type: 'frontend.accepted', to_status: 'frontend_accepted', occurred_at: accepted},
+  ], accepted)
+  const drawer = page.getElementById('drawer-body').innerHTML
+  assert.match(drawer, /发起时间<\/span><span><time datetime="2026-12-14T08:00:00Z"/)
+  assert.match(drawer, /前端验收通过<\/span><span><time datetime="2026-12-14T08:05:03Z"/)
+  assert.match(drawer, /总用时<\/span><strong>5分 3秒/)
+  assert.match(drawer, /发起后 15秒 · &lt;claimed&gt;/)
+  assert.match(drawer, /发起后 5分 3秒/)
+  assert.doesNotMatch(drawer, /older-observation/)
 })

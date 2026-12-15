@@ -26,6 +26,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -719,11 +720,14 @@ class PanelService:
         store = self._store()
         task = store.peek(task_id)
         events = self._read_events(task_id)
-        return {
+        detail = {
             "task": task,
             "events": events,
             "frontend": self.frontend_sessions().get(task_id),
         }
+        if self.role == "frontend":
+            detail["frontend_accepted_at"] = self.frontend_accepted_at(task, events=events)
+        return detail
 
     def update_task_secrets(self, task_id: str, payload: dict) -> dict:
         """更新任务声明的前端本机密钥，并同步写入后端后做同值确认。
@@ -894,20 +898,44 @@ class PanelService:
         }
 
     def _read_events(self, task_id: str) -> list[dict]:
+        return list(self._iter_events(task_id))
+
+    def _iter_events(self, task_id: str, *, newest_first: bool = False) -> Iterator[dict]:
         directory = self.root / self.config.store.events_dir / task_id
-        events: list[dict] = []
         if directory.is_dir():
-            for path in sorted(directory.glob("*.json")):
+            for path in sorted(directory.glob("*.json"), reverse=newest_first):
                 # 与 store._scan 同理：跳过 _atomic_write 被硬杀时残留的 .tmp-*.json，
                 # 否则同一事件会重复读出。
                 if path.name.startswith("."):
                     continue
                 try:
                     with open(path, "r", encoding="utf-8") as fh:
-                        events.append(json.load(fh))
-                except (OSError, json.JSONDecodeError):
+                        event = json.load(fh)
+                except (OSError, ValueError):
                     continue
-        return events
+                if isinstance(event, dict):
+                    yield event
+
+    def frontend_accepted_at(self, task: dict, *, events: list[dict] | None = None) -> str | None:
+        """Use the acceptance transition, not updated_at (which can change later)."""
+        if task["status"] != "frontend_accepted":
+            return None
+        # 列表只检查当前页的已验收任务，找到对应事件就停；详情复用已读事件。
+        history = self._iter_events(task["id"], newest_first=True) if events is None else reversed(events)
+        for event in history:
+            timestamp = event.get("occurred_at")
+            revision = event.get("task_revision")
+            if (
+                event.get("task_id") == task["id"]
+                and event.get("to_status") == "frontend_accepted"
+                and event.get("attempt") == task["attempt"]
+                and type(revision) is int
+                and 1 <= revision <= task["revision"]
+                and isinstance(timestamp, str)
+                and timestamp
+            ):
+                return timestamp
+        return None
 
     def sessions(self, executor: str, *, task_id: str | None = None, limit: int = 50) -> list[dict]:
         if executor not in EXECUTORS:

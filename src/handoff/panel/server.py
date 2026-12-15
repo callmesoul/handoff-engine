@@ -108,6 +108,9 @@ class PanelServer:
                         # 前端会话登记表只查一次，整页共用
                         frontend = owner.service.frontend_sessions()
                         briefs = [_brief(t, frontend) for t in slice_]
+                        if owner.role == "frontend":
+                            for task, brief in zip(slice_, briefs):
+                                brief["frontend_accepted_at"] = owner.service.frontend_accepted_at(task)
                         # tasks 字段保留（老调用方/新建任务后仍按名字取）；分页元数据另给
                         self._send_json({
                             "count": total,

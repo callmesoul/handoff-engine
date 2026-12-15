@@ -1854,6 +1854,49 @@ def test_accept_api_marks_frontend_accepted(env, monkeypatch):
     assert kw["summary"] == "前端验收通过"
 
 
+def test_frontend_duration_uses_acceptance_event_not_last_update(frontend_env, env, monkeypatch):
+    store = env.store
+    task_id = env.task["id"]
+    accepted_at = "2026-11-05T09:30:04Z"
+    later = "2026-11-05T10:00:00Z"
+    sha = "b" * 40
+    monkeypatch.setattr("handoff.store.iso", lambda: "2026-11-05T09:00:00Z")
+
+    def seed_verified(task):
+        task["status"] = "verified"
+        task["attempt"] = 1
+        task["result"]["merge_sha"] = sha
+        task["deployment"].update(status="deployed", target_sha=sha, observed_sha=sha, updated_at="2026-11-05T09:00:00Z")
+
+    store.update(task_id, expected_revision=1, mutate=seed_verified, event_type="verification.completed", summary="verified")
+    url = f"{frontend_env.base_url}/api/tasks"
+    assert _get(url)["tasks"][0]["frontend_accepted_at"] is None
+
+    monkeypatch.setattr("handoff.store.iso", lambda: accepted_at)
+    status, body = _post(f"{url}/{task_id}/accept")
+    assert status == 200 and body["status"] == "frontend_accepted"
+    accepted = store.peek(task_id)
+    monkeypatch.setattr("handoff.store.iso", lambda: later)
+    updated = store.update(
+        task_id, expected_revision=accepted["revision"],
+        mutate=lambda task: task.update(title="updated after acceptance"),
+        event_type="audit.correction_recorded", summary="updated after acceptance",
+    )
+    brief = _get(url)["tasks"][0]
+    detail = _get(f"{url}/{task_id}")
+    assert brief["created_at"] == detail["task"]["created_at"] == env.task["created_at"]
+    assert brief["updated_at"] == detail["task"]["updated_at"] == later
+    assert brief["frontend_accepted_at"] == detail["frontend_accepted_at"] == accepted_at
+    assert "frontend_accepted_at" not in _get(f"{env.base_url}/api/tasks")["tasks"][0]
+
+    service = frontend_env.service
+    assert service.frontend_accepted_at({**updated, "attempt": 2}, events=detail["events"]) is None
+    assert service.frontend_accepted_at(updated, events=[]) is None
+    store.transition(task_id, "open", expected_revision=updated["revision"], summary="reopened")
+    assert _get(url)["tasks"][0]["frontend_accepted_at"] is None
+    assert _get(f"{url}/{task_id}")["frontend_accepted_at"] is None
+
+
 def test_frontend_cancel_api_rejects_non_failed_task(frontend_env, env, monkeypatch):
     fake = _FakeAdvanceStore(env.task)
     monkeypatch.setattr(frontend_env.service, "_store", lambda *, push=True: fake)

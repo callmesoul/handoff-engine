@@ -68,6 +68,7 @@
   tbody tr.selected { box-shadow: inset 3px 0 0 var(--accent); }
   tbody tr:last-child td { border-bottom: 0; }
   .task-title { min-width: 190px; overflow-wrap: anywhere; }
+  .task-duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .task-actions { position: sticky; right: 0; width: 1%; white-space: nowrap; box-shadow: -1px 0 var(--line); }
   td.task-actions { background: var(--panel); }
   tbody tr:hover .task-actions, tbody tr.selected .task-actions { background: var(--panel-2); }
@@ -192,11 +193,12 @@
           <th>后端仓库</th>
           <th>PR</th>
           <th>部署</th>
+          <th scope="col" title="从任务发起到前端验收通过；尚未通过时显示已等待多久">任务用时</th>
           <th>更新</th>
           <th scope="col" class="task-actions">操作</th>
         </tr>
       </thead>
-      <tbody id="task-rows"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+      <tbody id="task-rows"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
     </table>
   </div>
 
@@ -430,6 +432,35 @@ function timeAgo(value) {
   return `${Math.floor(seconds / 86400)}天前`;
 }
 
+const localTime = new Intl.DateTimeFormat("zh-CN", {dateStyle: "medium", timeStyle: "medium", hourCycle: "h23"});
+
+function renderTime(value) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "—";
+  const raw = escapeHtml(value);
+  return `<time datetime="${raw}" title="${raw}">${escapeHtml(localTime.format(timestamp))}</time>`;
+}
+
+function elapsedTime(start, end) {
+  let seconds = Math.floor((end - Date.parse(start)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const parts = [];
+  for (const [unit, size] of [["天", 86400], ["小时", 3600], ["分", 60], ["秒", 1]]) {
+    const count = Math.floor(seconds / size);
+    if (count) parts.push(`${count}${unit}`);
+    seconds %= size;
+  }
+  return parts.join(" ") || "0秒";
+}
+
+function taskDuration(task, acceptedAt, now = Date.now()) {
+  if (task.status === "cancelled") return "已取消";
+  const accepted = task.status === "frontend_accepted";
+  const elapsed = elapsedTime(task.created_at, accepted ? Date.parse(acceptedAt) : now);
+  if (elapsed === null) return "—";
+  return accepted ? elapsed : `已等待 ${elapsed}`;
+}
+
 let panelState = null;
 let tasks = [];
 let currentPage = 1;
@@ -648,7 +679,7 @@ async function refreshTasks(resetPage = false) {
     if (selectedTask) refreshDrawer(false);
   } catch (error) {
     if (requestId !== tasksRequest) return;
-    byId("task-rows").innerHTML = `<tr><td colspan="9" class="empty">加载失败：${escapeHtml(error.message)}</td></tr>`;
+    byId("task-rows").innerHTML = `<tr><td colspan="10" class="empty">加载失败：${escapeHtml(error.message)}</td></tr>`;
   }
 }
 
@@ -696,13 +727,14 @@ function renderTasks() {
   const terms = searchTerms();
   if (!tasks.length) {
     body.innerHTML = searchQuery
-      ? `<tr><td colspan="9" class="empty">没有匹配「${escapeHtml(searchQuery)}」的任务<br>
+      ? `<tr><td colspan="10" class="empty">没有匹配「${escapeHtml(searchQuery)}」的任务<br>
          <button id="empty-clear" type="button">清空搜索</button></td></tr>`
-      : '<tr><td colspan="9" class="empty">暂无任务</td></tr>';
+      : '<tr><td colspan="10" class="empty">暂无任务</td></tr>';
     const clearButton = byId("empty-clear");
     if (clearButton) clearButton.addEventListener("click", () => setSearch(""));
     return;
   }
+  const now = Date.now();
   body.innerHTML = tasks.map((task) => {
     const deployment = typeof task.deployment === "string"
       ? task.deployment
@@ -725,6 +757,7 @@ function renderTasks() {
       <td class="mono">${highlight(task.repo || "—", terms)}</td>
       <td>${pr}</td>
       <td>${highlight(deploymentStatusLabel(deployment), terms)}</td>
+      <td class="task-duration">${escapeHtml(taskDuration(task, task.frontend_accepted_at, now))}</td>
       <td class="muted">${escapeHtml(timeAgo(task.updated_at))}</td>
       <td class="task-actions">${sessionButton}</td>
     </tr>`;
@@ -796,7 +829,8 @@ async function refreshDrawer(explicit) {
     selectedTask = {
       id: taskId,
       task: data.task || data,
-      events: Array.isArray(data.events) ? data.events : []
+      events: Array.isArray(data.events) ? data.events : [],
+      frontendAcceptedAt: data.frontend_accepted_at
     };
     renderDrawer();
   } catch (error) {
@@ -824,6 +858,7 @@ function renderDrawer() {
   const deployment = task.deployment || {};
   const acceptance = task.acceptance || {};
   const scope = task.scope || {};
+  const acceptedAt = task.status === "frontend_accepted" ? selectedTask.frontendAcceptedAt : null;
   const canDeliver = deliverableStatuses.includes(task.status);
   const canAccept = task.status === "verified";
   const canCancel = task.status === "failed";
@@ -836,6 +871,11 @@ function renderDrawer() {
   status.title = awaitingEvidence ? `任务状态：${taskStatusLabel(task.status)}` : "";
 
   const sections = [];
+  sections.push(`<section class="section"><h3>任务用时</h3><div class="kv">
+    <span class="key">发起时间</span><span>${renderTime(task.created_at)}</span>
+    <span class="key">前端验收通过</span><span>${task.status === "frontend_accepted" ? renderTime(acceptedAt) : "未通过"}</span>
+    <span class="key">${task.status === "frontend_accepted" ? "总用时" : "当前用时"}</span><strong>${escapeHtml(taskDuration(task, acceptedAt))}</strong>
+  </div></section>`);
   sections.push(`<section class="section"><h3>概况</h3><div class="kv">
     <span class="key">任务</span><span class="mono">${escapeHtml(task.id || selectedTask.id)}</span>
     <span class="key">来源项目</span><span class="mono">${escapeHtml(source.repo || "—")}${source.commit_sha ? ` @ ${escapeHtml(shortSha(source.commit_sha))}` : ""}</span>
@@ -905,15 +945,18 @@ ${escapeHtml(acceptance.report)}</div>` : "";
     sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div>${notes.length ? `<div class="action-note">${notes.join("；")}。</div>` : ""}</section>`);
   }
 
-  const timeline = selectedTask.events.slice(-50).map((event) => {
+  const events = selectedTask.events;
+  const timeline = events.filter((event, index) => event.to_status || index >= events.length - 50).map((event) => {
     const eventStatusCode = event.to_status ?? event.status;
     const eventStatus = eventStatusCode
       ? ` <span class="chip ${statusClass(eventStatusCode)}">${escapeHtml(taskStatusLabel(eventStatusCode))}</span>`
       : "";
-    const meta = [event.occurred_at || event.at || event.created_at, event.summary].filter(Boolean).join(" · ");
-    return `<div class="event"><div>${escapeHtml(event.type || "event")}${eventStatus}</div><div class="event-meta">${escapeHtml(meta)}</div></div>`;
+    const timestamp = event.occurred_at || event.at || event.created_at;
+    const elapsed = eventStatusCode ? elapsedTime(task.created_at, Date.parse(timestamp)) : null;
+    const meta = [renderTime(timestamp), elapsed && `发起后 ${elapsed}`, escapeHtml(event.summary || "")].filter(Boolean).join(" · ");
+    return `<div class="event"><div>${escapeHtml(event.type || "event")}${eventStatus}</div><div class="event-meta">${meta}</div></div>`;
   }).join("");
-  sections.push(`<section class="section"><h3>事件时间线（最近 50 条）</h3><div class="timeline">${timeline || '<div class="muted">暂无事件</div>'}</div></section>`);
+  sections.push(`<section class="section"><h3>事件时间线（全部状态变更及最近 50 条事件）</h3><div class="timeline">${timeline || '<div class="muted">暂无事件</div>'}</div></section>`);
 
   byId("drawer-body").innerHTML = sections.join("");
   const deliverButton = byId("deliver-button");
