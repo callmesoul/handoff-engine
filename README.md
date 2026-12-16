@@ -77,7 +77,7 @@ handoffctl --root "$HANDOFF_ROOT" validate
 
 ## 基本流程
 
-[任务草稿示例](doc/task-draft.example.json)中的仓库、分支和角色均为示例；发单前换成项目已登记的仓库、分支及实际负责人。
+[交接任务编写指南](doc/WRITING-HANDOFF-TASKS.md)包含门禁配置、Add Place 场景和原单补证模板。[任务草稿示例](doc/task-draft.example.json)中的仓库、分支和角色均为示例；发单前换成项目已登记的仓库、分支及实际负责人。
 
 ```bash
 # 创建任务

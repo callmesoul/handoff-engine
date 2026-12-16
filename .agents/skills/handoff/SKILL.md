@@ -62,7 +62,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 ## 拆解交接要求
 
 1. **requirement**：字段级。接口、方法、请求、响应、边界。不是复述用户的话；必须自包含，不能要求后端工作目录存在前端文档。
-2. **acceptance.checks**：只能从这四类里选，写不出就当需求没想清楚：
+2. **acceptance.checks**：能自动验证的必验项在发单前写入实际配置；需求正文不会自动生成门禁。只支持这四类：
    - `http`：`method` / `url`（`{base_url}` 开头）/ `expect_status` / `expect_jsonpath`
    - `openapi_diff`：`expected_path` + `actual_url`
    - `repo_script`：`repo` + `name`（必须已在 `config/checks.yaml` 登记）
@@ -109,7 +109,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 
 ## 怎么写出去
 
-1. 把草稿写到临时文件（格式参照 `doc/task-draft.example.json`）。
+1. 把草稿写到临时文件（[格式示例](../../../doc/task-draft.example.json)）。需要阻断检查或逐场景证据校验时，用下列 CLI 结构化建单；Studio 新建任务会将 `acceptance.checks` 初始化为空。发单模板见[交接任务编写指南](../../../doc/WRITING-HANDOFF-TASKS.md)。
 2. 调 CLI：
 
 ```bash
@@ -120,7 +120,7 @@ $CTL create \
   --attachment <截图或日志>
 ```
 
-3. 只报告 CLI 的输出：任务 ID、store commit、通知状态、下一步命令。
+3. 用 `$CTL show <id> --json` 核对实际门禁。根据 CLI 输出报告任务 ID、store commit、通知状态和下一步命令。
 
 `create` 必须登记原前端会话：Codex 会话自动使用 `CODEX_THREAD_ID`，DSH 会话使用 `DSH_SESSION_ID`（`session-<uuid>`），并按 id 形状推断执行器类型，`--source-path` 作为续接工作区。普通终端没有上述环境变量时必须显式传 `--source-thread`（必要时再传 `--source-executor`）。不要把会话 id 写进草稿或任务正文。缺少会话或登记失败时任务不会写入 Git；成功创建时 `frontend_session.status` 必须是 `registered`。`--no-session-register` 已禁用，不得使用。
 
@@ -160,7 +160,7 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 - 想知道后端 Codex 会话在哪：`$CTL session <id>`，里面有 thread id、worktree、`codex resume` 命令。
 - 想把一句话推回某个还在运行的 Codex 会话：`$CTL notify --thread <id> --message "..."`（需要同一台机器的 app-server）。`notify` 只支持 Codex；DSH 会话的回推走 `dsh-handoff-bridge` 插件，由 `frontend-listener` 自动完成，没有手敲命令。桥接地址由插件自己公布到 `$DSH_HOME/handoff-bridge.json`，**不要手写 `notifications.dsh_bridge_url`**——DSH 端口每次重启都变，写死会失效。回推不工作时先跑 `$CTL doctor --role frontend`，看 `dsh:bridge` / `dsh:bridge-token` / `dsh:bridge-live` 三条。
 
-验收标准本身写错时，只允许对 `failure.stage=verification` 的任务使用 `amend`。修订文件必须给出完整 `acceptance`，requirement 文案变化用精确的 `requirement_replacements`，附带契约变化用 `--contract`；随后调用 `reverify`，它保留 merge SHA 和 attempt，不会重新运行 Codex 实现。
+验收标准本身写错时，可对 `deployed` 或 `failed` 且 `failure.stage=verification` 的任务使用 `amend`。修订文件必须给出完整 `acceptance`，requirement 文案变化用精确的 `requirement_replacements`，附带契约变化用 `--contract`；它不能补开顶层 `require_business_evidence` 或新增/修改共享报告要求。随后调用 `reverify`，它保留 merge SHA 和 attempt，不会重新运行实现。
 
 ## 不要
 
