@@ -14,7 +14,7 @@ from handoff import ids
 from handoff.codex_runner import build_prompt
 from handoff.config import Config
 from handoff.deploy import wait_for_deployment
-from handoff.errors import TransportError
+from handoff.errors import ConfigError, TransportError
 from handoff.http_client import HttpClient
 from handoff.secrets import redact_task_secrets, write_task_secret
 from handoff.store import TaskStore
@@ -120,6 +120,46 @@ def build(tmp_path, checks_doc=None, acceptance_checks=None, contract=None, loca
         path.write_text(yaml.safe_dump(contract), encoding="utf-8")
     store.create(task)
     return work, config, store, task
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_go_build_cache_does_not_skip_registered_checks(tmp_path, monkeypatch, enabled):
+    cache = tmp_path / "go-build"
+    api = tmp_path / "api-work"
+    expectation = str(cache) if enabled else None
+    probe = (
+        "import os; from pathlib import Path; "
+        f"assert os.environ.get('GOCACHE') == {expectation!r}; "
+        f"assert os.environ.get('GOFLAGS') == {'-count=1' if enabled else None!r}; "
+        "assert 'PRIVATE_UNRELATED_TOKEN' not in os.environ; "
+        "with_file = Path('runs'); "
+        "with_file.write_text((with_file.read_text() if with_file.exists() else '') + 'x')"
+    )
+    monkeypatch.setenv("GOCACHE", "inherited-cache-must-not-leak")
+    monkeypatch.setenv("GOFLAGS", "inherited-flags-must-not-leak")
+    monkeypatch.setenv("PRIVATE_UNRELATED_TOKEN", "must-not-leak")
+    check = {"id": "probe", "type": "test_suite", "repo": "org/api", "name": "probe"}
+    work, config, _store, task = build(
+        tmp_path,
+        checks_doc={
+            "test_suites": {"probe": {"repo": "org/api", "argv": [sys.executable, "-c", probe]}},
+            "verifier": {"repo_paths": {"org/api": str(api)}},
+        },
+        acceptance_checks=[check],
+        local_doc={"go_build_cache_dirs": {"org/api": str(cache)}} if enabled else None,
+    )
+    verifier = Verifier(work, config)
+    for sha in ("a" * 40, "b" * 40):
+        result = verifier.run(task, observed_sha=sha)[0]
+        assert result.status == "passed", result.output
+        assert result.observed_sha == sha
+    assert (api / "runs").read_text() == "xx"
+
+
+@pytest.mark.parametrize("value", [[], {"unknown/api": "."}, {"org/api": "relative"}])
+def test_go_build_cache_rejects_invalid_local_config(tmp_path, value):
+    with pytest.raises(ConfigError, match="go_build_cache_dirs"):
+        build(tmp_path, local_doc={"go_build_cache_dirs": value})
 
 
 def test_jsonpath_get():

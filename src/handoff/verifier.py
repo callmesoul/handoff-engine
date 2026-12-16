@@ -283,6 +283,10 @@ class Verifier:
             task_id=task["id"],
             materialize=True,
         )
+        cache_dir = self.config.checks.verifier.go_build_cache_dirs.get(spec.repo)
+        if cache_dir:
+            # Reuse Go compilation artifacts, not successful test results from earlier checks.
+            required_env.update(GOCACHE=cache_dir, GOFLAGS="-count=1")
         result = run(
             argv,
             cwd=workdir / spec.cwd,

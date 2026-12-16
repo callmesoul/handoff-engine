@@ -119,6 +119,7 @@ _RESERVED_SECRET_ENVS = {
     "PATH", "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
     "BASH_ENV", "ENV", "SHELLOPTS", "COMSPEC", "PATHEXT", "GIT_CONFIG",
     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "HANDOFF_NOTIFY_SECRET",
+    "GOCACHE", "GOFLAGS",
 }
 _RESERVED_SECRET_ENV_PREFIXES = ("DYLD_", "GIT_CONFIG_")
 
@@ -453,6 +454,7 @@ class VerifierConfig:
     max_parallel: int = 1
     deny_cidrs: tuple[str, ...] = ()
     repo_paths: dict[str, str] = field(default_factory=dict)
+    go_build_cache_dirs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -655,7 +657,7 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
     """把 config/local.yaml 合并进来。只认下面几个键，拼错就报错。"""
     known = {
         "repo_paths", "repositories", "environments", "codex", "zcode", "panel", "admin",
-        "gate", "notifications", "secrets", "worktree_configs",
+        "gate", "notifications", "secrets", "worktree_configs", "go_build_cache_dirs",
     }
     unknown = set(local) - known
     if unknown:
@@ -758,6 +760,19 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
                 raise ConfigError(f"config/local.yaml: repo_paths 里的 {repo_id!r} 未注册")
             paths[str(repo_id)] = str(path)
         checks = replace(checks, verifier=replace(checks.verifier, repo_paths=paths))
+
+    if "go_build_cache_dirs" in local:
+        raw_cache_dirs = local["go_build_cache_dirs"]
+        if not isinstance(raw_cache_dirs, dict):
+            raise ConfigError("config/local.yaml: go_build_cache_dirs 必须是按仓库分组的映射")
+        cache_dirs = {}
+        for repo_id, path in raw_cache_dirs.items():
+            if repo_id not in repos:
+                raise ConfigError(f"config/local.yaml: go_build_cache_dirs 里的 {repo_id!r} 未注册")
+            if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute():
+                raise ConfigError(f"config/local.yaml: go_build_cache_dirs.{repo_id} 必须是本机绝对路径")
+            cache_dirs[repo_id] = path
+        checks = replace(checks, verifier=replace(checks.verifier, go_build_cache_dirs=cache_dirs))
 
     if local.get("codex"):
         codex = replace(codex, **local["codex"])

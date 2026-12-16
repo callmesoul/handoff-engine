@@ -222,6 +222,9 @@ codex:
 ```yaml
 repo_paths:
   your-org/api: C:/handoff/api        # 本机只读副本，验收时跑 repo_script / test_suite
+# 可选：为登记的 Go 验收脚本/套件复用本机构建缓存
+go_build_cache_dirs:
+  your-org/api: C:/handoff/cache/go-build-api
 codex:
   binary: C:/Users/you/AppData/Roaming/npm/codex.cmd
 
@@ -233,6 +236,8 @@ notifications:
   inbox_database: .handoff-run/notify/inbox.sqlite3
   outbox_database: .handoff-run/notify/outbox.sqlite3  # 回推 verified/failed 失败时持久重试
 ```
+
+`go_build_cache_dirs` 仅由本机管理员配置。使用验收进程可写、其他不受信任用户不可写的本机绝对路径；不同信任域不要共用缓存。登记脚本和套件仍逐次执行：验收器注入 `GOCACHE` 和 `GOFLAGS=-count=1`，复用 Go 编译产物，不复用测试通过结果。维护者应确保脚本不要覆盖该标志，并在有外部状态的测试入口显式使用 `go test -count=1`。HTTP、OpenAPI、部署版本检查和证据核验不缓存。容器内的 Go 命令不会自动继承宿主缓存；若需要复用，由已登记脚本显式配置容器内 `GOCACHE` 和可信的持久卷。
 
 两端设置同一个至少 32 字节的随机密钥。Windows 当前用户可用 `setx HANDOFF_NOTIFY_SECRET "<random-secret>"`，设置后重新登录，让计划任务继承新环境。真实密钥禁止提交。
 

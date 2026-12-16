@@ -48,6 +48,8 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 
 取证优先安排给前端：已获授权且能从页面、用户流程或公开业务接口验证的，由前端优先实现用例或脚本、执行实测并提供脱敏证据。只有依赖后端内部状态、独有权限或工具的证据才交给后端。混合场景按证据项拆分，不让后端重复前端能做的检查。把分工写入 `requirement`，把各方应提供的证据写入 `acceptance.report`；交付报告应把尚待前端实测的场景标为未验证，不得代报通过。
 
+发单时逐项明确验收场景、执行方和最小证据。同一个断言能由结构化检查充分覆盖时，不再要求人工重跑或另附截图、长报告；只有必须在目标环境实测且自动检查不能充分证明的场景，才要求独立业务证据。不要因此删掉契约已经明确要求的证据或人工判断。
+
 ### 创建前的验收环境预检
 
 在写草稿和调用 `$CTL create` 之前，先从需求、契约及 `acceptance.checks` 用到的已登记脚本中盘点验收依赖的环境变量和凭据，例如 `SAAS_TEST_SESSION_COOKIE`：
@@ -151,7 +153,8 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 
 ## 后端跑完之后
 
-- 若 `deliver` 返回 `awaiting_business_evidence`，按建单时的分工和授权，优先由前端完成可执行的 dev 联调并提供脱敏结果；后端只补其独有证据。目标侧按 [deliver 指引](../deliver/SKILL.md) 汇总提交本轮证据，无需重复前端已验证的场景。不要把仍为 `deployed` 的任务当作 `verified`，也不要先执行 `accept`。
+- 提交、部署与补证分开。若 `deliver` 返回 `awaiting_business_evidence`，保留原任务 ID 和当前 attempt，记录待补场景、执行方、环境与观测 SHA 后结束本轮实现工作。**只缺证据不取消、不重发、不启动新的实现 attempt**。按 [deliver 指引](../deliver/SKILL.md) 在已部署环境只补缺项，目标侧汇总提交；符合本轮版本与契约的场景不重复验证。不要把仍为 `deployed` 的任务当作 `verified`，也不要先执行 `accept`。
+- 共享 dev 由部署负责人协调短验收窗口：数据、权限和执行人就绪后再约定窗口，窗口内不安排其他会改变 dev 版本的部署。代码实现可并行，不为待人、待数据或待权限占住环境。没有协调好的窗口时，报告待安排，不自行锁环境或新增任务字段。
 - 配置了双向通知时，任务进入 `verified` 或 `failed` 后，前端 `frontend-listener` 会把消息排回创建任务的原会话。收到该消息后必须先 `$CTL show <id> --json` 拉取并核对通知里的 revision/store commit；`verified` 后按契约完成剩余联调和前端验收，`failed` 则报告 failure/checks，不得当作可验收交付。前端验收负责人确认通过后执行 `$CTL accept <id> --reason '前端验收通过'`，把任务标记为 `frontend_accepted`（前端已验收）终态。
 - 没有自动登记或要纠正映射时，用 `$CTL register-session <id> --thread <thread-id> --workspace <前端仓>`；DSH 会话再加 `--executor dsh`（通常能从 `session-` 前缀自动推断）；不要直接改 SQLite。
 - 想知道后端 Codex 会话在哪：`$CTL session <id>`，里面有 thread id、worktree、`codex resume` 命令。
