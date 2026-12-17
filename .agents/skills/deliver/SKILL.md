@@ -46,12 +46,12 @@ $CTL deliver <id> --json
 - `environment_drift`：说明当前环境无法证明包含目标版本，验收已延期且任务未判失败。
 - `not_ready`：只报当前状态，继续等。
 
-### 原单增量补证
+### 原单补证：人工只补缺项，自动检查仍会重跑
 
 1. 用 `$CTL show <id> --json` 和 `$CTL report <id>` 核对状态、证据门禁、attempt、环境、观测 SHA 和已有证据；已有明确的 `evidence_gap` 时，不为重复确认而先跑一遍 `deliver`。列出缺项及执行方；仅复用同 attempt、同环境、同观测 SHA、契约及所依赖的数据、配置和权限仍适用的证据；无法确认则重测受影响项。同一场景不让前后端各跑一遍。引擎生成的检查摘要、旧轮次报告和来源未知的历史报告不能充当所需业务证据。
 2. 只在已授权的目标环境做缺项实测。前端能执行的场景由前端实测，后端只补独有证据；优先复用已登记的验证脚本及准备好的环境。补证会话不打开后端实现 worktree，不重新构建、提交、建 PR 或部署；如果 `evidence_gap` 指向实测不符，记录真实结果并交由对应负责人排查缺陷或核对契约，不当成缺证据催补，也不把补证变成实现任务。
 3. 共享 dev 先确认数据、权限和人员就绪，再与部署负责人约定一个短窗口，覆盖采证和最终验收；窗口内其他部署排队。采证前后核对观测 SHA。稳定的新版本若经 CLI 确认包含目标，不要求回滚到目标 SHA；若采证中换版或无法证明版本包含目标，停止并报告，保留各证据的实际版本，不拼接跨版本结果。待环境稳定后只补当前版本缺失或已失效的证据。缺前置条件则记录缺项、负责人和恢复条件，结束本轮，不持续轮询或占窗口。
-4. `submit-evidence` 会替换整份共享报告正文，不合并。将有效旧证据和新证据汇成一份脱敏报告，注明本轮 attempt、环境、观测 SHA 和实测值。配置了 `acceptance.evidence_scenarios` 时，正文须含一个 `handoff-evidence` 围栏（见[格式示例](../../../doc/WRITING-HANDOFF-TASKS.md#逐场景证据的最小格式)）。必验缺项补齐后，仅在任务已开启证据门禁且仍为 `deployed` 时，由目标侧执行 `$CTL submit-evidence <id> --attempt <N> --from-file <redacted.md>`（`<N>` 是最新 `show` 返回的当前 attempt，至少为 1），然后执行 `$CTL deliver <id> --json`，由 CLI 重跑规定检查并判断状态。提交本身不推进状态；不要再手工重复跑同一套结构化检查。
+4. `submit-evidence` 会替换整份共享报告正文，不合并；结构化报告只能对应一个观测 SHA，旧版实测值不能混进新版必验结果。将有效旧证据和新证据汇成一份脱敏报告，注明本轮 attempt、环境、观测 SHA 和实测值。配置了 `acceptance.evidence_scenarios` 时，正文须含一个 `handoff-evidence` 围栏（见[格式示例](../../../doc/WRITING-HANDOFF-TASKS.md#逐场景证据的最小格式)）。必验缺项补齐后，仅在任务已开启证据门禁且仍为 `deployed` 时，由目标侧执行 `$CTL submit-evidence <id> --attempt <N> --from-file <redacted.md>`（`<N>` 是最新 `show` 返回的当前 attempt，至少为 1），然后执行 `$CTL deliver <id> --json`，由 CLI 重跑规定检查并判断状态。提交本身不推进状态；不要再手工重复跑同一套结构化检查。
 
 ### 提交信息脱敏（git commit）
 

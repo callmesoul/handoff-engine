@@ -68,7 +68,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
    - `repo_script`：`repo` + `name`（必须已在 `config/checks.yaml` 登记）
    - `test_suite`：`repo` + `name`（同上）
 
-   可自动化的业务回归应由项目维护者在业务仓落实并审核，在交接仓 `config/checks.yaml` 的 `repo_scripts` 或 `test_suites` 中登记，任务在 `acceptance.checks` 按对应类型和 `repo` / `name` 引用并显式设 `severity: "blocking"`。不要写任意 shell 或虚构登记项；调查任务不必凑检查项，`/version` 不是业务证据。
+   可自动化的业务回归应由项目维护者在业务仓落实并审核，在交接仓 `config/checks.yaml` 的 `repo_scripts` 或 `test_suites` 中登记，任务在 `acceptance.checks` 按对应类型和 `repo` / `name` 引用并显式设 `severity: "blocking"`。不要写任意 shell 或虚构登记项；调查任务不必凑检查项，`/version` 不是业务证据。发单后核对实际门禁：Studio 「新建任务」初始化为空检查列表，正文里的场景 ID 不会变成检查。没有业务检查或证据门禁时，版本对齐后的 `verified` 不代表业务已验收。同一断言不要同时写进自动检查和业务证据门禁。
 3. **`require_business_evidence` / `acceptance.report`**：确需业务实测证据才能关闭结构化验收时，在草稿顶层显式写 `"require_business_evidence": true`（可选布尔值，缺省为 `false`），并在 `acceptance.report` 写明场景、预期、应提交的脱敏证据和未覆盖项。报告应注明本轮 attempt、验收环境及观测版本。需要机器逐项核对时，可在 `acceptance.evidence_scenarios` 按场景 ID 独立约定标量 `expected`，可选场景写 `required: false`；在报告正文的 `handoff-evidence` 围栏中提交 `observed_sha` 与 `scenarios`（ID 到实测值的映射）；不要只留在业务私有仓，也不要把凭据、签名 URL、原始日志或个人数据放进交接仓。用 `$CTL report <id>` 阅读。自动检查通过但证据待补时，结果为 `awaiting_business_evidence`、状态仍为 `deployed`；按 [deliver 指引](../deliver/SKILL.md) 补证并重跑，不要报验收已通过。
 4. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
 5. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。
@@ -153,7 +153,7 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 
 ## 后端跑完之后
 
-- 提交、部署与补证分开。若 `deliver` 返回 `awaiting_business_evidence`，保留原任务 ID 和当前 attempt，记录待补场景、执行方、环境与观测 SHA 后结束本轮实现工作。**只缺证据不取消、不重发、不启动新的实现 attempt**。按 [deliver 指引](../deliver/SKILL.md) 在已部署环境只补缺项，目标侧汇总提交；符合本轮版本与契约的场景不重复验证。不要把仍为 `deployed` 的任务当作 `verified`，也不要先执行 `accept`。
+- 提交、部署与补证分开。若 `deliver` 返回 `awaiting_business_evidence`，保留原任务 ID 和当前 attempt，区分待补场景和实测不符。**只缺证据不取消、不重发、不启动新的实现 attempt**。按 [deliver 指引](../deliver/SKILL.md) 在已部署环境人工只补缺失或失效的证据，提交时保留有效结果，最终 `deliver` 仍会重跑自动检查。实测不符交对应负责人排查，不当作缺证据催补。不要把仍为 `deployed` 的任务当作 `verified`，也不要先执行 `accept`。
 - 共享 dev 由部署负责人协调短验收窗口：数据、权限和执行人就绪后再约定窗口，窗口内不安排其他会改变 dev 版本的部署。代码实现可并行，不为待人、待数据或待权限占住环境。没有协调好的窗口时，报告待安排，不自行锁环境或新增任务字段。
 - 配置了双向通知时，任务进入 `verified` 或 `failed` 后，前端 `frontend-listener` 会把消息排回创建任务的原会话。收到该消息后必须先 `$CTL show <id> --json` 拉取并核对通知里的 revision/store commit；`verified` 后按契约完成剩余联调和前端验收，`failed` 则报告 failure/checks，不得当作可验收交付。前端验收负责人确认通过后执行 `$CTL accept <id> --reason '前端验收通过'`，把任务标记为 `frontend_accepted`（前端已验收）终态。
 - 没有自动登记或要纠正映射时，用 `$CTL register-session <id> --thread <thread-id> --workspace <前端仓>`；DSH 会话再加 `--executor dsh`（通常能从 `session-` 前缀自动推断）；不要直接改 SQLite。
