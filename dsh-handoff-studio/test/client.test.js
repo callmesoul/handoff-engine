@@ -656,18 +656,53 @@ test("the auto-config modal exposes model, thinking depth and isolation mode", (
 test("the auto-config modal keeps a saved model selected instead of falling back to config", () => {
   const html = renderTestComponent("AutoConfigModal", {
     options: OPTIONS,
-    // 已保存过 model/effort：打开弹窗时应带回这两个值，而不是重置成「跟随配置」。
-    auto: { executor: "dsh", model: "deepseek-v4.1-flash", effort: "high" },
+    // 已保存过 model/provider/effort：打开弹窗时应带回这组值，而不是重置成「跟随配置」。
+    auto: { executor: "dsh", model: "deepseek-v4.1-flash", provider: "workbuddy", effort: "high" },
     mode: "auto",
     onClose() {},
     onDone() {},
   });
 
   assert.ok(
-    html.includes('value="deepseek-v4.1-flash"'),
-    "saved model must be preselected in the picker",
+    html.includes('value="workbuddy/deepseek-v4.1-flash"'),
+    "saved model must be preselected in the picker, carrying its provider",
   );
   assert.ok(html.includes('value="high"'), "saved effort must be preselected in the picker");
+});
+
+test("same-name models stay distinct routes in the auto-config picker", () => {
+  // 真机 bug：deepseek-v4.1-flash 同时挂在 trae 和 workbuddy 下。自动配置的
+  // 模型下拉用裸 model id 作 value，两个 option 的 value 一模一样，受控
+  // select 会把选中项解析回第一条（trae）——用户点 workbuddy 的 deepseek，
+  // 选中项却总是跳回 trae 的 deepseek。value 必须带上 provider 才分得开。
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "medium", "high"],
+        models: [
+          { id: "deepseek-v4.1-flash", name: "Flash", provider: "trae", provider_name: "Trae", reasoning: { efforts: [{ id: "low" }, { id: "high" }, { id: "xhigh" }] } },
+          { id: "deepseek-v4.1-flash", name: "Flash", provider: "workbuddy", provider_name: "WorkBuddy", reasoning: { efforts: [{ id: "low" }, { id: "high" }, { id: "max" }] } },
+        ],
+      },
+    ],
+  };
+  const html = renderTestComponent("AutoConfigModal", {
+    options,
+    // 已保存的是 workbuddy 那条路由、档位 max（trae 那条没有 max）
+    auto: { executor: "dsh", model: "deepseek-v4.1-flash", provider: "workbuddy", effort: "max" },
+    mode: "auto",
+    onClose() {},
+    onDone() {},
+  });
+
+  // 两条路由各自有自己的 option value，不再是一对无法区分的重复值
+  assert.ok(html.includes('value="trae/deepseek-v4.1-flash"'), "trae 路由必须有独立的 option value");
+  assert.ok(html.includes('value="workbuddy/deepseek-v4.1-flash"'), "workbuddy 路由必须有独立的 option value");
+  // 档位候选来自 (workbuddy, flash) 这一行：max 在、trae 独有的 xhigh 不在
+  assert.ok(html.includes('value="max"'), "effort candidates must come from the saved route");
+  assert.ok(!html.includes('value="xhigh"'), "the other route's efforts must not leak in");
 });
 
 test("the auto-config model survives a not-yet-loaded catalog", () => {
@@ -726,9 +761,11 @@ test("the auto-config modal offers a saved fallback-model chain in order", () =>
   });
 
   assert.ok(html.includes("后备模型"), "auto config must offer the fallback chain editor");
-  // 两条都在，且顺序按保存的顺序（1 在 2 前面）
-  const first = html.indexOf("trae/deepseek-v4.1-flash");
-  const second = html.indexOf("workbuddy/deepseek-v4.1-flash");
+  // 两条都在，且顺序按保存的顺序（1 在 2 前面）。只在后备模型区里找：主模型
+  // 下拉的 option 也用 provider/model 作 value，全文搜索会撞上它、把顺序判反。
+  const fallbackArea = html.slice(html.indexOf("后备模型"));
+  const first = fallbackArea.indexOf('value="trae/deepseek-v4.1-flash"');
+  const second = fallbackArea.indexOf('value="workbuddy/deepseek-v4.1-flash"');
   assert.ok(first >= 0 && second >= 0, "both saved candidates must be rendered");
   assert.ok(first < second, "the saved order must be preserved");
   // 已保存的档位必须原样选中，而不是被重置成「默认思考」
@@ -1387,4 +1424,283 @@ test("the workbench can switch which running task the banner follows", () => {
     /watchedTaskId[\s\S]{0,200}?log_total/,
     "自动滚动必须依赖钉住那单的 log_total",
   );
+});
+
+// -- 任务 ID 搜索 -------------------------------------------------------------
+
+test("the toolbar offers task id search wired to the engine query", async () => {
+  globalThis.fetch = fakeFetch(payloadFor);
+  const mod = loadModule();
+  const captured = [];
+  mod.apply({
+    slots: {
+      inject: (key, install) => install(),
+      register: (options, component) => {
+        captured.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const Panel = captured.find((row) => row.options.name === "main").component;
+  const html = renderToStaticMarkup(React.createElement(Panel, {}));
+  assert.match(html, /搜索任务 ID \/ 标题/, "the search box must be visible in the toolbar");
+
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  // 搜索词原样透传给引擎 `/api/tasks?q=…`，空输入不带参数
+  assert.ok(
+    source.includes('if (search && search.trim()) query += "&q=" + q(search.trim());'),
+    "the search term must be sent as the q parameter",
+  );
+  assert.ok(
+    source.includes('setSearch(event.target.value);\n              setPage(1);'),
+    "typing a search must jump back to the first page",
+  );
+});
+
+// -- 返回对应会话 -------------------------------------------------------------
+
+test("latestDshSession prefers the newest session row and ignores run handles", () => {
+  const { latestDshSession } = loadModule().__test;
+  // 列表 attempt 倒序，第一条 session-… 就是最新一轮真正用过的会话
+  assert.equal(
+    latestDshSession(
+      [{ id: "run-1", source: "task" }, { id: "session-bbb", attempt: 2 }, { id: "session-aaa", attempt: 1 }],
+      "session-ccc",
+    ),
+    "session-bbb",
+  );
+  // 列表还没有（fetch 未回 / 无记录）→ 退回 result.executor_session_id
+  assert.equal(latestDshSession([{ id: "run-1" }], "session-ccc"), "session-ccc");
+  assert.equal(latestDshSession(null, "session-ccc"), "session-ccc");
+  // run-… 是本轮 run 的句柄不是会话 id，两处都拿不出会话 id 时必须是 null
+  assert.equal(latestDshSession([], "run-2"), null);
+  assert.equal(latestDshSession(null, null), null);
+});
+
+test("the drawer can jump to the task's latest DSH session", () => {
+  const mod = loadModule();
+  const opened = [];
+  const detail = {
+    task: {
+      ...TASK,
+      requirement: "写一个接口",
+      target: { repo: "example/api", base_ref: "develop" },
+      result: { executor: "dsh", executor_session_id: "session-abc" },
+      acceptance: { environment: "dev", checks: [] },
+      claim: null,
+      deployment: { status: "ok" },
+    },
+    events: [],
+  };
+  let element = null;
+  function Capture() {
+    element = mod.__test.Drawer({
+      detail,
+      run: null,
+      notifyInfo: null,
+      logFiles: [],
+      logText: "",
+      progress: "",
+      onClose() {},
+      onBlocked() {},
+      onLog() {},
+      onOpenRun() {},
+      onResumeLast() {},
+      onOpenSession: (id) => opened.push(id),
+      onAction() {},
+    });
+    return element;
+  }
+  const html = renderToStaticMarkup(React.createElement(Capture));
+  const action = findButton(element, "↗ 打开会话");
+  assert.equal(action.length, 1, "the drawer must offer exactly one open-session action");
+  assert.equal(action[0].props.disabled, false, "a known session id must keep the action clickable");
+  action[0].props.onClick();
+  assert.deepEqual(opened, ["session-abc"], "the action must pass the session id");
+  // 基本信息「会话」一栏也要有就地入口（文案与操作区的带箭头按钮区分开）
+  assert.ok(html.includes(">打开会话</button>"), "the session row must offer an inline open button");
+});
+
+test("open-session stays disabled with a clear reason when no DSH session exists", () => {
+  const mod = loadModule();
+  const blocked = [];
+  const detail = {
+    task: {
+      ...TASK,
+      status: "open",
+      requirement: "写一个接口",
+      target: { repo: "example/api", base_ref: "develop" },
+      result: {},
+      acceptance: { environment: "dev", checks: [] },
+      claim: null,
+      deployment: { status: "pending" },
+    },
+    events: [],
+  };
+  let element = null;
+  function Capture() {
+    element = mod.__test.Drawer({
+      detail,
+      run: null,
+      notifyInfo: null,
+      logFiles: [],
+      logText: "",
+      progress: "",
+      onClose() {},
+      onBlocked: (reason) => blocked.push(reason),
+      onLog() {},
+      onOpenRun() {},
+      onResumeLast() {},
+      onOpenSession() {},
+      onAction() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  const action = findButton(element, "↗ 打开会话");
+  assert.equal(action.length, 1);
+  assert.equal(action[0].props.disabled, true);
+  assert.match(action[0].props.title, /还没有可打开的 DSH 会话/);
+  assert.match(action[0].props.reason, /还没有可打开的 DSH 会话/);
+  // 宿主没有 uiWorkspace 服务时（onOpenSession 缺席），理由换成服务缺失
+  let withoutHost = null;
+  function Capture2() {
+    withoutHost = mod.__test.Drawer({ ...{ detail, run: null, logFiles: [] }, onClose() {} });
+    return withoutHost;
+  }
+  renderToStaticMarkup(React.createElement(Capture2));
+  const disabled = findButton(withoutHost, "↗ 打开会话");
+  assert.match(disabled[0].props.title, /uiWorkspace/);
+});
+
+test("a disabled action button explains itself through onBlocked", () => {
+  const mod = loadModule();
+  const blocked = [];
+  const reason = "这个任务还没有可打开的 DSH 会话。";
+  let element = null;
+  function Capture() {
+    element = mod.__test.ActionButton({
+      label: "↗ 打开会话",
+      disabled: true,
+      reason: reason,
+      onBlocked: (why) => blocked.push(why),
+      onClick() {},
+    });
+    return element;
+  }
+  renderToStaticMarkup(React.createElement(Capture));
+  // ActionButton 返回的就是渲染出的 <button>：禁用态没有显式 title 时，
+  // tooltip 退回「为什么不能点」。
+  assert.equal(element.type, "button");
+  assert.equal(element.props.disabled, true);
+  assert.equal(element.props.title, reason);
+  // 禁用时点它不触发 onClick，而是把 reason 交给 onBlocked
+  element.props.onClick({ stopPropagation() {} });
+  assert.deepEqual(blocked, [reason]);
+});
+
+test("apply injects a session opener that restores and opens via uiWorkspace", async () => {
+  const mod = loadModule();
+  const calls = [];
+  const service = {
+    openSession: (id) => calls.push(["open", id]),
+    unarchiveSession: (id) => calls.push(["unarchive", id]),
+  };
+  const captured = [];
+  mod.apply({
+    get: (name) => (name === "uiWorkspace" ? service : null),
+    slots: {
+      inject: (key, install) => install(),
+      register: (options, component) => {
+        captured.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const main = captured.find((row) => row.options.name === "main");
+  assert.equal(typeof main.options.inject, "function", "the main slot must declare an inject");
+  const props = main.options.inject();
+  assert.equal(typeof props.openSession, "function");
+  await props.openSession("session-xyz");
+  // 顺手 unarchive 保证侧边栏可见（未归档时是无写入空操作），然后跳转
+  assert.deepEqual(calls, [["unarchive", "session-xyz"], ["open", "session-xyz"]]);
+});
+
+test("the session opener rejects cleanly when uiWorkspace is unavailable", async () => {
+  const mod = loadModule();
+  const captured = [];
+  mod.apply({
+    // 宿主没有 get / 没有 uiWorkspace 服务（异常裁剪的部署）
+    slots: {
+      inject: (key, install) => install(),
+      register: (options, component) => {
+        captured.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const props = captured.find((row) => row.options.name === "main").options.inject();
+  await assert.rejects(() => props.openSession("session-abc"), /uiWorkspace/);
+  await assert.rejects(() => props.openSession(""), /会话 id 为空/);
+});
+
+// -- 列表右侧的任务 ID + 打开会话 ---------------------------------------------
+
+test("the list shows the task id and open-session button on the right", () => {
+  const mod = loadModule();
+  const jumped = [];
+  let element = null;
+  function Capture() {
+    element = mod.__test.TaskIdCell({ task: TASK, canJump: true, onJump: (id) => jumped.push(id) });
+    return element;
+  }
+  const html = renderToStaticMarkup(React.createElement(Capture));
+  assert.ok(html.includes(TASK.id), "the right-side cell must show the task id");
+  assert.ok(html.includes(">打开会话</button>"), "the right-side cell must offer the open-session button");
+  // 点击行内的按钮：把任务 id 交给 onJump（面板用它查会话再跳），且不再冒泡触发行点击
+  assert.equal(typeof element.children[1].props.onClick, "function");
+  element.children[1].props.onClick({ stopPropagation() {} });
+  assert.deepEqual(jumped, [TASK.id]);
+});
+
+test("the row open-session button explains itself when the host cannot jump", () => {
+  const mod = loadModule();
+  const jumped = [];
+  let element = null;
+  function Capture() {
+    element = mod.__test.TaskIdCell({ task: TASK, canJump: false, onJump: (id) => jumped.push(id) });
+    return element;
+  }
+  const html = renderToStaticMarkup(React.createElement(Capture));
+  assert.match(html, /<button[^>]*disabled[^>]*>打开会话<\/button>/, "the button must be disabled without the host service");
+  const button = element.children[1];
+  assert.match(button.props.title, /uiWorkspace/);
+  // 禁用由原生 disabled 属性承担（浏览器层拦截点击），这里不重复模拟
+  assert.equal(button.props.disabled, true);
+});
+
+test("the table wires the right-side cell to the fetch-then-jump flow", () => {
+  // 垫片不跑 effect，表格首帧没有数据行；这里验证「行内按钮 → 查会话 → 跳转」
+  // 这条链路在源码里真的接上了（与「横幅跟随」测试同一套路）。
+  const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+  // 1) 列表有这一列且足够宽（不截断 id），排在「执行器」前面（标题之后）；分组行的跨列数跟着加一
+  const headerOrder = source.indexOf('h("th", { style: { width: 310 } }, "任务 ID / 会话")');
+  const executorHeader = source.indexOf('h("th", { style: { width: 80 } }, "执行器")');
+  const titleHeader = source.indexOf('h("th", null, "标题")');
+  assert.ok(headerOrder > 0, "the right-side column header must exist");
+  assert.ok(headerOrder > titleHeader, "the column must come after the title column");
+  assert.ok(headerOrder < executorHeader, "the column must come before the executor column");
+  // id 一格不允许再出现省略号截断（max-width/ellipsis 曾让人看不全任务 id）
+  assert.ok(!/\.hs-tidcell \.hs-id\{[^}]*max-width/.test(source), "the task id must not be ellipsis-truncated");
+  assert.match(source, /colSpan: 7/);
+  // 2) 行渲染用 TaskIdCell，且宿主没有 uiWorkspace 时按钮禁用
+  assert.match(source, /h\(TaskIdCell, \{\s*task: task,\s*canJump: Boolean\(openSessionInHost\),\s*onJump: openRowSession,\s*\}\)/);
+  // 3) 任务 id 从标题下方挪走（标题列只留标题与失败原因）
+  assert.doesNotMatch(source, /h\("div", \{ className: "hs-id hs-muted" \}, task\.id\)/);
+  // 4) 行内按钮点击后先查这个任务的会话，解析出 session-… 才跳；查不到要说明
+  assert.match(source, /function \(taskId\) \{\s*apiGet\("\/api\/tasks\/" \+ q\(taskId\) \+ "\/sessions\?executor=dsh"\)/);
+  assert.match(source, /var sessionId = latestDshSession\(body\.sessions \|\| \[\], null\);/);
+  assert.match(source, /还没有可打开的 DSH 会话（还没在 dsh 执行器上跑过一轮）/, "row flow must explain a task without sessions");
+  // 5) 抽屉与行内共用同一个「按 id 跳转」入口
+  assert.match(source, /onOpenSession: openSessionInHost \? jumpToSession : null/);
 });

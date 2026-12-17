@@ -105,6 +105,11 @@ window.__ModuleLoader__.load({
       "box-shadow:inset 3px 0 0 var(--dsw-alias-brand-primary);}",
       ".hs-id{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;",
       "text-decoration:underline;text-underline-offset:3px;cursor:pointer;}",
+      // 任务 id 一列刻意不设宽度上限：ho- 前缀加 25 位随机段约 41 字符（≈283px），
+      // 截断省略号会让人「看不全、对不上」；标题列是弹性列，让给它就行。
+      ".hs-tidcell{white-space:nowrap;}",
+      ".hs-tidcell .hs-id{display:inline-block;vertical-align:bottom;}",
+      ".hs-tidcell .hs-btn{margin-top:4px;}",
       ".hs-chip{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;",
       "border:1px solid var(--dsw-alias-border-l1);white-space:nowrap;}",
       ".hs-chip.st-open{color:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);}",
@@ -364,6 +369,58 @@ window.__ModuleLoader__.load({
       return order.map(function (repo) {
         return { repo: repo, tasks: buckets[repo] };
       });
+    }
+
+    /**
+     * 这个任务能跳过去看的 DSH 会话 id；没有就返回 null。
+     *
+     * 优先取会话列表（`/api/tasks/:id/sessions`，attempt 倒序）里第一条
+     * `session-…` 记录——那是「最新一轮真正用过的会话」，包含被宿主打断、
+     * 没来得及写 result 的那一轮；列表还没有时退回 `result.executor_session_id`
+     * （完成任务会有）。`run-…` 是本轮 run 的句柄而不是会话 id（事件里的
+     * codex.completed 记的就是它），拿去打开只会「会话不存在」，必须滤掉。
+     */
+    function latestDshSession(rows, fallbackId) {
+      var list = rows || [];
+      for (var i = 0; i < list.length; i += 1) {
+        var id = String((list[i] && list[i].id) || "").trim();
+        if (id.lastIndexOf("session-", 0) === 0) return id;
+      }
+      var fallback = String(fallbackId || "").trim();
+      return fallback.lastIndexOf("session-", 0) === 0 ? fallback : null;
+    }
+
+    /**
+     * 列表里「执行器」前的任务 ID 列：任务 ID + 「打开会话」。
+     *
+     * ID 从标题下方挪到这里，标题列只留标题与失败原因；ID 完整显示不截断
+     * （省略号会让人「看不全、对不上」），点它（或点行任意处）仍打开详情
+     * 抽屉。「打开会话」点击时才去查这个任务的会话（列表 brief 里没有会话
+     * id），拿到就跳；整个表格每 3 秒随轮询重渲染，所以必须按需查询而不是
+     * 随行预取。
+     */
+    function TaskIdCell(props) {
+      return h(
+        "td",
+        { className: "hs-tidcell" },
+        h("div", { className: "hs-id hs-muted", title: props.task.id }, props.task.id),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "hs-btn sm",
+            disabled: !props.canJump,
+            title: props.canJump
+              ? "跳到这个任务最新一轮的 DSH 会话"
+              : "当前 DSH 界面没有 uiWorkspace 服务，无法跳转会话",
+            onClick: function (event) {
+              event.stopPropagation();
+              props.onJump(props.task.id);
+            },
+          },
+          "打开会话",
+        ),
+      );
     }
 
     /** 一个按钮，带「为什么不能点」的提示。 */
@@ -2332,6 +2389,13 @@ window.__ModuleLoader__.load({
       var modelState = useState(auto.model || "");
       var model = modelState[0];
       var setModel = modelState[1];
+      // 模型挂在哪条 provider 路由也要一起记住：deepseek-v4.1-flash 同时在
+      // trae 和 workbuddy 下（档位还不同），只存裸 model id 的话，自动派单
+      // 只能按目录顺序猜一条路由——猜中的永远是第一条，这正是「配置里选的
+      // workbuddy，跑起来总是 trae」的根因。
+      var providerState = useState(auto.provider || "");
+      var provider = providerState[0];
+      var setProvider = providerState[1];
       var effortState = useState(auto.effort || "");
       var effort = effortState[0];
       var setEffort = effortState[1];
@@ -2414,31 +2478,46 @@ window.__ModuleLoader__.load({
       // 把已保存的 model 清掉——那正是「自动配置保存了模型，再进去变成跟随配置」
       // 的根因。目录为空时保留选择，等目录到了再校验；只有目录**确实有内容**、
       // 且里面找不到这个模型时，才说明它不属于当前执行器/已下架，才清掉。
+      // 校验必须连 provider 一起对上：同名模型在多条路由下都可能存在。
       useEffect(
         function () {
           var models = currentView.models || [];
           if (!models.length) return; // 目录未就绪：保留已保存的选择
           var known = false;
-          for (var i = 0; i < models.length; i += 1) if (models[i].id === model) known = true;
-          if (model && !known) setModel("");
+          for (var i = 0; i < models.length; i += 1) {
+            if (models[i].id !== model) continue;
+            // 带 provider 就要求一起对上，别把同名但另一条路由的行当成已选
+            if (provider && models[i].provider && models[i].provider !== provider) continue;
+            known = true;
+          }
+          if (model && !known) {
+            setModel("");
+            setProvider("");
+          } else if (!model && provider) {
+            // 「跟随配置」时 provider 没有意义：留着它，下次选模型时下拉会
+            // 停在一条没有 model 的空路由上，看起来像没选中任何东西。
+            setProvider("");
+          }
         },
-        [executor, currentView.models],
+        [executor, currentView.models, model, provider],
       );
 
       // 档位必须跟着**模型**重新校验：不同模型的档位集合不同（v4.1-flash 是
       // low/high/xhigh，gpt-6.1 是 low/medium/high/xhigh/max/ultra）。
       // 只在换执行器时校验是不够的——换了模型仍会留着上一个模型的档位，
       // 提交后被宿主拒掉（"模型 X 不支持思考程度 Y"）。
+      // 校验按 (provider, model) 取档位：同名模型在 trae 是 xhigh、在 workbuddy
+      // 是 max，只按 id 取第一条会把另一条路由的档位当成这里的。
       useEffect(
         function () {
           if (!effort || !model) return;
           // 目录里查不到就别动:拿不到元数据不等于「它不支持」
-          if (!modelRow(currentView, null, model)) return;
-          var allowed = effortsFor(currentView, null, model);
+          if (!modelRow(currentView, provider || null, model)) return;
+          var allowed = effortsFor(currentView, provider || null, model);
           // 空集合也算「不支持」:留着上一个模型的档位,派单时会被宿主整轮拒掉
           if (allowed.indexOf(effort) < 0) setEffort("");
         },
-        [model],
+        [model, provider],
       );
       var autoMergeState = useState(auto.auto_merge !== false);
       var autoMerge = autoMergeState[0];
@@ -2479,6 +2558,9 @@ window.__ModuleLoader__.load({
             executor: executor,
             session_strategy: strategy,
             model: model || null,
+            // provider 与 model 成对存：同名多路由时，自动派单靠它精确定位这条
+            // 路由，不再按目录顺序猜（猜的结果永远是第一条，比如 trae）。
+            provider: model ? provider || null : null,
             effort: effort || null,
             // 访问权限隔离只对 dsh 生效（codex 用 codex_sandbox）
             sandbox: executor === "dsh" ? sandbox || null : null,
@@ -2616,7 +2698,7 @@ window.__ModuleLoader__.load({
               label: "模型",
               hint:
                 executor === "dsh"
-                  ? "来自 DSH 当前可路由的模型；留空 = 跟随配置。"
+                  ? "来自 DSH 当前可路由的模型；同名模型按 provider 分行。留空 = 跟随配置。"
                   : "留空 = 跟随该执行器的配置。",
             },
             (currentView.models || []).length
@@ -2624,23 +2706,36 @@ window.__ModuleLoader__.load({
                   "select",
                   {
                     className: "hs-select",
-                    value: model,
+                    // value 必须用 `provider/model`：同名模型挂在多条路由下时，
+                    // 裸 id 会让两个 option 的 value 一模一样，受控 select 会把
+                    // 选中项解析回第一条——「点了 workbuddy 的 deepseek，选中
+                    // 却跳回 trae」正是这条。执行弹窗早已这么修，这里补齐。
+                    value: (provider ? provider + "/" : "") + model,
                     onChange: function (event) {
-                      setModel(event.target.value);
+                      var raw = event.target.value;
+                      var cut = raw.indexOf("/");
+                      var nextProvider = cut < 0 ? "" : raw.slice(0, cut);
+                      var nextModel = cut < 0 ? raw : raw.slice(cut + 1);
+                      setProvider(nextProvider);
+                      setModel(nextModel);
                       // dsh 的档位是「每个模型声明一组」，换模型要重新拉一次候选。
                       if (executor === "dsh") {
-                        apiPost("/api/studio/options", { model: event.target.value }).catch(function () {});
+                        apiPost("/api/studio/options", {
+                          model: nextModel,
+                          provider: nextProvider || null,
+                        }).catch(function () {});
                       }
                     },
                   },
                   h("option", { value: "" }, "跟随配置"),
                   (currentView.models || []).map(function (item) {
                     // 同一个 model id 可能出现在多个 provider 下，且档位不同。
-                    // 用 provider/id 作 key，标签带上 provider，避免选了看不出是哪一个。
+                    // key 与 value 都用 provider/id，标签也带上 provider——
+                    // 否则两行长得一样，选不出差别，也分不清选的是哪条。
                     var key = (item.provider ? item.provider + "/" : "") + item.id;
                     var label = item.name || item.id;
                     if (item.provider_name) label += " · " + item.provider_name;
-                    return h("option", { key: key, value: item.id }, label);
+                    return h("option", { key: key, value: key }, label);
                   }),
                 )
               : h("input", {
@@ -2657,16 +2752,17 @@ window.__ModuleLoader__.load({
             {
               label: "思考档位",
               hint: model
-                ? (effortsFor(currentView, null, model).length
-                    ? "只列 " + model + " 自己声明的档位；留空 = 用模型默认。"
+                ? (effortsFor(currentView, provider || null, model).length
+                    ? "只列 " + (provider ? provider + "/" : "") + model + " 自己声明的档位；留空 = 用模型默认。"
                     : "该模型没有声明思考档位（或它不支持），留空即用默认。")
                 : "先选模型再看档位；留空 = 用模型默认。",
             },
             (function () {
               // 档位候选严格来自当前选中的模型；没选模型就没得选，
               // 不再拿执行器的全集冒充（那正是「选 A 模型却能选 B 的档位」的根因）。
+              // 同名模型按 (provider, model) 取档位，别拿另一条路由的那组。
               var allowed = model
-                ? effortsFor(currentView, null, model)
+                ? effortsFor(currentView, provider || null, model)
                 : (currentView.efforts || []);
               return allowed.length
                 ? h(
@@ -2842,6 +2938,36 @@ window.__ModuleLoader__.load({
         [run && run.log_total, isRunning],
       );
 
+      // 这个任务跑过的 DSH 会话（attempt 倒序）。「打开会话」要拿最新一轮真正
+      // 用过的 session id：result.executor_session_id 只在完整跑完的一轮才有，
+      // 被宿主打断的那轮只有会话索引里有（引擎把两份来源合并返回）。
+      var sessionRowsState = useState(null);
+      var sessionRows = sessionRowsState[0];
+      var setSessionRows = sessionRowsState[1];
+      useEffect(
+        function () {
+          if (!task.id) return undefined;
+          var closed = false;
+          apiGet("/api/tasks/" + q(task.id) + "/sessions?executor=dsh")
+            .then(function (body) {
+              if (!closed) setSessionRows(body.sessions || []);
+            })
+            .catch(function () {
+              if (!closed) setSessionRows([]);
+            });
+          return function () {
+            closed = true;
+          };
+        },
+        [task.id],
+      );
+
+      // 能跳过去的会话 id；null = 这个任务还没有可打开的 DSH 会话。
+      var openableSession = latestDshSession(sessionRows, result.executor_session_id);
+      var openSessionWhy = props.onOpenSession
+        ? "这个任务还没有可打开的 DSH 会话（还没在 dsh 执行器上跑过一轮）。"
+        : "当前 DSH 界面没有 uiWorkspace 服务，无法跳转会话。";
+
       // 每个按钮的启用规则与原面板逐条对齐
       var canRun = ["open", "failed", "cancelled"].indexOf(task.status) >= 0;
       var canRetry = task.status === "failed";
@@ -2973,7 +3099,31 @@ window.__ModuleLoader__.load({
               kv("目标仓库", (task.target || {}).repo),
               kv("基线分支", (task.target || {}).base_ref),
               kv("执行器", result.executor),
-              kv("会话", result.executor_session_id),
+              kv(
+                "会话",
+                result.executor_session_id || openableSession
+                  ? h(
+                      "span",
+                      { style: { display: "inline-flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+                      result.executor_session_id || openableSession,
+                      openableSession && props.onOpenSession
+                        ? h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "hs-btn sm",
+                              title: "跳到这个任务最新一轮的 DSH 会话",
+                              onClick: function (event) {
+                                event.stopPropagation();
+                                props.onOpenSession(openableSession);
+                              },
+                            },
+                            "打开会话",
+                          )
+                        : null,
+                    )
+                  : null,
+              ),
               kv(
                 "PR",
                 result.pr_url
@@ -3042,6 +3192,22 @@ window.__ModuleLoader__.load({
                 onBlocked: props.onBlocked,
                 onClick: function () {
                   props.onResumeLast(task.id);
+                },
+              }),
+              // 返回对应会话：把主区域切到这个任务最新一轮的 DSH 会话。
+              // 这是「看这单到底做了什么」最快的路——比翻执行日志直观得多。
+              h(ActionButton, {
+                label: "↗ 打开会话",
+                disabled: !openableSession || !props.onOpenSession,
+                reason: openSessionWhy,
+                // 禁用时提示要说明「为什么不能点」，能点时才说明「点了会做什么」
+                title:
+                  !openableSession || !props.onOpenSession
+                    ? openSessionWhy
+                    : "跳到这个任务最新一轮的 DSH 会话（主区域切到该会话的对话视图）",
+                onBlocked: props.onBlocked,
+                onClick: function () {
+                  props.onOpenSession(openableSession);
                 },
               }),
               h(ActionButton, {
@@ -3278,7 +3444,10 @@ window.__ModuleLoader__.load({
     }
 
     // -- 主面板 --------------------------------------------------------------
-    function Panel() {
+    function Panel(props) {
+      // 宿主（apply 闭包）注入的「跳到某个 DSH 会话」能力；宿主没有
+      // uiWorkspace 服务时它是 undefined，抽屉里的按钮会明确说明原因。
+      var openSessionInHost = props && typeof props.openSession === "function" ? props.openSession : null;
       var tasksState = useState([]);
       var tasks = tasksState[0];
       var setTasks = tasksState[1];
@@ -3306,6 +3475,11 @@ window.__ModuleLoader__.load({
       var filterState = useState("");
       var filter = filterState[0];
       var setFilter = filterState[1];
+      // 任务 ID 搜索框。原样透传给引擎 `/api/tasks?q=…`（任务单全文匹配，
+      // ID 与标题都搜得到）；输入变化立刻生效并回到第一页。
+      var searchState = useState("");
+      var search = searchState[0];
+      var setSearch = searchState[1];
       var pageState = useState(1);
       var page = pageState[0];
       var setPage = pageState[1];
@@ -3402,6 +3576,7 @@ window.__ModuleLoader__.load({
         function () {
           var query = "?page=" + page + "&page_size=" + pageSize;
           if (filter) query += "&status=" + q(filter);
+          if (search && search.trim()) query += "&q=" + q(search.trim());
           return apiGet("/api/tasks" + query)
             .then(function (body) {
               if (!aliveRef.current) return;
@@ -3411,7 +3586,7 @@ window.__ModuleLoader__.load({
             })
             .catch(fail);
         },
-        [fail, filter, page, pageSize],
+        [fail, filter, page, pageSize, search],
       );
 
       // 轮询：状态和执行日志都靠它
@@ -3630,6 +3805,44 @@ window.__ModuleLoader__.load({
             });
         },
         [fail, notify, refreshAll, state],
+      );
+
+      // 跳到某个 DSH 会话（已知 session id 时用，比如抽屉里的按钮）。
+      var jumpToSession = useCallback(
+        function (sessionId) {
+          if (!openSessionInHost) {
+            notify("当前 DSH 界面没有 uiWorkspace 服务，无法打开会话", true);
+            return Promise.resolve();
+          }
+          return openSessionInHost(sessionId)
+            .then(function () {
+              notify("已跳到任务会话（工作台侧边栏可随时切回）", false);
+            })
+            .catch(function (error) {
+              notify((error && error.message) || String(error), true);
+            });
+        },
+        [notify, openSessionInHost],
+      );
+
+      // 列表行内「打开会话」：brief 里没有会话 id，点击时先查这个任务的会话
+      // 列表（含被打断、只有索引里有的那轮），解析出最新的 session-… 再跳。
+      var openRowSession = useCallback(
+        function (taskId) {
+          apiGet("/api/tasks/" + q(taskId) + "/sessions?executor=dsh")
+            .then(function (body) {
+              var sessionId = latestDshSession(body.sessions || [], null);
+              if (!sessionId) {
+                notify("这个任务还没有可打开的 DSH 会话（还没在 dsh 执行器上跑过一轮）", true);
+                return null;
+              }
+              return jumpToSession(sessionId);
+            })
+            .catch(function (error) {
+              notify((error && error.message) || String(error), true);
+            });
+        },
+        [jumpToSession, notify],
       );
 
       // 通知补发：让投递线程立刻扫一轮 outbox（相当于原面板的 `handoffctl notifier --once`）。
@@ -3982,6 +4195,32 @@ window.__ModuleLoader__.load({
               return h("option", { key: name, value: name }, name);
             }),
           ),
+          h("input", {
+            className: "hs-input",
+            style: { width: 220 },
+            placeholder: "搜索任务 ID / 标题…",
+            title: "按任务 ID（片段也行）或标题过滤任务列表",
+            value: search,
+            onChange: function (event) {
+              setSearch(event.target.value);
+              setPage(1);
+            },
+          }),
+          search
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "hs-btn sm",
+                  title: "清空搜索，恢复完整列表",
+                  onClick: function () {
+                    setSearch("");
+                    setPage(1);
+                  },
+                },
+                "✕",
+              )
+            : null,
           h("span", { className: "hs-muted" }, "共 " + count + " 单"),
           h("span", { className: "hs-spacer" }),
           h(
@@ -4039,6 +4278,7 @@ window.__ModuleLoader__.load({
                       null,
                       h("th", { style: { width: 90 } }, "状态"),
                       h("th", null, "标题"),
+                      h("th", { style: { width: 310 } }, "任务 ID / 会话"),
                       h("th", { style: { width: 80 } }, "执行器"),
                       h("th", { style: { width: 64 } }, "尝试"),
                       h("th", { style: { width: 110 } }, "部署"),
@@ -4056,7 +4296,7 @@ window.__ModuleLoader__.load({
                         { key: "g-" + group.repo, className: "hs-grouprow" },
                         h(
                           "td",
-                          { colSpan: 6 },
+                          { colSpan: 7 },
                           h(
                             "span",
                             { className: "hs-groupname" },
@@ -4081,11 +4321,15 @@ window.__ModuleLoader__.load({
                             "td",
                             null,
                             h("div", null, task.title || "（无标题）"),
-                            h("div", { className: "hs-id hs-muted" }, task.id),
                             task.failure
                               ? h("div", { className: "hs-fail" }, task.failure.message || task.failure.stage || "")
                               : null,
                           ),
+                          h(TaskIdCell, {
+                            task: task,
+                            canJump: Boolean(openSessionInHost),
+                            onJump: openRowSession,
+                          }),
                           h(
                             "td",
                             null,
@@ -4197,6 +4441,9 @@ window.__ModuleLoader__.load({
                       setEvidenceOptions({ models: [] });
                     });
                 },
+                // 宿主没有 uiWorkspace 服务时传 null：抽屉里按钮直接禁用并说明
+                // 原因，而不是点下去才报错。
+                onOpenSession: openSessionInHost ? jumpToSession : null,
                 onResumeLast: resumeLast,
                 onAction: postAction,
                 onClose: function () {
@@ -4324,6 +4571,38 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      // 跳到宿主里的那个 DSH 会话：主区域直接切到它的对话视图（相当于在侧边栏
+      // 点了那条会话）。uiWorkspace 是 DSH 界面自带的服务（dsh-client-ui-workspace
+      // 提供，见宿主同款插件），这里用 `ctx.get` **软依赖**取——不写进 inject：
+      // 服务缺席时（异常裁剪的部署）只是按钮点不了、界面说明原因，而不是整个
+      // 工作台因为等不到服务而永远加载不出来。
+      function openSessionInHost(sessionId) {
+        var id = String(sessionId || "").trim();
+        if (!id) return Promise.reject(new Error("会话 id 为空"));
+        var service = null;
+        try {
+          service = typeof ctx.get === "function" ? ctx.get("uiWorkspace") : null;
+        } catch (error) {
+          service = null;
+        }
+        if (!service || typeof service.openSession !== "function") {
+          return Promise.reject(new Error("当前 DSH 界面没有 uiWorkspace 服务，无法打开会话"));
+        }
+        // 会话被归档时会从侧边栏消失（见 README「任务会话不会从侧边栏消失」）。
+        // 宿主的 unarchiveSession 对没被归档的 id 是**无写入的空操作**（dsh-workspace
+        // 文档明说），顺手调一次保证列表可见；失败不拦路——主区域跳转不依赖它。
+        var restore =
+          typeof service.unarchiveSession === "function"
+            ? Promise.resolve()
+                .then(function () {
+                  return service.unarchiveSession(id);
+                })
+                .catch(function () {})
+            : Promise.resolve();
+        return restore.then(function () {
+          service.openSession(id);
+        });
+      }
       step("sidebar entry", function () {
         return ctx.slots.inject("sidebar.panellist", function () {
           return ctx.slots.register(
@@ -4334,7 +4613,17 @@ window.__ModuleLoader__.load({
       });
       step("main panel", function () {
         return ctx.slots.inject("main", function () {
-          return ctx.slots.register({ name: "main", key: PANEL_ID }, Panel);
+          return ctx.slots.register(
+            {
+              name: "main",
+              key: PANEL_ID,
+              // 与官方插件同一条路：注册声明 inject，宿主把返回值并进组件 props。
+              inject: function () {
+                return { openSession: openSessionInHost };
+              },
+            },
+            Panel,
+          );
         });
       });
     }
@@ -4350,6 +4639,9 @@ window.__ModuleLoader__.load({
       EvidenceModal: EvidenceModal,
       NewTaskModal: NewTaskModal,
       Drawer: Drawer,
+      TaskIdCell: TaskIdCell,
+      ActionButton: ActionButton,
+      latestDshSession: latestDshSession,
       acceptanceProgress: acceptanceProgress,
       IsolationPicker: IsolationPicker,
       SandboxPicker: SandboxPicker,
