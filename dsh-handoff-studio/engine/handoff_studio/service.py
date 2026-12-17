@@ -1794,9 +1794,22 @@ class StudioService(PanelService):
         return out
 
     # -- 任务列表（分页） ----------------------------------------------------
-    def list_tasks_page(self, *, status: str | None = None, page: int = 1, page_size: int = 20) -> dict:
-        """与原面板 /api/tasks 同形的分页结果。"""
-        all_tasks = self.list_tasks(status=status)
+    def list_tasks_page(
+        self,
+        *,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+        query: str | None = None,
+    ) -> dict:
+        """与原面板 /api/tasks 同形的分页结果。
+
+        `query` 是自由文本搜索（任务 ID、标题、任务单全文都参与匹配，语义与
+        原面板 `handoffctl` 列表的 search 一致）：面板顶栏的「任务 ID 搜索框」
+        就是把输入原样传到这里。原样透传给父类 `list_tasks`，不在 studio 这层
+        重新发明过滤规则。
+        """
+        all_tasks = self.list_tasks(status=status, query=query)
         total = len(all_tasks)
         pages = max(1, math.ceil(total / page_size)) if total else 1
         page = max(1, min(int(page or 1), pages))

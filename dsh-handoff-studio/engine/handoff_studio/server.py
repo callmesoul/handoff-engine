@@ -90,9 +90,17 @@ class StudioServer:
                     if path == "/api/tasks":
                         query = parse_qs(parts.query)
                         status = (query.get("status") or [None])[-1]
+                        # 自由文本搜索（任务 ID / 标题 / 任务单全文）。空串与缺席
+                        # 等价：都不过滤。`q` 与 `query` 两个名字都认，谁好记用谁。
+                        needle = (query.get("q") or query.get("query") or [""])[-1]
+                        needle = str(needle or "").strip() or None
                         page = _positive_int(query, "page", default=1)
                         page_size = _positive_int(query, "page_size", default=20, cap=100)
-                        self._send_json(owner.service.list_tasks_page(status=status, page=page, page_size=page_size))
+                        self._send_json(
+                            owner.service.list_tasks_page(
+                                status=status, page=page, page_size=page_size, query=needle
+                            )
+                        )
                         return
                     if path.startswith("/api/tasks/") and path.endswith("/sessions"):
                         task_id = _task_id(path, suffix="/sessions")

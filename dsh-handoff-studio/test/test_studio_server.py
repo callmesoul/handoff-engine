@@ -360,6 +360,42 @@ def test_tasks_route_lists_the_task(live_server):
     assert brief["title"] == "示例任务"
 
 
+def test_tasks_route_searches_by_task_id(live_server):
+    """面板顶栏的任务 ID 搜索：完整 id 与片段都要能搜到那一单。"""
+    task_id = live_server["task_id"]
+    # 完整 id 命中，且只命中这一单
+    status, body = call(live_server["port"], "GET", f"/api/tasks?q={task_id}")
+    assert status == 200
+    assert [row["id"] for row in body["tasks"]] == [task_id]
+    assert body["total"] == 1
+    # 片段（任务 id 前缀）同样命中
+    status, body = call(live_server["port"], "GET", f"/api/tasks?q={task_id[:12]}")
+    assert status == 200
+    assert [row["id"] for row in body["tasks"]] == [task_id]
+
+
+def test_tasks_route_searches_by_title(live_server):
+    """搜索不限于 id：标题（任务单全文）同样参与匹配。"""
+    status, body = call(live_server["port"], "GET", "/api/tasks?q=%E7%A4%BA%E4%BE%8B")
+    assert status == 200
+    assert [row["id"] for row in body["tasks"]] == [live_server["task_id"]]
+
+
+def test_tasks_route_search_miss_is_empty_not_an_error(live_server):
+    status, body = call(live_server["port"], "GET", "/api/tasks?q=ho-nothing-matches-this")
+    assert status == 200
+    assert body["tasks"] == []
+    assert body["total"] == 0
+    assert body["pages"] == 1
+
+
+def test_tasks_route_empty_q_means_no_filter(live_server):
+    """`q=` 空值与缺席等价：不过滤，列表照旧。"""
+    status, body = call(live_server["port"], "GET", "/api/tasks?q=")
+    assert status == 200
+    assert live_server["task_id"] in [row["id"] for row in body["tasks"]]
+
+
 def test_task_detail_and_events(live_server):
     status, body = call(live_server["port"], "GET", f"/api/tasks/{live_server['task_id']}")
     assert status == 200
