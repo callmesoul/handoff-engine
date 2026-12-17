@@ -23,6 +23,8 @@ cp "$HANDOFF_ROOT/config/local.yaml.example" "$HANDOFF_ROOT/config/local.yaml"
 
 前端机器通常只需要源业务仓权限和私有交接仓权限；不需要后端业务仓写权限。
 
+团队使用内网主仓时，保留 `HANDOFF_ROOT` 和面板目录，只切换交接仓的 `origin`。SSH 连接复用与同步测速见[内网交接仓部署](DEPLOY-LAN-STORE.md)。
+
 ## DSH 插件边界
 
 前端部署安装 `dsh-plugin/`（完成事件回推）和 `dsh-handoff-panel/`（前端发单/跟踪/验收面板）。`dsh-handoff-studio/` 是后端执行机专用面板，前端机器**不要安装**；历史上误装的应从当前 DSH profile 移除。

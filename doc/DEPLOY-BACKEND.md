@@ -59,14 +59,16 @@ python --version         # 需要 ≥ 3.10
 
 ```powershell
 # 代码：只用来跑 handoffctl，别在这里跑 worker
-git clone <交接仓 URL> C:\handoff\app
+git clone <handoff-engine-url> C:\handoff\app
 cd C:\handoff\app
 python -m venv .venv-win
 .\.venv-win\Scripts\python.exe -m pip install -r requirements.txt
 
 # 数据：专用 clone，worker 会 fetch + reset --hard，必须干净
-git clone <交接仓 URL> C:\handoff\store
+git clone <private-handoff-store-url> C:\handoff\store
 ```
+
+已有交接仓迁到内网时，保留 worker 的 `--root` 和本地运行状态，不要重新 clone；按[内网交接仓部署](DEPLOY-LAN-STORE.md)停写、授权专用 SSH 密钥并切换 `origin`。
 
 两条硬规矩：
 
@@ -105,7 +107,7 @@ dsh plugin --profile desktop add C:\handoff\app\dsh-handoff-studio
 |---|---|---|
 | 后端仓：推分支、开 PR | 要 | 只推 `codex/*` |
 | 后端仓：合并、改保护规则 | **不要** | 合并是人的边界 |
-| 交接仓：读写 | 要 | 任务单和事件在这 |
+| 交接仓：读写 | worker 要 | 内网模式用服务账号的专用 SSH 密钥；GitHub bot 不需要备份仓写权限 |
 | 部署凭据、生产 secret | **不要** | worker 永远不部署 |
 
 SSH key 放 `%USERPROFILE%\.ssh\`，`config` 里指定：

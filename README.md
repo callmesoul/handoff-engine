@@ -20,6 +20,8 @@ handoff-store/                  独立私有 Git 仓
 
 `handoffctl` 通过 `--root <store>` 访问交接仓。也可设置 `HANDOFF_ROOT` 供 skill、服务脚本和人工命令统一使用。
 
+如果前后端都能稳定访问同一内网，可用[内网 SSH 主仓 + GitHub 单向备份](doc/DEPLOY-LAN-STORE.md)缩短交接仓同步时间。业务仓、PR 和 CI 仍使用原有远端。
+
 ## 功能
 
 - 结构化任务 schema 与字段级语义校验
