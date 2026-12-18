@@ -69,6 +69,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
    - `test_suite`：`repo` + `name`（同上）
 
    可自动化的业务回归应由项目维护者在业务仓落实并审核，在交接仓 `config/checks.yaml` 的 `repo_scripts` 或 `test_suites` 中登记，任务在 `acceptance.checks` 按对应类型和 `repo` / `name` 引用并显式设 `severity: "blocking"`。不要写任意 shell 或虚构登记项；调查任务不必凑检查项，`/version` 不是业务证据。发单后核对实际门禁：Studio 「新建任务」初始化为空检查列表，正文里的场景 ID 不会变成检查。没有业务检查或证据门禁时，版本对齐后的 `verified` 不代表业务已验收。同一断言不要同时写进自动检查和业务证据门禁。
+   dropspot-api 已登记两个 dev 证据自检脚本（`tools/dev_evidence.py`，凭据经本机 refs 注入，勿写入任务单）：`dev-evidence-host-payout`（Portal Host 月结：待付清单断言、到期未登记、缺资料 409、登记幂等/冲突、401/403/400/404 边界）与 `dev-evidence-notification-inbox`（管理员通知收件箱：过滤器、未读计数、标记幂等、mark-all、账号隔离、SSE 定向与刷新）。这两类运营侧任务**优先引用对应 repo_script 作 blocking 检查**，不再写人工口径的 `require_business_evidence` 场景；场景有超出脚本覆盖的部分才补充人工证据口径。
 3. **`require_business_evidence` / `acceptance.report`**：确需业务实测证据才能关闭结构化验收时，在草稿顶层显式写 `"require_business_evidence": true`（可选布尔值，缺省为 `false`），并在 `acceptance.report` 写明场景、预期、应提交的脱敏证据和未覆盖项。报告应注明本轮 attempt、验收环境及观测版本。需要机器逐项核对时，可在 `acceptance.evidence_scenarios` 按场景 ID 独立约定标量 `expected`，可选场景写 `required: false`；在报告正文的 `handoff-evidence` 围栏中提交 `observed_sha` 与 `scenarios`（ID 到实测值的映射）；不要只留在业务私有仓，也不要把凭据、签名 URL、原始日志或个人数据放进交接仓。用 `$CTL report <id>` 阅读。自动检查通过但证据待补时，结果为 `awaiting_business_evidence`、状态仍为 `deployed`；按 [deliver 指引](../deliver/SKILL.md) 补证并重跑，不要报验收已通过。
 4. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
 5. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。

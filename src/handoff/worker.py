@@ -21,7 +21,15 @@ from .deployment_evidence import (
     EVENT_TYPE, PENDING_DEPLOYMENT, deployment_target, evidence_fields, refresh_deployment_evidence,
     require_snapshot, set_aligned_deployment, unmerged_pr,
 )
-from .errors import ConflictError, GateError, HandoffError, LeaseError, SchemaError, TaskNotFound
+from .errors import (
+    ConflictError,
+    GateError,
+    HandoffError,
+    LeaseError,
+    SchemaError,
+    StoreSyncError,
+    TaskNotFound,
+)
 from .git_host import get_host
 from .gitcmd import resolve_remote_ref
 from .pathgate import evaluate as path_evaluate
@@ -65,6 +73,12 @@ class WorkerOptions:
     # 自动重试上限（不含第一次执行）与指数退避的基数秒数
     max_auto_retries: int = 3
     retry_base_seconds: int = 300
+    # 交接仓远端（store sync 的 fetch/push）不可达时，执行流水线的 sync 最多
+    # 原地等多少秒。等待期间整条流水线挂起，远端恢复后从断点继续——任务不判死、
+    # 不重做。预算耗尽才写失败，且失败带 retryable=true：到点由自动循环重新入队。
+    # 2026-12-17 晚间交接仓远端闪断近三小时，一个跑了 2.5 小时的 attempt 在交付
+    # 阶段被一次 fetch 失败整单作废——这条预算就是为它准备的。
+    store_sync_wait_seconds: float = 7200.0
     # 建 worktree 之前先把基线刷新到远端最新。
     #
     # 任务单里一旦写下 `target.base_sha`，之后就一直用它——那是「按订的时候那个
@@ -107,12 +121,24 @@ class Worker:
         # Only an explicitly supplied, trusted isolation provider may run a repair.
         # A regular runner is not sufficient to enforce test-before-push.
         self.conflict_sandbox_runner = conflict_sandbox_runner
-        self.store = store or TaskStore(
-            self.root,
-            config,
-            actor=Actor("worker", options.worker_id),
-            correlation_id=None,
-        )
+        if store is not None:
+            # 注入的 store（面板共享实例）也拉长预算：执行流水线靠它跨过远端
+            # 闪断。面板只读视图走 peek（不 sync 不加锁），不受影响。
+            try:
+                store.sync_wait_seconds = max(
+                    float(store.sync_wait_seconds), float(options.store_sync_wait_seconds)
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
+            self.store = store
+        else:
+            self.store = TaskStore(
+                self.root,
+                config,
+                actor=Actor("worker", options.worker_id),
+                correlation_id=None,
+                sync_wait_seconds=options.store_sync_wait_seconds,
+            )
         self.codex = codex or CodexRunner(
             timeout_seconds=options.codex_timeout_seconds,
             log_dir=self.root / ".handoff-run" / "logs",
@@ -638,6 +664,21 @@ class Worker:
             heartbeat.cancel.set()
             heartbeat.stop()
             self.log(f"{task_id}: 租约丢失，停止写入（{exc.message}）")
+        except StoreSyncError as exc:
+            # 交接仓远端不可达，且同步等待预算（store_sync_wait_seconds）耗尽。
+            # 这不是「做不成」，是「现在够不着」：与额度/限流类失败同样对待，
+            # 写入 retryable=true 的失败让自动循环到点重新入队，而不是把任务
+            # 按死在 failed 等人发现、手动重发（2026-12-17 晚间的三单就是这
+            # 样整晚停摆的）。
+            heartbeat.stop()
+            self.log(f"{task_id}: 交接仓远端不可达（同步等待预算耗尽）：{exc.message}")
+            self._fail(
+                task_id,
+                self._stage_for(exc),
+                exc.message,
+                event_type="task.status_changed",
+                failure={"code": "SERVER", "message": exc.message},
+            )
         except HandoffError as exc:
             # 先停续租再写失败状态：心跳线程一直改 revision，_fail 会连撞 3 次写不进去，
             # 任务就永久卡在 in_progress。
@@ -1328,6 +1369,7 @@ class Worker:
         code = getattr(exc, "code", "")
         return {
             "git_error": "workspace",
+            "store_sync": "workspace",
             "execution_error": "workspace",
             "revision_conflict": "internal",
         }.get(code, "internal")

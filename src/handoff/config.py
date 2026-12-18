@@ -195,6 +195,11 @@ class StoreConfig:
     contracts_dir: str = "contracts"
     artifacts_dir: str = "artifacts"
     remote: str = "origin"
+    # 交接仓远端（fetch/push）不可达时，sync() 原地等待恢复的预算（秒）。
+    # 预算内按指数退避重试，耗尽后才抛 StoreSyncError。短生命周期调用方
+    # （CLI 读写）保持小预算以免卡死交互；常驻的 worker/panel 用自己的
+    # 覆盖值（见 WorkerOptions.store_sync_wait_seconds / PanelConfig）。
+    sync_wait_seconds: float = 900.0
 
 
 @dataclass(frozen=True)
@@ -532,6 +537,11 @@ class PanelConfig:
     session_strategy: str = "new"
     poll_interval_seconds: float = 5
     open_browser: bool = True
+    # 交接仓远端不可达时，执行流水线的 sync 最多原地等多少秒（见
+    # StoreConfig.sync_wait_seconds）。面板只读视图走 peek（不 sync 不加锁），
+    # 这个预算只影响「必须碰远端的操作」：任务认领、状态推进、验收写回。
+    # 远端恢复后这些操作原地继续，正在跑的任务不判死、不重做。
+    store_sync_wait_seconds: float = 7200.0
 
     def __post_init__(self) -> None:
         if not 0 <= self.port <= 65535:

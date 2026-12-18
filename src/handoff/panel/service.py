@@ -334,8 +334,14 @@ class PanelService:
         # 全服务共用一个 TaskStore：它自带实例级事务锁，避免多个线程在同一个
         # checkout 上并发 sync（reset --hard）互相冲突。执行器 claim 等默认
         # actor 用 worker 身份；面板自己的操作显式传 PANEL_ACTOR。
+        # sync 带远端不可达等待预算（store_sync_wait_seconds）：执行到一半的
+        # 任务可以跨过交接仓远端闪断继续交付。面板只读视图走 peek（不 sync
+        # 不加锁），等待只拖慢「必须碰远端」的操作，不会拖死界面。
         self._shared_store = TaskStore(
-            self.root, config, actor=Actor("worker", config.panel.worker_id)
+            self.root,
+            config,
+            actor=Actor("worker", config.panel.worker_id),
+            sync_wait_seconds=getattr(config.panel, "store_sync_wait_seconds", 7200.0),
         )
         self._panel_state = self._load_state()
         # codex 全局配置里的默认模型/思考程度，启动时读一次用于「跟随配置」展示

@@ -70,6 +70,18 @@ class GitError(HandoffError):
         self.returncode = returncode
 
 
+class StoreSyncError(GitError):
+    """交接仓远端暂时不可达（sync 的 fetch / push 失败）。
+
+    与普通 GitError 的区别：这类失败通常过几分钟会自己好——局域网存储服务
+    重启、网络闪断、VPN 掉线。调用方应当在预算内等待重试，而不是立刻把
+    正在执行的任务判死：一次 fetch 失败曾让跑了 2.5 小时的 attempt 在交付
+    阶段整单作废重做（2026-12-17 晚间 box-server-local 闪断的真实事故）。
+    """
+
+    code = "store_sync"
+
+
 class LeaseError(HandoffError):
     code = "lease_lost"
     exit_code = 9

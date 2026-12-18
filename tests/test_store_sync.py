@@ -12,7 +12,7 @@ import subprocess
 import pytest
 
 from handoff.config import Config
-from handoff.errors import GitError
+from handoff.errors import GitError, StoreSyncError
 from handoff.store import TaskStore
 from helpers import git, make_bare_remote, make_store_repo, repo_entry, write_config
 
@@ -341,3 +341,70 @@ def test_sync_keeps_local_only_new_files(tmp_path):
 
     assert _head(work) == local
     assert (work / "tasks" / f"{OTHER_TASK_ID}.json").exists()
+
+
+# --- 远端不可达的等待预算（2026-12-17 晚间 box-server-local 闪断的回归） -----
+#
+# 交接仓远端闪断时，sync 直接抛 "git fetch 失败" 会让执行到一半的任务被判
+# failed(workspace) 整单重做。现在的行为：在 sync_wait_seconds 预算内原地
+# 等待重试，预算耗尽才抛 StoreSyncError（仍是 GitError 子类，旧调用方不受
+# 影响，worker 据此写 retryable 失败而不是按死任务）。
+
+
+def test_sync_waits_out_transient_remote_failure(tmp_path, monkeypatch):
+    """远端暂不可达时在预算内原地重试，恢复后 sync 正常完成。"""
+    work, _bare, config = _build(tmp_path)
+    store = TaskStore(work, config, sync_wait_seconds=60)
+    assert store.sync_wait_seconds == 60
+    real_sync_once = store._sync_once
+    attempts = {"n": 0}
+    sleeps: list[float] = []
+    monkeypatch.setattr("handoff.store.time.sleep", lambda s: sleeps.append(s))
+
+    def flaky_sync_once(*, push: bool = True) -> None:
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise StoreSyncError("git fetch 失败", stderr="ssh: connect failed", returncode=255)
+        return real_sync_once(push=push)
+
+    monkeypatch.setattr(store, "_sync_once", flaky_sync_once)
+    store.sync()
+
+    assert attempts["n"] == 3, "预算内必须重试到恢复为止"
+    assert sleeps, "重试之间必须有退避等待"
+
+
+def test_sync_raises_after_wait_budget_exhausted(tmp_path, monkeypatch):
+    """预算耗尽后抛 StoreSyncError：仍是 GitError 子类，code=store_sync。"""
+    work, _bare, config = _build(tmp_path)
+    store = TaskStore(work, config, sync_wait_seconds=0)
+    monkeypatch.setattr("handoff.store.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        store,
+        "_sync_once",
+        lambda *, push=True: (_ for _ in ()).throw(StoreSyncError("git fetch 失败")),
+    )
+
+    with pytest.raises(StoreSyncError) as excinfo:
+        store.sync()
+    assert isinstance(excinfo.value, GitError)
+    assert excinfo.value.code == "store_sync"
+
+
+def test_sync_once_maps_fetch_failure_to_store_sync_error(tmp_path, monkeypatch):
+    """sync 的 fetch 失败必须映射成 StoreSyncError（而不是普通 GitError）。"""
+    work, _bare, config = _build(tmp_path)
+    store = TaskStore(work, config)
+
+    import handoff.store as store_module
+
+    def failing_git(root, *args, **kwargs):
+        if args[:2] == ("fetch", "--prune"):
+            from handoff.gitcmd import Result
+
+            return Result(argv=["git", *args], returncode=128, stdout="", stderr="ssh: connect failed")
+        return store_module.git(root, *args, **kwargs)
+
+    monkeypatch.setattr(store_module, "git", failing_git)
+    with pytest.raises(StoreSyncError):
+        store._sync_once()

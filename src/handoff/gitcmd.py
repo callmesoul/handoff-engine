@@ -23,6 +23,15 @@ def git_env(force_windows: bool | None = None) -> dict[str, str]:
         "GCM_INTERACTIVE": "never",
         "LC_ALL": "C.UTF-8",
     }
+    # ssh 层的兜底超时：远端 sshd 半死（连接建立但不响应）时，git fetch 会把
+    # 调用线程挂到天荒地老——subprocess 的 timeout 在 Windows 上可能永远等
+    # 不到（孙进程握着管道时 join 无界）。BatchMode 禁一切交互提示，
+    # ConnectTimeout/ServerAlive 让死连接十秒内自己断掉。环境里已有
+    # GIT_SSH_COMMAND 时不覆盖，尊重调用方的自定义。
+    env["GIT_SSH_COMMAND"] = os.environ.get(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2",
+    )
     if not windows:
         env["GIT_ASKPASS"] = "true"
     return env
@@ -106,12 +115,38 @@ def run(
     except PermissionError as exc:
         raise GitError(f"无法执行 {argv[0]}（权限不足）", args=argv) from exc
     except subprocess.TimeoutExpired as exc:
+        # Windows 上 git 会再拉起 ssh 等孙进程：只 kill git 本体时，孙进程可能
+        # 还握着 stdout/stderr 管道，下面紧接着的无超时 communicate 会永久
+        # 挂住调用线程——store 的事务锁也随之被拿死，整个面板停摆（2026-12-18
+        # box-server-local sshd 半死不拉活时，studio 的执行线程就这样卡了
+        # 十几分钟）。先杀整棵进程树；收尸的 communicate 也限定短超时，
+        # 拿不回输出就放弃，绝不无限等。
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                process.kill()
+        else:
+            process.kill()
         raise GitError(
             f"命令超时（{timeout}s）: {' '.join(argv[:3])}",
             args=argv,
-            stderr=clean(exc.stderr),
+            stderr=clean(_drain_after_kill(process, exc)),
         ) from exc
     return Result(argv=argv, returncode=proc.returncode, stdout=proc.stdout or "", stderr=proc.stderr or "")
+
+
+def _drain_after_kill(process: subprocess.Popen, exc: subprocess.TimeoutExpired) -> str:
+    """超时击杀后尽量收回已产出的 stderr；管道被孤儿孙进程占住就短超时放弃。"""
+    try:
+        _stdout, stderr = process.communicate(timeout=10)
+        return stderr if stderr else clean(exc.stderr)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return clean(exc.stderr)
 
 
 def git(cwd: str | Path, *args: str, timeout: float = 120, input_text: str | None = None, check: bool = False) -> Result:

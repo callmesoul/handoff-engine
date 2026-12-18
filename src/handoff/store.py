@@ -26,8 +26,17 @@ from typing import Callable
 
 from . import ids, schema, state
 from .config import Config
-from .errors import ConflictError, GitError, HandoffError, LeaseError, SchemaError, TaskNotFound
+from .errors import (
+    ConflictError,
+    GitError,
+    HandoffError,
+    LeaseError,
+    SchemaError,
+    StoreSyncError,
+    TaskNotFound,
+)
 from .gitcmd import git, git_out, push_rejected
+from .scope import resolve_scope
 from .sanitize import clean, redact_obj
 from .timeutil import iso, now, parse
 
@@ -215,6 +224,7 @@ class TaskStore:
         correlation_id: str | None = None,
         max_retries: int = 3,
         allow_dirty: bool = False,
+        sync_wait_seconds: float | None = None,
     ):
         self.root = Path(root).resolve()
         self.config = config
@@ -223,6 +233,10 @@ class TaskStore:
         self.correlation_id = correlation_id
         self.max_retries = max_retries
         self.allow_dirty = allow_dirty
+        configured_wait = getattr(config.store, "sync_wait_seconds", 900.0)
+        self.sync_wait_seconds = max(
+            0.0, float(configured_wait if sync_wait_seconds is None else sync_wait_seconds)
+        )
         self.runtime_dir = self.root / ".handoff-run"
         self._remote_checked: bool | None = None
         self._transaction_lock = threading.RLock()
@@ -272,28 +286,52 @@ class TaskStore:
         调用方（worker 的租约校验）把它当成致命错误，于是一个**已经干完活**的任务
         被写成 failed(internal)（2026-12-11 的真实事故）。重试有上限，绝不
         force push：真的化解不了（本地独有内容与远端冲突）仍然停下来等人处理。
+
+        远端**不可达**（fetch/push 连不通）也不是终局：它通常几分钟就自己恢复。
+        在 `sync_wait_seconds` 预算内按指数退避原地重试，期间调用方只是变慢，
+        不会失败——执行到一半的任务因此可以跨过一次网络闪断继续交付，而不是被
+        判成 failed(workspace) 整单重做。预算耗尽才抛 StoreSyncError。
         """
         if not self.has_remote():
             return
-        last: ConflictError | None = None
-        for attempt in range(1, self.max_retries + 1):
+        deadline = time.monotonic() + self.sync_wait_seconds
+        wait_seconds = 5.0
+        conflict_attempts = 0
+        last_conflict: ConflictError | None = None
+        while True:
             try:
                 self._sync_once()
                 return
             except ConflictError as exc:
-                last = exc
-                if attempt >= self.max_retries:
+                last_conflict = exc
+                conflict_attempts += 1
+                if conflict_attempts >= self.max_retries:
                     break
                 logger.warning(
                     "交接仓同步遇到并发写入（第 %d/%d 次），重新读取后重试: %s",
-                    attempt,
+                    conflict_attempts,
                     self.max_retries,
                     exc.message,
                 )
-                time.sleep(min(0.2 * attempt, 1.0))
+                time.sleep(min(0.2 * conflict_attempts, 1.0))
+            except StoreSyncError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                logger.warning(
+                    "交接仓远端暂不可达，%.0f 秒后重试同步（预算还剩 %.0f 秒）: %s",
+                    wait_seconds,
+                    remaining,
+                    clean(exc.message, 300),
+                )
+                time.sleep(min(wait_seconds, remaining))
+                wait_seconds = min(wait_seconds * 2, 30.0)
+                # 连接恢复后重新开始计数：并发冲突的重试上限只针对「远端可达
+                # 却一直撞车」的情形，不该被等待期消耗掉。
+                conflict_attempts = 0
         raise ConflictError(
             f"交接仓同步连续 {self.max_retries} 次被并发写入打断，请稍后重试",
-            detail=last.message if last else "",
+            detail=last_conflict.message if last_conflict else "",
         )
 
     def _sync_once(self, *, push: bool = True) -> None:
@@ -327,11 +365,13 @@ class TaskStore:
             # 照常做；但 reset / rebase / checkout 会改写工作区，必须整体跳过。
             fetch = git(self.root, "fetch", "--prune", remote, timeout=120)
             if not fetch.ok:
-                raise GitError("git fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode)
+                raise StoreSyncError(
+                    "git fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode
+                )
             return
         fetch = git(self.root, "fetch", "--prune", remote, timeout=120)
         if not fetch.ok:
-            raise GitError("git fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode)
+            raise StoreSyncError("git fetch 失败", stderr=clean(fetch.stderr), returncode=fetch.returncode)
         target = f"{remote}/{self.branch}"
         verify = git(self.root, "rev-parse", "--verify", target)
         if not verify.ok:
@@ -632,7 +672,7 @@ class TaskStore:
             if res.ok:
                 return
             if not push_rejected(res):
-                raise GitError("git push 失败", stderr=clean(res.stderr), returncode=res.returncode)
+                raise StoreSyncError("git push 失败", stderr=clean(res.stderr), returncode=res.returncode)
             last = res
             if attempt >= self.max_retries:
                 break
@@ -1191,6 +1231,7 @@ class TaskStore:
                 task_id=task_id,
                 worker_id=task["claim"]["worker_id"],
             )
+        scope_refresh = self._refresh_scope_from_template(task)
 
         def apply(t: dict) -> None:
             src = t["status"]
@@ -1215,21 +1256,93 @@ class TaskStore:
                 "heartbeat_at": iso(),
             }
             t["failure"] = None
+            if scope_refresh is not None:
+                t["scope"] = scope_refresh[0]
+
+        summary = f"{worker_id} 认领任务（attempt {int(task.get('attempt', 0)) + 1}）"
+        metadata = {
+            "worker_id": worker_id,
+            "lease_seconds": lease_seconds,
+            "base_ref": task["target"]["base_ref"],
+            "base_sha": task["target"].get("base_sha") or base_sha,
+        }
+        if scope_refresh is not None:
+            fresh, refresh_profile = scope_refresh
+            old_allowed = set((task.get("scope") or {}).get("allowed_paths") or [])
+            new_allowed = set(fresh["allowed_paths"])
+            added = sorted(new_allowed - old_allowed)
+            removed = sorted(old_allowed - new_allowed)
+            # 事件 metadata 只允许标量值（event.schema.json），这里平铺成字符串。
+            metadata["scope_refreshed_profile"] = refresh_profile
+            metadata["scope_refreshed_added"] = clean(", ".join(added), 1500)
+            metadata["scope_refreshed_removed"] = clean(", ".join(removed), 1500)
+            summary += f"；scope 按模板刷新（+{len(added)}/-{len(removed)} 条 glob）"
 
         return self._write(
             task_id,
             apply,
             event_type="claim.acquired",
-            summary=f"{worker_id} 认领任务（attempt {int(task.get('attempt', 0)) + 1}）",
+            summary=summary,
             actor=actor or Actor("worker", worker_id),
-            metadata={
-                "worker_id": worker_id,
-                "lease_seconds": lease_seconds,
-                "base_ref": task["target"]["base_ref"],
-                "base_sha": task["target"].get("base_sha") or base_sha,
-            },
+            metadata=metadata,
             expected_revision=task["revision"],
         )
+
+    def _refresh_scope_from_template(self, task: dict) -> tuple[dict, str] | None:
+        """认领时把固化的 scope 对齐到目标仓模板的当前值；没有变化返回 None。
+
+        任务创建时固化的是当时模板的快照。模板是后端仓拥有者维护的活配置：
+        发现漏了目录（test/**、middleware/**、migrations/**…）会去补，但存量
+        任务还拿着旧快照——重新入队照样被 gate 拒绝，只能作废重发。2026-12-17
+        前后的 test/testutil、middleware 事故都是这个形态，每个任务要人手工
+        重发一遍。认领是一轮新执行的起点，这时对齐到模板当前值，模板修复就
+        能传导到所有存量任务；增删都会记进认领事件的 metadata，可追溯。
+
+        scope 归属的 profile 名没有落库，这里用「最小超集」反推：模板通常只
+        会补目录（膨胀）而不删，冻结 allowed_paths 的最小超集 profile 最可能
+        就是它的来源；并列或没有任何超集时保持固化值不动——宁可沿用旧边界，
+        也不猜错方向。
+        """
+        scope = task.get("scope") or {}
+        repo = self.config.repositories.get((task.get("target") or {}).get("repo"))
+        if repo is None or repo.scope is None:
+            return None
+        profile_name = self._infer_scope_profile(repo, list(scope.get("allowed_paths") or []))
+        if profile_name is None:
+            return None
+        try:
+            fresh = resolve_scope(
+                repo,
+                profile_name=profile_name,
+                out_of_scope=list(scope.get("out_of_scope") or []),
+            )
+        except SchemaError:
+            return None
+        if list(scope.get("allowed_paths") or []) == list(fresh["allowed_paths"]) and list(
+            scope.get("forbidden_paths") or []
+        ) == list(fresh["forbidden_paths"]):
+            return None
+        return fresh, profile_name
+
+    @staticmethod
+    def _infer_scope_profile(repo, frozen_allowed: list[str]) -> str | None:
+        frozen = {p for p in frozen_allowed if p}
+        if not frozen:
+            return None
+        candidates = []
+        for name, profile in repo.scope.profiles.items():
+            allowed = set(profile.allowed_paths)
+            if frozen <= allowed:
+                candidates.append((len(allowed - frozen), len(allowed), name))
+        if not candidates:
+            return None
+        candidates.sort()
+        if len(candidates) >= 2 and (candidates[0][0], candidates[0][1]) == (
+            candidates[1][0],
+            candidates[1][1],
+        ):
+            return None
+        return candidates[0][2]
 
     def _lease_expired(self, task: dict) -> bool:
         claim = task.get("claim") or {}

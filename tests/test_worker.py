@@ -641,3 +641,36 @@ def test_worker_stops_heartbeat_before_writing_codex_failure(tmp_path, monkeypat
     # 第一次 heartbeat.stop 必须早于第一次写失败状态
     assert "heartbeat.stop" in order and "write_failed" in order
     assert order.index("heartbeat.stop") < order.index("write_failed"), order
+
+
+def test_store_outage_writes_retryable_failure(tmp_path):
+    """交接仓远端不可达（StoreSyncError）不能把任务按死等人捞。
+
+    2026-12-17 晚间交接仓远端闪断：一个 attempt 在交付阶段被一次
+    "git fetch 失败" 判成 failed(workspace)，任务停在 failed 没有任何
+    自动路径会再碰它。现在的行为：写 retryable=true 的失败，到点由
+    自动循环重新入队。
+    """
+    from handoff.errors import StoreSyncError
+
+    work, config, backend, store, task = build(tmp_path)
+    real_sync = store.sync
+    raised = {"once": False}
+
+    def flaky_sync():
+        current = store.peek(task["id"])
+        if current["status"] == "in_progress" and not raised["once"]:
+            # 模拟任务刚进入 in_progress 远端就断：sync 失败一次
+            raised["once"] = True
+            raise StoreSyncError("git fetch 失败", stderr="ssh: connect failed", returncode=255)
+        return real_sync()
+
+    store.sync = flaky_sync  # type: ignore[method-assign]
+    worker = make_worker(work, config, store, backend)
+    worker.run_once()
+
+    current = store.get(task["id"])
+    assert current["status"] == "failed"
+    assert current["failure"]["stage"] == "workspace"
+    assert current["failure"]["retryable"] is True, current["failure"]
+    assert current["failure"]["retry_at"], current["failure"]
