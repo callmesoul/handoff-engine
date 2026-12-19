@@ -484,6 +484,36 @@ def test_repo_script_runs_without_shell(tmp_path, http_base):
     assert "contract ok" in results[0].output
 
 
+def test_repo_script_receives_registered_args(tmp_path, http_base):
+    """checks.yaml 里登记的固定 args（如 --suite）必须真的传到脚本。"""
+    api_dir = tmp_path / "api-work"
+    checks_doc = {
+        "test_suites": {},
+        "repo_scripts": {
+            "args-check": {
+                "repo": "org/api",
+                "path": "scripts/args-check.py",
+                "args": ["--suite", "demo"],
+            }
+        },
+        "gate": {"high_risk_paths": [".github/**"]},
+        "verifier": {"output_limit_chars": 2000, "repo_paths": {"org/api": str(api_dir)}},
+    }
+    checks = [{"id": "args", "type": "repo_script", "repo": "org/api", "name": "args-check"}]
+    work, config, _store, task = build(tmp_path, checks_doc=checks_doc, acceptance_checks=checks)
+    script = api_dir / "scripts" / "args-check.py"
+    script.write_text(
+        "import sys\n"
+        "assert sys.argv[1:] == ['--suite', 'demo'], sys.argv[1:]\n"
+        "print('args received')\n",
+        encoding="utf-8",
+    )
+    verifier = Verifier(work, config, client=HttpClient(timeout=5, allow_private=True))
+    results = verifier.run(task, base_url=http_base)
+    assert results[0].status == "passed", results[0].output
+    assert "args received" in results[0].output
+
+
 def test_suite_gets_only_declared_secret_and_redacts_output(tmp_path, http_base, monkeypatch):
     secret_path = tmp_path / "suite-secret.txt"
     secret_path.write_text("suite-canary-secret\n", encoding="utf-8")

@@ -52,6 +52,24 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 
 ### 创建前的验收环境预检
 
+**先做场景门禁预检（最容易复发的一类错误）。** 把草稿写到临时文件后，
+调用交接仓登记的预检脚本：
+
+```bash
+python "$HANDOFF_ROOT/config/preflight_draft.py" /tmp/handoff-draft.json
+```
+
+它检查「已由 `dev-evidence-*` 脚本覆盖的场景被写成 `require_business_evidence`
++ `evidence_scenarios` 人工门禁」以及同一断言的双重门禁。返回 1 时**必须**
+按报错改草稿后再发单，不要绕过。已覆盖的场景清单见
+`$HANDOFF_ROOT/config/checks.yaml` 的映射注释；新增脚本覆盖时同步更新预检脚本
+的 `COVERED` 与那份注释。
+
+判定原则：**能用一条命令从 dev 得到明确 true/false 的场景，一律走
+`acceptance.checks` 的 `repo_script` blocking 检查**；只有必须人看、人操作、
+或产品口径未定的场景才开证据门禁。这样 `deliver` 自己跑脚本、自己判定，
+任务不会停在 `deployed / awaiting_business_evidence`，也不需要人写证据报告。
+
 在写草稿和调用 `$CTL create` 之前，先从需求、契约及 `acceptance.checks` 用到的已登记脚本中盘点验收依赖的环境变量和凭据，例如 `SAAS_TEST_SESSION_COOKIE`：
 
 - 发起端/前端：先查 `config/local.yaml` 的 `secrets`（含 `refs`/`bindings` 与 `*_FILE`）和进程环境，已经配置且文件存在/可解析的 secret（如 `OPENAPI_API_KEY`、`DOCS_API_KEY`、`SAAS_TEST_SESSION_COOKIE`）直接取用，不再询问用户。只有确实缺失本机配置或文件时，才停下来明确指出变量名并向用户索取；拿到后由助手写入前端本机 secret 文件与 `local.yaml` 的 `refs`/`bindings`，后续 create 直接复用。检查时只报告“存在/缺失”，不得输出明文值。
@@ -69,7 +87,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
    - `test_suite`：`repo` + `name`（同上）
 
    可自动化的业务回归应由项目维护者在业务仓落实并审核，在交接仓 `config/checks.yaml` 的 `repo_scripts` 或 `test_suites` 中登记，任务在 `acceptance.checks` 按对应类型和 `repo` / `name` 引用并显式设 `severity: "blocking"`。不要写任意 shell 或虚构登记项；调查任务不必凑检查项，`/version` 不是业务证据。发单后核对实际门禁：Studio 「新建任务」初始化为空检查列表，正文里的场景 ID 不会变成检查。没有业务检查或证据门禁时，版本对齐后的 `verified` 不代表业务已验收。同一断言不要同时写进自动检查和业务证据门禁。
-   dropspot-api 已登记两个 dev 证据自检脚本（`tools/dev_evidence.py`，凭据经本机 refs 注入，勿写入任务单）：`dev-evidence-host-payout`（Portal Host 月结：待付清单断言、到期未登记、缺资料 409、登记幂等/冲突、401/403/400/404 边界）与 `dev-evidence-notification-inbox`（管理员通知收件箱：过滤器、未读计数、标记幂等、mark-all、账号隔离、SSE 定向与刷新）。这两类运营侧任务**优先引用对应 repo_script 作 blocking 检查**，不再写人工口径的 `require_business_evidence` 场景；场景有超出脚本覆盖的部分才补充人工证据口径。
+    dropspot-api 已登记两个 dev 证据自检脚本（`tools/dev_evidence.py`，凭据经本机 refs 注入，勿写入任务单）：`dev-evidence-host-payout`（Portal Host 月结：待付清单断言、到期未登记、缺资料 409、登记幂等/冲突、401/403/400/404 边界）与 `dev-evidence-notification-inbox`（管理员通知收件箱：过滤器、未读计数、标记幂等、mark-all、账号隔离、SSE 定向与刷新）。这两类运营侧任务**必须引用对应 repo_script 作 blocking 检查**，不得再写人工口径的 `require_business_evidence` + `evidence_scenarios`；发单前跑 `config/preflight_draft.py` 校验。场景有超出脚本覆盖的部分才补充人工证据口径，且只在 `acceptance.report` 描述未覆盖项，不要重复已覆盖断言。
 3. **`require_business_evidence` / `acceptance.report`**：确需业务实测证据才能关闭结构化验收时，在草稿顶层显式写 `"require_business_evidence": true`（可选布尔值，缺省为 `false`），并在 `acceptance.report` 写明场景、预期、应提交的脱敏证据和未覆盖项。报告应注明本轮 attempt、验收环境及观测版本。需要机器逐项核对时，可在 `acceptance.evidence_scenarios` 按场景 ID 独立约定标量 `expected`，可选场景写 `required: false`；在报告正文的 `handoff-evidence` 围栏中提交 `observed_sha` 与 `scenarios`（ID 到实测值的映射）；不要只留在业务私有仓，也不要把凭据、签名 URL、原始日志或个人数据放进交接仓。用 `$CTL report <id>` 阅读。自动检查通过但证据待补时，结果为 `awaiting_business_evidence`、状态仍为 `deployed`；按 [deliver 指引](../deliver/SKILL.md) 补证并重跑，不要报验收已通过。
 4. **scope**：`allowed_paths` 写清允许改的 glob；`forbidden_paths` 至少包含 `.github/**` 与 `infra/prod/**`；`out_of_scope` 写语义边界（只给人看）。
 5. **migration**：需要迁移就写 `plan` / `rollback` / `order`；不确定时写 `required: true` 并说明，别默认 false。
@@ -110,7 +128,7 @@ description: 创建、查询、删除前后端交接任务，或触发交付验�
 
 ## 怎么写出去
 
-1. 把草稿写到临时文件（[格式示例](../../../doc/task-draft.example.json)）。需要阻断检查或逐场景证据校验时，用下列 CLI 结构化建单；Studio 新建任务会将 `acceptance.checks` 初始化为空。发单模板见[交接任务编写指南](../../../doc/WRITING-HANDOFF-TASKS.md)。
+1. 把草稿写到临时文件（[格式示例](../../../doc/task-draft.example.json)），**先跑** `python "$HANDOFF_ROOT/config/preflight_draft.py" <draft>`；返回 1 就按报错改草稿，不要发给 CLI。需要阻断检查或逐场景证据校验时，用下列 CLI 结构化建单；Studio 新建任务会将 `acceptance.checks` 初始化为空。发单模板见[交接任务编写指南](../../../doc/WRITING-HANDOFF-TASKS.md)。
 2. 调 CLI：
 
 ```bash

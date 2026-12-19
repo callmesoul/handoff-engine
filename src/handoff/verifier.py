@@ -274,7 +274,9 @@ class Verifier:
                 target = workdir / target
             if not target.is_file():
                 return "error", f"脚本不存在: {target}"
-            argv = _interpreter_for(target) + [str(target)]
+            # 保留 checks.yaml 登记的固定 args（如 dev_evidence.py --suite）；
+            # 只把 argv[0] 换成解析后的脚本绝对路径，其余参数原样追加。
+            argv = _interpreter_for(target) + [str(target)] + list(spec.argv[1:])
 
         timeout = float(check.get("timeout_seconds") or spec.timeout_seconds)
         required_env = secret_files.secret_env(

@@ -277,6 +277,70 @@ def test_accept_marks_frontend_accepted_as_terminal_record(tmp_path, monkeypatch
     assert schema.errors_for("task", load_json(work / "tasks" / f"{task['id']}.json")) == []
 
 
+def test_revert_auto_frontend_acceptance_only_for_auto(tmp_path, monkeypatch):
+    """机器自动签的前端验收可以撤回为 verified；人工前端验收仍不可回退。"""
+    work, config, _backend, base_sha = build(tmp_path)
+    store = TaskStore(work, config, actor=Actor("user", "alice"))
+    task = make_task(ids.task_id(), base_sha=base_sha)
+    target = "b" * 40
+    task["status"] = "verified"
+    task["result"]["merge_sha"] = target
+    task["deployment"].update(
+        {
+            "status": "deployed",
+            "target_sha": target,
+            "observed_sha": "c" * 40,
+            "updated_at": "2026-11-05T00:00:00Z",
+        }
+    )
+    created = store.create(task)
+
+    monkeypatch.setattr(
+        notification,
+        "emit_task_completed",
+        lambda *a, **k: {"status": "disabled", "reason": "no_completion_url"},
+    )
+
+    accepted = store.transition(
+        task["id"],
+        "frontend_accepted",
+        expected_revision=created["revision"],
+        summary="自动验收：自动检查与业务证据均已通过",
+        actor=Actor("user", "handoff-panel"),
+        event_type="frontend.accepted",
+    )
+    reverted = store.revert_auto_frontend_acceptance(
+        task["id"],
+        expected_revision=accepted["revision"],
+        reason="撤回自动验收：恢复到 verified",
+        actor=Actor("user", "cli"),
+    )
+    assert reverted["status"] == "verified"
+    events = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted((work / "events" / task["id"]).glob("*.json"))
+    ]
+    assert "audit.correction_recorded" in {e["type"] for e in events}
+    assert schema.errors_for("task", load_json(work / "tasks" / f"{task['id']}.json")) == []
+
+    # 人工前端验收（非自动验收）不能被这个更正入口撤回。
+    manual = store.transition(
+        task["id"],
+        "frontend_accepted",
+        expected_revision=reverted["revision"],
+        summary="前端验收通过",
+        actor=Actor("user", "frontend"),
+        event_type="frontend.accepted",
+    )
+    with pytest.raises(ConflictError):
+        store.revert_auto_frontend_acceptance(
+            task["id"],
+            expected_revision=manual["revision"],
+            reason="不应允许",
+            actor=Actor("user", "cli"),
+        )
+
+
 def test_expired_lease_can_be_taken_over(tmp_path):
     work, config, _backend, base_sha = build(tmp_path)
     store = TaskStore(work, config, actor=Actor("worker", "w1"))

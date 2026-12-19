@@ -431,6 +431,19 @@ def _secret_requirements(value, *, where: str) -> tuple[SecretRequirement, ...]:
     return tuple(result)
 
 
+def _script_argv(spec: dict, name: str) -> tuple[str, ...]:
+    """repo_script 的执行参数：脚本路径 + 登记的固定 args。
+
+    `argv` 以 argv 数组执行、不经过 shell、不做字符串拼接（见 checks.yaml 顶部
+    约束）。只有 `args` 是已审核登记表里的常量，不接受任务单提供的任何值。
+    旧配置没有 args 时行为与原来一致：只跑脚本本身。
+    """
+    extra = spec.get("args") or ()
+    if isinstance(extra, str) or not isinstance(extra, (list, tuple)):
+        raise ConfigError(f"checks.yaml: repo_scripts.{name}.args 必须是字符串数组")
+    return (spec["path"], *(str(item) for item in extra))
+
+
 @dataclass(frozen=True)
 class SuiteSpec:
     name: str
@@ -1003,7 +1016,7 @@ class Config:
             name: SuiteSpec(
                 name=name,
                 repo=spec["repo"],
-                argv=(spec["path"],),
+                argv=_script_argv(spec, name),
                 timeout_seconds=float(spec.get("timeout_seconds", 600)),
                 cwd=spec.get("cwd", "."),
                 serial_group=spec.get("serial_group"),

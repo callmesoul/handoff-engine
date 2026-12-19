@@ -17,6 +17,24 @@
 - **必须实测且无法由自动检查充分证明**：在草稿顶层开启 `require_business_evidence: true`，在 `acceptance.report` 写清场景、预期、执行方和最小证据。如需机器逐项核对，在 `acceptance.evidence_scenarios` 按 ID 配置标量 `expected`（默认必验，至少一项必验）。报告要求本身不是门禁；不要把同一断言同时配置为自动检查和人工实测门禁。
 - **还不确定哪里有问题**：先发调查单，写清要核对的事实和调查输出，不把定位、修复、部署和所有边界验收都绑在一起。
 
+#### A 类 / B 类：先分类，再写场景
+
+对每个必验场景先问一句：**能不能用一条已登记的命令从 dev 得到明确的 true/false？**
+
+- **A 类（能）**：必须写进 `acceptance.checks` 的 `repo_script` blocking 检查，**不得**开 `require_business_evidence`。这样 `deliver` 自己跑脚本、自己判定，任务不会停在 `deployed / awaiting_business_evidence`，也不需要人写证据报告。
+- **B 类（不能）**：才开 `require_business_evidence: true`，在 `acceptance.report` 约定场景、预期、执行方和最小证据；需要逐项机器核对时填 `acceptance.evidence_scenarios`。
+
+dropspot-api 已登记两个 A 类脚本（`tools/dev_evidence.py`，`config/checks.yaml` 有完整覆盖清单）。下表是**脚本实际打印的 check 名**，发单时 `acceptance.checks` / `evidence_scenarios` 的场景 ID 请直接使用这些名字；任务报告里自行起的别名（如 `qa-fixture-rebuilt`、`portal-permission-boundary`）不会被预检识别为已覆盖，不要凭别名断言覆盖：
+
+| 脚本名 | `--suite` | 已覆盖的场景 ID |
+| --- | --- | --- |
+| `dev-evidence-host-payout` | `host-payout` | `fixture-slot-selected`、`fixture-seed-consistent`、`small-payable`、`outstanding-no-confirm-evidence`、`fixture-untransferred`、`db-consistency-invariant`、`paid-real-confirmations-preserved`、`missing-bank-details`、`manual-confirm-idempotent`、`manual-confirm-conflict`、`boundary-unauth-401`、`boundary-badsession-401`、`boundary-nobilling-403`、`boundary-invalid-period-400`、`boundary-invalid-status-400`、`boundary-unknown-id-404`、`boundary-future-time-400` |
+| `dev-evidence-notification-inbox` | `notification-inbox` | `seed-deliver-inbox`、`list-filters`、`list-unread-filter`、`unread-count`、`mark-single`、`mark-single-idempotent`、`mark-all`、`account-isolation`、`sse-targeted`、`sse-refresh` |
+
+命中上表的场景写成人工证据，是最近一批任务反复需要补证的根因。发单前跑
+`python "$HANDOFF_ROOT/config/preflight_draft.py" <draft.json>`（返回 1 必须改草稿），
+它会拦截这类误配和同一断言的双重门禁。
+
 **需要阻断检查或逐场景证据校验时，发单前配置好。** Studio「新建任务」会把 `acceptance.checks` 初始化为空。用[结构化草稿](task-draft.example.json)及 `handoffctl create --from-file <draft.json> --source-path <前端仓库路径>` 创建，发单后用 `handoffctl show <id> --json` 核对实际配置。`amend` 可以在 `deployed` 或验收失败时修订检查契约，但不能补开顶层 `require_business_evidence`，也不能新增或改写已有的共享报告要求。未配置业务检查或证据门禁时，仅部署对齐也可能得到 `verified`；这既不证明业务通过，也不等于 `frontend_accepted`。
 
 ## 示例：Add Place 的 Spot 照片校验
@@ -36,6 +54,8 @@
 新建和追加使用独立测试数据；重跑前重置相应数据，避免前一场景影响后一场景。已有回归覆盖的直接引用，不另写一套或要求截图。发单时填实际接口、字段和错误码；历史兼容条件先确认，不要同时标成「必验」和「待确认」。
 
 ## 发单模板
+
+写完后先跑 `python "$HANDOFF_ROOT/config/preflight_draft.py" <draft.json>`，通过再 create。
 
 ```text
 标题：<业务动作 + 要修正的行为>

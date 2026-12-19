@@ -18,7 +18,7 @@ import sys
 from urllib.parse import urlsplit
 from pathlib import Path
 
-from . import acceptance_report, doctor, executil, ids, notification, schema, state
+from . import acceptance_report, doctor, draft_preflight, executil, ids, notification, schema, state
 from . import secrets as _secret_files
 from .codex_runner import CodexRunner
 from .config import Config, find_root
@@ -333,6 +333,13 @@ def cmd_create(args, config: Config) -> dict:
     scenario_errors = schema.evidence_scenario_errors(draft["acceptance"])
     if scenario_errors:
         raise SchemaError("业务证据场景的 expected 不是可核对的标量", errors=scenario_errors)
+    # 可脚本化场景不得落成人工业证据门禁，也不得同一断言双门禁；在写 Git 之前拦下。
+    preflight_errors = draft_preflight.preflight(draft)
+    if preflight_errors:
+        raise SchemaError(
+            "发单预检未通过：可脚本化场景被误配为人工证据门禁（详见 errors）",
+            errors=preflight_errors,
+        )
     # 草稿里的 contracts/<id>/ 是占位（含 openapi_diff 的 expected_path），落库前换真实路径
     resolve_id_placeholders(task_id, draft)
 
@@ -914,6 +921,20 @@ def cmd_accept(args, config: Config) -> dict:
         summary=args.reason or "前端验收通过",
         actor=Actor("user", args.actor or "cli"),
         event_type="frontend.accepted",
+    )
+    return _task_brief(updated)
+
+
+def cmd_unaccept(args, config: Config) -> dict:
+    """撤回机器自动签署的前端验收：frontend_accepted → verified（仅限自动验收）。"""
+    store = TaskStore(config.root, config, push=not args.no_push)
+    task = store.get(args.task_id)
+    expected = args.expected_revision if args.expected_revision is not None else task["revision"]
+    updated = store.revert_auto_frontend_acceptance(
+        args.task_id,
+        expected_revision=expected,
+        reason=args.reason or "撤回自动验收：恢复到 verified",
+        actor=Actor("user", args.actor or "cli"),
     )
     return _task_brief(updated)
 
@@ -2128,6 +2149,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--actor", default="cli")
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_accept)
+
+    p = _sub("unaccept", help="撤回机器自动签署的前端已验收，恢复到 verified（仅限自动验收记录）")
+    p.add_argument("task_id")
+    p.add_argument("--reason", default="撤回自动验收：恢复到 verified")
+    p.add_argument("--expected-revision", type=int)
+    p.add_argument("--actor", default="cli")
+    p.add_argument("--no-push", action="store_true")
+    p.set_defaults(func=cmd_unaccept)
 
     p = _sub("claim", help="认领任务（调试用）")
     p.add_argument("task_id")

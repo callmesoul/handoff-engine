@@ -1152,6 +1152,61 @@ class TaskStore:
             expected_revision=expected_revision,
         )
 
+    def revert_auto_frontend_acceptance(
+        self,
+        task_id: str,
+        *,
+        expected_revision: int,
+        reason: str,
+        actor: Actor | None = None,
+    ) -> dict:
+        """更正：把机器自动签署的 frontend_accepted 恢复为 verified。
+
+        正常状态机不允许 frontend_accepted → verified（见 state.ALLOWED 与测试）。
+        这里只对「最近一次 frontend.accepted 事件的 summary 是自动验收」的记录做
+        更正，不改正常前端验收的不可回退语义。用于撤回 auto_accept 误签的终态。
+        """
+        current = self._read(task_id)
+        if current["status"] != "frontend_accepted":
+            raise ConflictError(
+                f"{task_id}: 只有 frontend_accepted 才能撤回自动验收（当前 {current['status']}）",
+                task_id=task_id,
+            )
+        accepted = []
+        for path in sorted(self.event_dir(task_id).glob("*.json")):
+            try:
+                event = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                event.get("to_status") == "frontend_accepted"
+                and event.get("attempt") == current.get("attempt")
+            ):
+                accepted.append(event)
+        latest = accepted[-1] if accepted else {}
+        if "自动验收" not in str(latest.get("summary") or ""):
+            raise ConflictError(
+                f"{task_id}: 只能撤回机器自动签署的前端验收（最近一次验收不是自动验收）",
+                task_id=task_id,
+            )
+
+        def apply(task: dict) -> None:
+            if task["status"] != "frontend_accepted":
+                raise ConflictError(
+                    f"{task_id}: 状态已变化（当前 {task['status']}），撤回自动验收中止",
+                    task_id=task_id,
+                )
+            task["status"] = "verified"
+
+        return self._write(
+            task_id,
+            apply,
+            event_type="audit.correction_recorded",
+            summary=reason,
+            actor=actor,
+            expected_revision=expected_revision,
+        )
+
     def request_reverify(
         self,
         task_id: str,
