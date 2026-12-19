@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, rm, readFile, stat } from "node:fs/promises";
+import { mkdir, writeFile, mkdtemp, rm, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -68,8 +68,27 @@ const effectNames = [];
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
 
+  if (options.sessionIndexIds?.length) {
+    const runDir = join(dir, ".handoff-run");
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      join(runDir, "studio-sessions.jsonl"),
+      options.sessionIndexIds.map((id) => JSON.stringify({ session_id: id })).join("\n") + "\n",
+      "utf8",
+    );
+  }
+
   const sessionEvents = new EventEmitter();
   const prompts = [];
+  // 真实 Cordis 下未 inject 的服务不能用 ctx.approval 直接读（会抛
+  // cannot get property without inject）；这里用 getter 模拟，要求插件
+  // 通过 ctx.get 取服务。
+  const approvalService = {
+    policyCalls: [],
+    setPolicy(agent, policy) {
+      approvalService.policyCalls.push({ agent: agent.id, policy });
+    },
+  };
   const catalog = options.catalog ?? {
     default: { provider: "workbuddy", model: "deepseek-v4.1-flash", reasoningEffort: "high" },
     routableProviders: ["workbuddy"],
@@ -137,6 +156,7 @@ const effectNames = [];
       },
       wait: async () => ({ reason: "idle", state: { running: false } }),
       cancel: () => ({ accepted: true }),
+      list: async () => ({ items: options.sessionSummaries ?? [] }),
     },
     agentLoop: {
       // 每个创建/恢复的 agent 都记下来，测试才能查它 session 上追加了什么
@@ -183,14 +203,11 @@ const effectNames = [];
     modelController: {
       catalog: async () => catalog,
     },
-    approval: {
-      // 无人值守兜底会调它：记下来才能断言「走权限预设时不再二次改审批策略」，
-      // 否则那一下会把「完全权限」的标签又打回 custom。
-      policyCalls: [],
-      setPolicy(agent, policy) {
-        ctx.approval.policyCalls.push({ agent: agent.id, policy });
-      },
+    // 直接属性读在真实 Cordis 下会抛（未 inject）；断言走 approvalCalls。
+    get approval() {
+      throw new Error('cannot get property "approval" without inject');
     },
+    approvalCalls: approvalService.policyCalls,
     // 宿主权限服务默认不装：老测试断言的是「只写 sandbox/mode」的退回路径
     ...(options.permissionPresets ? { permissionPresets: options.permissionPresets } : {}),
     // 宿主的工作目录服务：默认不装（老测试断言的是「没有它也不影响执行」）。
@@ -243,7 +260,7 @@ const effectNames = [];
     },
     logger: { info: () => {}, warn: () => {}, debug: () => {} },
     // 可选服务入口：没装就返回 undefined，和真实 cordis 的 ctx.get 语义一致
-    get: (key) => ctx[key],
+    get: (key) => (key === "approval" ? approvalService : ctx[key]),
     ...(options.studioConcurrency !== undefined
       ? { studioConcurrency: async () => options.studioConcurrency }
       : {}),
@@ -268,17 +285,31 @@ const effectNames = [];
     // （ctx.sessions.create 已移除），这里给出最小可用的那一套。
     sessionData: {
       create: async (id) => ({ id }),
+      openCalls: [],
+      open: async (id, opts) => {
+        ctx.sessionData.openCalls.push({ id, opts });
+        throw new Error("unexpected sessionData.open");
+      },
     },
     sessions: {
-      prepare: (data, _options) => ({
-        id: data.id,
-        appended: [],
-        append(type, payload) { this.appended.push({ type, data: payload }); },
-      }),
+      live: new Map(),
+      created: [],
+      get: (id) => ctx.sessions.live.get(id),
+      prepare: (data, _options) => {
+        const session = {
+          id: data.id,
+          appended: [],
+          append(type, payload) { this.appended.push({ type, data: payload }); },
+        };
+        ctx.sessions.created.push(session);
+        return session;
+      },
       enter: () => () => {},
       announce: () => {},
       flush: async () => true,
     },
+    emitted: [],
+    emit: (event, ...args) => { ctx.emitted.push({ event, args }); },
     // 暴露事件注册表供测试触发 workspace/session-activity 守卫
     _testListeners: listeners,
   };
@@ -297,7 +328,7 @@ const effectNames = [];
     // 这里换成一个不会与真引擎相撞的高位端口；需要真端口时由调用方显式传入。
     enginePort: options.enginePort ?? 8799,
     pythonPath: options.pythonPath ?? "",
-    engineRoot: options.engineRoot ?? "",
+    engineRoot: options.engineRoot ?? (options.sessionIndexIds ? dir : ""),
     engineModulePath: options.engineModulePath ?? "",
     agentPreset: "standard",
     runTimeoutMs: 30_000,
@@ -675,6 +706,29 @@ test("插件重载后复用上一实例仍活着的 Agent，不再 resume（避�
   assert.equal(ctx.agentLoop.created.length, 0);
   assert.ok(prompts.some((p) => p.sessionId === previous.id), "prompt 应发到原会话 id");
   assert.deepEqual(previous.model.selections, [], "没换模型就不该写模型选择");
+});
+
+test("重载后补回历史会话摘要，但不占写句柄", async (t) => {
+  const id = "session-reload-summary";
+  const summary = {
+    sessionId: id, agentAvailable: false, running: false, blank: false,
+    updatedAt: 1, cwd: process.cwd(),
+  };
+  const { ctx } = await withPlugin(t, {
+    sessionIndexIds: [id],
+    sessionSummaries: [summary],
+  });
+  for (let i = 0; i < 50 && !ctx.emitted.some((e) => e.event === "api-session/added"); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(
+    ctx.emitted.filter((e) => e.event === "api-session/added").map((e) => e.args[0]),
+    [summary],
+  );
+  // 关键：只补客户端目录，不做 sessionData.open / sessions.prepare/enter。
+  // 否则原生 UI 续跑这条冷会话会撞 session/writer-held。
+  assert.deepEqual(ctx.sessionData.openCalls, []);
+  assert.deepEqual(ctx.sessions.created, []);
 });
 
 test("a second run is refused at the default limit of one", async (t) => {
@@ -1074,7 +1128,7 @@ test("a run switches through the host permission preset so the chip stays named"
   assert.equal(state.permissionPreset, "danger-full-access");
   // 预设已经带上了审批策略，就不能再用无人值守那手把它改成 never——那会把
   // 「完全权限」的标签打回 custom（沙箱 full + 审批 ask 对不上任何预设行）
-  assert.deepEqual(ctx.approval.policyCalls, []);
+  assert.deepEqual(ctx.approvalCalls, []);
 });
 
 test("a preset whose sandbox differs from the requested mode is not trusted", async (t) => {
@@ -1099,7 +1153,7 @@ test("a preset whose sandbox differs from the requested mode is not trusted", as
   const agent = ctx.agentLoop.created.at(-1);
   assert.deepEqual(agent.session.appended, [{ type: "sandbox/mode", data: { mode: "danger-full-access" } }]);
   // 退回路径下仍要保证无人值守：审批策略单改一次
-  assert.equal(ctx.approval.policyCalls.length, 1);
+  assert.equal(ctx.approvalCalls.length, 1);
 });
 
 test("a read-only preset is not used because it would ask for approval nobody answers", async (t) => {
@@ -1122,7 +1176,7 @@ test("a read-only preset is not used because it would ask for approval nobody an
   }
   assert.deepEqual(presets.applied, []);
   assert.equal(state.permissionPreset, null);
-  assert.equal(ctx.approval.policyCalls.length, 1);
+  assert.equal(ctx.approvalCalls.length, 1);
 });
 
 test("an unknown sandbox mode is ignored instead of forwarded", async (t) => {
@@ -1631,6 +1685,29 @@ function fakeLlm(text, seen) {
     },
   };
 }
+
+test("/conflict/resolve 的记录会话写入带 id 的 user/message", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, {
+    llm: fakeLlm('{"files":{"a.txt":"resolved"}}'),
+  });
+  const response = await call("/conflict/resolve", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "fix the conflict",
+      provider: "workbuddy",
+      model: "deepseek-v4.1-flash",
+      files: { "a.txt": "<<<<<<< HEAD" },
+    }),
+  });
+  assert.equal(response.status, 200);
+  const session = ctx.sessions.created.at(-1);
+  const message = session?.appended.find((event) => event.type === "user/message");
+  assert.ok(message, "记录会话里应当有一条 user/message");
+  assert.equal(typeof message.data.id, "string");
+  assert.ok(message.data.id.length > 0, "0.3.0-rc.4 读取持久化会话要求 message.id");
+  assert.equal(message.data.role, "user");
+});
 
 const EVIDENCE_BODY = {
   prompt: "write the evidence",

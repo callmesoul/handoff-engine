@@ -235,7 +235,7 @@ async function attachToWorkspace(ctx, run, agent, log) {
  * 把会话的当前目录挪进本轮的干活目录。
  *
  * 会话头 cwd 是共享根（见 {@link sharedWorkspaceRoot}），模型真正要改的文件在本轮的
- * worktree 里。`workingDirectory.set()` 追加一条 `working-directory/change`：之后
+ * worktree 里。`workingDirectory.set()` 追加一条 `workspace-root/change`：之后
  * bash / 文件工具的相对路径都基于它解析，而 header 保持共享根不动——工作区归属与
  * 干活目录因此可以各是各的。
  *
@@ -836,48 +836,39 @@ function apply(ctx, config) {
   const protectedSessions = new Set();
 
   /**
-   * 插件重载时补回来的「冷会话」：磁盘上有日志、但旧实例的 Agent 已被 fiber 卸载
-   * 回收、会话已从 `ctx.sessions` 摘掉。客户端 `sessions.retain()` 只认 catalog 里
-   * 的 id，这些会话不补回来就会报 `sessions.retain: unknown session …` 并从侧边栏消失。
+   * 插件重载后把历史任务会话摘要补回客户端目录。
    *
-   * 这里只把 Session 重新 enter 进 store（不建 Agent），所以开销很小。写句柄留在
-   * 本表里；真要续跑时先 release，再走正常的 `agents.resume()`，避免 writer-held。
+   * 旧实例的 Agent 随 fiber 卸载被回收时，DSH 会发 `api-session/removed`，客户端
+   * 目录随之删掉这些 id，`sessions.retain()` 就会报 `unknown session`。这些会话
+   * 在磁盘上仍是合法的冷会话，但**不能**为了补目录而重新 enter 到 `ctx.sessions`
+   * 并占着写句柄：DSH 0.3.0-rc.4 的原生 UI 打开冷会话发消息会走
+   * `sessionController.resolveAgent()` → `agents.resume()` →
+   * `sessionData.open(id, { mode: "write" })`，被插件占着写句柄就会得到
+   * `session/writer-held`。所以这里只把 `sessionController.list()` 返回的摘要重新
+   * 广播为 `api-session/added`：客户端目录恢复、不创建 Session、不占写句柄；真正
+   * 续跑时仍由正常的 `agents.resume()` 负责打开。
    */
-  const coldSessions = new Map();
-
-  /** 恢复一条冷会话到 `ctx.sessions`；已是 live、或恢复失败都安静跳过。 */
-  async function restoreColdSession(id) {
-    if (ctx.sessions?.get?.(id) !== undefined || coldSessions.has(id)) return;
-    const data = ctx.get?.("sessionData");
-    const sessions = ctx.sessions;
-    if (!data || typeof data.open !== "function" ||
-        !sessions || typeof sessions.prepare !== "function" ||
-        typeof sessions.enter !== "function" || typeof sessions.announce !== "function") return;
-    let writable;
+  async function readdColdSessionSummaries(ids) {
+    if (!ids.length || typeof ctx.emit !== "function") return;
+    if (typeof ctx.sessionController?.list !== "function") return;
+    let page;
     try {
-      writable = await data.open(id, { mode: "write" });
-      const session = sessions.prepare(writable, { mode: "restore" });
-      const detach = sessions.enter(session);
-      try {
-        sessions.announce(session);
-      } catch (error) {
-        detach?.();
-        throw error;
-      }
-      coldSessions.set(id, { data: writable, detach });
-    } catch (error) {
-      // 打不开/已损坏/被别的写者占用：放弃这一条，别让启动失败
-      try { await writable?.close?.(); } catch {}
+      page = await ctx.sessionController.list({}, AbortSignal.timeout(5000));
+    } catch {
+      return;
     }
-  }
-
-  /** 续跑前归还冷会话：摘出 store、关写句柄，随后 resume 才能重新 open(id,'write')。 */
-  async function releaseColdSession(id) {
-    const cold = coldSessions.get(id);
-    if (!cold) return;
-    coldSessions.delete(id);
-    try { cold.detach?.(); } catch {}
-    try { await cold.data?.close?.(); } catch {}
+    const wanted = new Set(ids);
+    for (const summary of page?.items ?? []) {
+      const id = summary?.sessionId;
+      if (typeof id !== "string" || !wanted.has(id)) continue;
+      if (ctx.sessions?.get?.(id) !== undefined) continue;
+      if (ctx.agents?.get?.(id) !== undefined) continue;
+      try {
+        ctx.emit("api-session/added", summary);
+      } catch {
+        // 目录补回失败不影响启动；客户端下次 list 仍会从磁盘读到会话
+      }
+    }
   }
 
   const token = () => (tokenPromise ??= resolveToken(config));
@@ -910,10 +901,10 @@ function apply(ctx, config) {
           // 跳过坏行
         }
       }
-      // 索引是追加写，靠后的行更新。倒序恢复，先保住最近用过的会话；
-      // 上限只影响「补回来多少条」，不影响归档守卫（守卫按全部 id 生效）。
+      // 索引是追加写，靠后的行更新。全部纳入归档守卫；摘要补回交给上面的
+      // readdColdSessionSummaries()，不持有任何会话写句柄。
       for (const id of ids.reverse()) protectedSessions.add(id);
-      for (const id of ids.slice(0, 80)) await restoreColdSession(id);
+      await readdColdSessionSummaries(ids);
     } catch {
       // 索引不存在或读不到：本次会话仍能靠 run 时 add 保护新任务
     }
@@ -1292,9 +1283,7 @@ function apply(ctx, config) {
         // `agentLoop.resume()` 自 0.2.3-alpha.4 起是私有的：创建与恢复都改走
         // `ctx.agents`（agent-loop 在启动时把自己的工厂注册进去）。语义不变——
         // 所有权绑在 retainedOwner()（默认 root），这样插件重载不会带走会话。
-        // 若这是本实例启动时补回的冷会话，先归还它占着的写句柄，否则 resume
-        // 再 open(id,'write') 只会拿到 writer-held。
-        await releaseColdSession(run.resumeSessionId);
+        // 冷会话不再由插件持有写句柄（只补客户端摘要），所以这里直接正常 resume。
         handle = await persistentAgents().resume({
           resumeSessionId: run.resumeSessionId,
           agentOptions,
@@ -1377,7 +1366,10 @@ function apply(ctx, config) {
       // 无人值守这个行为不丢。
       if (!run.permissionPreset) {
         try {
-          ctx.approval?.setPolicy?.(agent, "never");
+          // 用 ctx.get 读可选服务：approval 没有写进 inject，直接属性读在真实
+          // Cordis 里会抛「cannot get property without inject」，被下面的 catch
+          // 吞掉后无人值守兜底就静默失效（workspace-write 任务会卡在审批框）。
+          ctx.get?.("approval")?.setPolicy?.(agent, "never");
         } catch {
           // 没有 approval 服务的 profile 不影响执行
         }
@@ -1804,6 +1796,10 @@ function apply(ctx, config) {
         // This is a one-shot model call with no Agent and no tools.
         const session = await createRecordingSession(ctx, newSessionId());
         session.append("user/message", {
+          // 0.3.0-rc.4 的 Session 持久化校验要求每条 message 事件都有非空 id。
+          // 少了它，flush 当下能写进去，但下次读取会报「lacks an identified
+          // message」，这条记录会话在侧边栏里就是坏的。
+          id: `message-${randomUUIDish()}`,
           role: "user", content: [{ type: "text", text: prompt }], source: { kind: "user" },
         }, { surfaceOp: "append" });
         await ctx.sessions.flush(session);
