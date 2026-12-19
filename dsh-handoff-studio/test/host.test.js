@@ -619,6 +619,64 @@ test("续跑复用仍在册的会话句柄，不再重复 resume", async (t) => 
   });
 });
 
+test("任务 Agent 挂在进程 root 上，插件卸载不会带走会话", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
+  // 模拟真实 Cordis：ctx[root] 是不随插件 fiber 卸载的进程级上下文。
+  // 根上的 agents 服务记录「这次 create 是从 root 发起的」。
+  const createdOnRoot = [];
+  const root = {
+    effect: () => () => {},
+    get: (key) => (key === "agents" ? root.agents : undefined),
+    agents: {
+      create: async (opts) => {
+        createdOnRoot.push(opts.sessionId);
+        return ctx.agents.create(opts);
+      },
+      resume: async (opts) => {
+        createdOnRoot.push(opts.resumeSessionId);
+        return ctx.agents.resume(opts);
+      },
+    },
+  };
+  ctx[Symbol.for("cordis.root")] = root;
+
+  const handle = await _finishOneRun(call, auth);
+  assert.deepEqual(createdOnRoot, [handle.sessionId],
+    "会话必须由 root context 持有，否则插件重载时 fiber 卸载会 detachSession()");
+  assert.equal(ctx.agentLoop.disposed.length, 0);
+});
+
+test("插件重载后复用上一实例仍活着的 Agent，不再 resume（避免 writer-held）", async (t) => {
+  const { call, auth, ctx, prompts } = await withPlugin(t, { finalText: "ok" });
+  // 上一插件实例创建、由 root 持有、此刻仍在 agent 注册表里的会话
+  const previous = makeAgent("session-reloaded", process.cwd());
+  previous.session.recordedPreset = "standard";
+  ctx.agents.get = (id) => (id === previous.id ? previous : undefined);
+
+  const second = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd: process.cwd(), prompt: "continue", taskId: "ho-reload", attempt: 2,
+      resumeSessionId: previous.id,
+    }),
+  });
+  assert.equal(second.status, 202);
+  const h2 = await second.json();
+  assert.equal(h2.sessionId, previous.id);
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h2.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // 关键：重载后 retained 表是空的，但 Agent 还活着。再调 resume 会重新
+  // open(id,'write') 撞 writer-held；必须直接复用活着的那个。
+  assert.deepEqual(ctx.agentLoop.resumed, []);
+  assert.equal(ctx.agentLoop.created.length, 0);
+  assert.ok(prompts.some((p) => p.sessionId === previous.id), "prompt 应发到原会话 id");
+  assert.deepEqual(previous.model.selections, [], "没换模型就不该写模型选择");
+});
+
 test("a second run is refused at the default limit of one", async (t) => {
   const { call, auth } = await withPlugin(t, { finalText: "ok" });
   const body = JSON.stringify({ cwd: process.cwd(), prompt: "x" });

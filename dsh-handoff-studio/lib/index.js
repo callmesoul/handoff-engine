@@ -794,6 +794,34 @@ function apply(ctx, config) {
   let engine = null;
 
   /**
+   * 任务会话的 Agent 该由哪个 Cordis 上下文持有。
+   *
+   * 根因：`agents.create()` / `agents.resume()` 把 Agent 的生命周期绑在**调用方
+   * fiber** 上（agent-loop 的 `ownerCtx.effect`）。插件重载时该 fiber 被 dispose，
+   * effect teardown 会 abort → `detachSession()`，把会话从 `ctx.sessions` 摘掉。
+   * 客户端 `uiWorkspace.openSession()` 走的 `sessions.retain()` 只认自己 catalog 里
+   * 的 id，于是弹出 `sessions.retain: unknown session session-…`，侧边栏也跟着少一条。
+   *
+   * 插件注释里「不 dispose 句柄就能留住会话」只对进程内有效：fiber 卸载时的
+   * effect 回收绕过了插件自己的 dispose 判断。所以这里把句柄的 owner 换成进程级
+   * root context——它不随插件 fiber 卸载，会话就一直在 `ctx.sessions` 里。
+   *
+   * `keepTaskSessions: false` 时保持原语义（插件 fiber 持有、卸载即回收）。
+   */
+  const CORDIS_ROOT = Symbol.for("cordis.root");
+  function retainedOwner() {
+    if (config.keepTaskSessions === false) return ctx;
+    try {
+      const root = ctx?.[CORDIS_ROOT];
+      if (root && root !== ctx && typeof root.effect === "function") return root;
+    } catch {
+      // 没拿到 root（旧宿主/隔离 realm）就退回插件 fiber，行为同修复前
+    }
+    return ctx;
+  }
+  const persistentAgents = () => agentsOf(retainedOwner());
+
+  /**
    * 本插件跑过/正在跑的任务会话。归档守卫只认这张表，绝不靠猜测。
    *
    * DSH 左侧侧边栏的可见性由 `workspaceRegistry.archivedSessionIds` 决定：会话
@@ -806,6 +834,51 @@ function apply(ctx, config) {
    * 因此这里常驻一个守卫：只要会话 id 在这张表里，就永远拒绝归档它。
    */
   const protectedSessions = new Set();
+
+  /**
+   * 插件重载时补回来的「冷会话」：磁盘上有日志、但旧实例的 Agent 已被 fiber 卸载
+   * 回收、会话已从 `ctx.sessions` 摘掉。客户端 `sessions.retain()` 只认 catalog 里
+   * 的 id，这些会话不补回来就会报 `sessions.retain: unknown session …` 并从侧边栏消失。
+   *
+   * 这里只把 Session 重新 enter 进 store（不建 Agent），所以开销很小。写句柄留在
+   * 本表里；真要续跑时先 release，再走正常的 `agents.resume()`，避免 writer-held。
+   */
+  const coldSessions = new Map();
+
+  /** 恢复一条冷会话到 `ctx.sessions`；已是 live、或恢复失败都安静跳过。 */
+  async function restoreColdSession(id) {
+    if (ctx.sessions?.get?.(id) !== undefined || coldSessions.has(id)) return;
+    const data = ctx.get?.("sessionData");
+    const sessions = ctx.sessions;
+    if (!data || typeof data.open !== "function" ||
+        !sessions || typeof sessions.prepare !== "function" ||
+        typeof sessions.enter !== "function" || typeof sessions.announce !== "function") return;
+    let writable;
+    try {
+      writable = await data.open(id, { mode: "write" });
+      const session = sessions.prepare(writable, { mode: "restore" });
+      const detach = sessions.enter(session);
+      try {
+        sessions.announce(session);
+      } catch (error) {
+        detach?.();
+        throw error;
+      }
+      coldSessions.set(id, { data: writable, detach });
+    } catch (error) {
+      // 打不开/已损坏/被别的写者占用：放弃这一条，别让启动失败
+      try { await writable?.close?.(); } catch {}
+    }
+  }
+
+  /** 续跑前归还冷会话：摘出 store、关写句柄，随后 resume 才能重新 open(id,'write')。 */
+  async function releaseColdSession(id) {
+    const cold = coldSessions.get(id);
+    if (!cold) return;
+    coldSessions.delete(id);
+    try { cold.detach?.(); } catch {}
+    try { await cold.data?.close?.(); } catch {}
+  }
 
   const token = () => (tokenPromise ??= resolveToken(config));
 
@@ -825,17 +898,22 @@ function apply(ctx, config) {
       if (!root) return;
       const path = join(root, ".handoff-run", "studio-sessions.jsonl");
       const text = await readFile(path, "utf8");
+      const ids = [];
       for (const line of text.split("\n")) {
         if (!line.trim()) continue;
         try {
           const row = JSON.parse(line);
           if (row && typeof row.session_id === "string" && row.session_id.startsWith("session-")) {
-            protectedSessions.add(row.session_id);
+            if (!ids.includes(row.session_id)) ids.push(row.session_id);
           }
         } catch {
           // 跳过坏行
         }
       }
+      // 索引是追加写，靠后的行更新。倒序恢复，先保住最近用过的会话；
+      // 上限只影响「补回来多少条」，不影响归档守卫（守卫按全部 id 生效）。
+      for (const id of ids.reverse()) protectedSessions.add(id);
+      for (const id of ids.slice(0, 80)) await restoreColdSession(id);
     } catch {
       // 索引不存在或读不到：本次会话仍能靠 run 时 add 保护新任务
     }
@@ -1009,7 +1087,9 @@ function apply(ctx, config) {
    */
   function applySandboxMode(run) {
     if (!run.sandbox) return null;
-    const agent = run.handle?.agent;
+    // 续跑一个「上一插件实例创建、现在仍活着」的会话时没有本地 handle，
+    // 从 agent 注册表里取同一个对象即可。
+    const agent = run.agent ?? run.handle?.agent ?? ctx.agents?.get?.(run.sessionId);
     const session = agent?.session;
     if (!session || typeof session.append !== "function") {
       // 拿不到 session 就没法保证隔离真的生效，明确失败比假装成功好
@@ -1152,6 +1232,8 @@ function apply(ctx, config) {
     });
 
     let handle = null;
+    /** 本轮实际使用的 Agent：可能来自本进程新建的 handle，也可能来自上一实例遗留的活跃注册表。 */
+    let agent = null;
     try {
       const agentOptions = {};
       if (run.provider) agentOptions.provider = run.provider;
@@ -1163,9 +1245,31 @@ function apply(ctx, config) {
       const setup = presetSetup(run);
       // 复用仍在册的句柄：它已持有会话写句柄、且会话还在 ctx.sessions 里，
       // 直接接着派活即可；再去 resume 会因写句柄被占用而失败（见 retained 注释）。
+      // 插件重载后 retained 是空的，但 root context 持有的 Agent 仍然活着、会话也还在
+      // `ctx.sessions` 里。这种时候绝不能再走 resume()：它会重新 open(id,'write')，
+      // 而写句柄正被那个活跃 Agent 占着，只会拿到 writer-held。
+      const live = run.resumeSessionId ? ctx.agents?.get?.(run.resumeSessionId) : null;
       const reused = run.resumeSessionId ? retained.get(run.resumeSessionId) : null;
-      if (reused) {
+      if (live) {
+        agent = live;
+        run.sessionId = run.resumeSessionId;
+        if (run.model) {
+          try {
+            const current = agent.model?.current?.() ?? {};
+            const selection = {
+              provider: run.provider || current.provider || "",
+              model: run.model,
+            };
+            if (run.effort) selection.reasoningEffort = run.effort;
+            if (selection.provider) agent.model?.select?.(selection);
+          } catch {
+            // 切模型失败不阻断续跑：沿用会话当前模型即可
+          }
+        }
+        pushLine(run, `▶ 接着上一轮 DSH 会话 ${run.sessionId}（原 Agent 仍在册，上下文不丢）`);
+      } else if (reused) {
         handle = reused;
+        agent = handle.agent;
         run.sessionId = run.resumeSessionId;
         // 复用的是同一个仍活着的 agent，不会像 resume 那样重设 agentOptions；把面板
         // 这轮选的模型用 model.select 落成会话的持久选择（DSH 会自动插一条换模型提示），
@@ -1187,16 +1291,20 @@ function apply(ctx, config) {
       } else if (run.resumeSessionId) {
         // `agentLoop.resume()` 自 0.2.3-alpha.4 起是私有的：创建与恢复都改走
         // `ctx.agents`（agent-loop 在启动时把自己的工厂注册进去）。语义不变——
-        // 同一个 owner 上下文、同样的 AgentHandle，所有权仍绑在调用方。
-        handle = await agentsOf(ctx).resume({
+        // 所有权绑在 retainedOwner()（默认 root），这样插件重载不会带走会话。
+        // 若这是本实例启动时补回的冷会话，先归还它占着的写句柄，否则 resume
+        // 再 open(id,'write') 只会拿到 writer-held。
+        await releaseColdSession(run.resumeSessionId);
+        handle = await persistentAgents().resume({
           resumeSessionId: run.resumeSessionId,
           agentOptions,
           ...(setup ? { setup } : {}),
           signal: controller.signal,
         });
+        agent = handle.agent;
         run.sessionId = handle.agent.id;
       } else {
-        handle = await agentsOf(ctx).create({
+        handle = await persistentAgents().create({
           sessionId: run.sessionId,
           // 会话头挂**共享根**（见 sharedWorkspaceRoot）：这是工作区归属的唯一依据，
           // 每个任务各自一个 worktree 的话，左侧就会一单一文件夹。宿主挪不动当前
@@ -1209,10 +1317,13 @@ function apply(ctx, config) {
           ...(setup ? { setup } : {}),
           signal: controller.signal,
         });
+        agent = handle.agent;
       }
       run.handle = handle;
+      run.agent = agent;
       // 只有真正新建/装载成功的句柄才留存；复用的早已在表里，别重复登记。
-      if (!reused) retained.set(run.sessionId, handle);
+      // live 分支没有本地 handle（Agent 由 root context 持有），也无需登记。
+      if (handle && !reused) retained.set(run.sessionId, handle);
       // 纳入归档守卫：从这一刻起，无论任务跑到哪一阶段（含跑完后的空闲窗口），
       // 宿主都无法把这个会话塞进归档集合。面板里"任务会话不消失"靠的是这道
       // 常驻拦阻，不是开跑时那一次 unarchive。
@@ -1225,7 +1336,7 @@ function apply(ctx, config) {
       // 绕过了那一步——会话头里 cwd 是对的、文件也落在对的目录下，但没有登记进
       // 任何 workspace，界面上就归到「未归属」。补上这一步，任务会话才会出现在
       // 对应项目的工作区分组里。
-      await attachToWorkspace(ctx, run, handle.agent, (text) => pushLine(run, text));
+      await attachToWorkspace(ctx, run, agent, (text) => pushLine(run, text));
 
       // 归档集合是「界面可见性」的开关：进了那个数组，侧边栏就不列这个会话，
       // 任务还在、日志也还在，但人已经找不到它了。studio 的任务会话必须在跑完、
@@ -1242,7 +1353,7 @@ function apply(ctx, config) {
 
       // 会话头是共享根，人真正要改的文件在本轮的 worktree：把当前目录挪过去。
       // 必须早于 prompt——晚一步第一轮就在错的目录里跑了。
-      await enterTaskDirectory(ctx, run, handle.agent, (text) => pushLine(run, text));
+      await enterTaskDirectory(ctx, run, agent, (text) => pushLine(run, text));
 
       // 访问权限隔离要在 Agent 干活之前就位：它作用于此后的每一次受限调用
       // （bash / fs / terminal），晚一步就等于第一轮无隔离地跑过。
@@ -1266,7 +1377,7 @@ function apply(ctx, config) {
       // 无人值守这个行为不丢。
       if (!run.permissionPreset) {
         try {
-          ctx.approval?.setPolicy?.(handle.agent, "never");
+          ctx.approval?.setPolicy?.(agent, "never");
         } catch {
           // 没有 approval 服务的 profile 不影响执行
         }
@@ -1276,7 +1387,7 @@ function apply(ctx, config) {
       // select()。新宿主上 setup 已经把组成挂好，run.preset 非空，跳过。
       if (config.agentPreset && !run.preset && run.presetTarget) {
         try {
-          run.preset = await ctx.agentPresets.select(handle.agent, run.presetTarget);
+          run.preset = await ctx.agentPresets.select(agent, run.presetTarget);
           pushLine(run, `▶ 执行组成：${run.preset ?? run.presetTarget}`);
         } catch (error) {
           throw presetFailure(run.presetTarget, error);
