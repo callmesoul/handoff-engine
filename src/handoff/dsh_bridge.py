@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .errors import ConfigError, ExecutionError
-from .http_client import HttpClient
+from .http_client import HttpClient, Response
 from .sanitize import clean
 
 #: 插件默认注册的前缀路由。
@@ -241,7 +241,7 @@ def _error_code(body: str) -> str:
 
 
 class DshBridge:
-    """向 DSH 宿主插件投递一条 prompt。"""
+    """向 DSH 宿主插件投递 prompt 或交接到同项目的新会话。"""
 
     def __init__(self, url: str, token: str, *, timeout: float = 60.0, client: HttpClient | None = None,
                  origin: BridgeOrigin | None = None):
@@ -291,9 +291,51 @@ class DshBridge:
         }
         if provider is not None and model is not None:
             body.update({"provider": provider, "model": model})
+        response = self._post_json(self.url, body, session_id=session_id)
+        return response.json() if response.body.strip() else {"accepted": True}
+
+    def start_session(
+        self,
+        source_session_id: str,
+        text: str,
+        *,
+        request_id: str,
+        title: str | None = None,
+    ) -> dict:
+        """创建同项目新会话并入队说明；稳定 requestId 由宿主持久化去重。"""
+        source_session_id = _start_field(source_session_id, "sourceSessionId")
+        request_id = _start_field(request_id, "requestId")
+        if not isinstance(text, str) or not text.strip():
+            raise ConfigError("DSH 新会话 text 不能为空")
+        body = {"sourceSessionId": source_session_id, "requestId": request_id, "text": text}
+        if title is not None:
+            body["title"] = _start_field(title, "title")
+        # discover_bridge 产出的 URL 指向 /prompt；只换最后一级，保留自定义前缀。
+        if not self.url.endswith("/prompt"):
+            raise ConfigError("DSH 桥接地址必须以 /prompt 结尾才能派生新会话路由")
+        url = self.url[: -len("/prompt")] + "/start-session"
+        response = self._post_json(url, body, session_id=source_session_id, start_session=True)
+        try:
+            result = response.json()
+        except (TypeError, ValueError) as exc:
+            raise ExecutionError("DSH 新会话回执不是有效 JSON：请更新或重载 dsh-handoff-bridge 插件") from exc
+        required = ("sessionId", "sourceSessionId", "requestId", "workspaceId", "cwd")
+        if (
+            not isinstance(result, dict)
+            or result.get("accepted") is not True
+            or any(not isinstance(result.get(key), str) or not result[key].strip() for key in required)
+            or result["sourceSessionId"] != source_session_id
+            or result["requestId"] != request_id
+            or result["sessionId"] == source_session_id
+        ):
+            raise ExecutionError("DSH 新会话回执缺失或不匹配：不能确认说明已交接，请使用相同 requestId 重试")
+        # 不传播宿主额外字段，避免 CLI 意外回显提示正文或其他内部信息。
+        return {"accepted": True, **{key: result[key] for key in required}}
+
+    def _post_json(self, url: str, body: dict, *, session_id: str, start_session: bool = False) -> Response:
         response = self._client.request(
             "POST",
-            self.url,
+            url,
             headers={
                 "Content-Type": "application/json; charset=utf-8",
                 "Authorization": f"Bearer {self.token}",
@@ -302,7 +344,12 @@ class DshBridge:
             body=json.dumps(body, ensure_ascii=False),
         )
         if response.status == 200:
-            return response.json() if response.body.strip() else {"accepted": True}
+            return response
+        code = _error_code(response.body)
+        missing_route = (
+            "DSH 新会话桥接路由不存在：请更新并重载 dsh-handoff-bridge 插件"
+            if start_session else _MISSING_ROUTE
+        )
         if response.status == 401:
             raise ExecutionError(
                 "DSH 桥接拒绝令牌：检查 handoff 与 dsh-handoff-bridge 是否用同一个令牌文件",
@@ -312,18 +359,36 @@ class DshBridge:
             raise ExecutionError("DSH 桥接只接受本机连接", stderr=clean(response.body, 300))
         if response.status == 404:
             # 插件对「会话不存在」也回 404，和「路由不存在」撞车——看 body 里的 code。
-            if _error_code(response.body) == "session/not-found":
+            if start_session and code == "workspace/not-found":
                 raise ExecutionError(
-                    f"DSH 会话不存在: {session_id}（会话可能已删除或归档）",
-                    stderr=clean(response.body, 300),
+                    "DSH 新会话工作区不存在：请确认源会话当前目录属于已登记且仍可用的项目",
+                    stderr=clean(response.body, 300), remote_code=code,
                 )
-            raise ExecutionError(_MISSING_ROUTE + self._stale_hint(), stderr=clean(response.body, 300))
+            if code == "session/not-found":
+                label = "源会话" if start_session else "会话"
+                missing_session = session_id
+                if start_session:
+                    payload = response.json()
+                    target = payload.get("sessionId") if isinstance(payload, dict) else None
+                    if isinstance(target, str) and target and target != session_id:
+                        label, missing_session = "目标会话", target
+                raise ExecutionError(
+                    f"DSH {label}不存在: {missing_session}（会话可能已删除或归档）",
+                    stderr=clean(response.body, 300), remote_code=code,
+                )
+            if start_session and code:
+                raise ExecutionError(
+                    f"DSH 新会话桥接返回 HTTP 404: {code}",
+                    stderr=clean(response.body, 300), remote_code=code,
+                )
+            raise ExecutionError(missing_route + self._stale_hint(), stderr=clean(response.body, 300))
         if response.status == 405:
             # 插件没注册路由时，请求会落到 DSH 的 SPA fallback（只收 GET/HEAD）。
-            raise ExecutionError(_MISSING_ROUTE + self._stale_hint(), stderr=clean(response.body, 300))
+            raise ExecutionError(missing_route + self._stale_hint(), stderr=clean(response.body, 300))
         raise ExecutionError(
             f"DSH 桥接返回 HTTP {response.status}",
             stderr=clean(response.body, 800),
+            **({"remote_code": code} if code else {}),
         )
 
     def health(self) -> dict:
@@ -332,3 +397,9 @@ class DshBridge:
         if response.status != 200:
             raise ExecutionError(f"DSH 桥接健康检查失败: HTTP {response.status}", stderr=clean(response.body, 300))
         return response.json()
+
+
+def _start_field(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ConfigError(f"DSH 新会话 {name} 必须是非空且不含控制字符的字符串")
+    return value.strip()

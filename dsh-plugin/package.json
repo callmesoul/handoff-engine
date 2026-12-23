@@ -1,24 +1,29 @@
 {
   "name": "dsh-handoff-bridge",
-  "version": "0.1.0",
-  "description": "DSH 宿主插件：接收 handoff 前端监听器的完成事件，经 sessionController.prompt 排回原会话",
+  "version": "0.2.0",
+  "description": "DSH handoff 桥接：完成通知回推原会话，并在同项目自动创建后续发单会话",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
+    "locale",
+    "icon.svg",
     "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
+    "dsh": "^0.3.0-rc.4",
     "node": "^22.19.0 || >=24.0.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=0.1.7-rc.1 <0.3.0-0"
+    "@deepseek-ai/cordis": "~4.2.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -26,7 +31,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/bridge.test.js"
+    "test": "node --test test/*.test.js"
   },
   "dsh": {
     "bundle": {

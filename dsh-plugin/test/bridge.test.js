@@ -176,7 +176,7 @@ after(async () => {
 
 test("plugin exports the Cordis shape", () => {
   assert.equal(name, "dsh-handoff-bridge");
-  assert.deepEqual(inject, ["webServer", "sessionController"]);
+  assert.deepEqual(inject, ["webServer", "sessionController", "workspaceRegistry", "workingDirectory"]);
   assert.equal(typeof apply, "function");
   // 手写的 Standard Schema：cordis 只读 Config["~standard"].validate。
   assert.equal(typeof Config["~standard"].validate, "function");
@@ -584,15 +584,62 @@ test("unknown paths 404 and non-POST 405", async () => {
   }
 });
 
-test("only the two bridge endpoints are registered and both are released on unload", () => {
+test("only the three bridge endpoints are registered and all are released on unload", () => {
   const { ctx, routes, effects } = fakeContext();
   apply(ctx, parse({ path: "/custom/bridge/", token: "t0ken" }));
   assert.deepEqual(routes.map(({ kind, path, auth }) => ({ kind, path, auth })), [
     { kind: "exact", path: "/custom/bridge/health", auth: "anonymous" },
     { kind: "exact", path: "/custom/bridge/prompt", auth: "anonymous" },
+    { kind: "exact", path: "/custom/bridge/start-session", auth: "anonymous" },
   ]);
   for (const { label, disposer } of effects) {
     if (label !== "handoff-bridge: endpoint") disposer();
   }
   assert.equal(routes.length, 0);
+});
+
+test("start-session HTTP requires authentication and dispatches the new envelope", async () => {
+  const { ctx, routes, prompts } = fakeContext();
+  const source = { header: { cwd: workspace } };
+  const sessions = new Map([["session-source", source]]);
+  const created = [];
+  const owner = { id: "workspace-1", path: workspace, async attachSession() {} };
+  ctx.get = () => undefined;
+  ctx.workingDirectory = { get: (session) => session.header.cwd, host: () => undefined };
+  ctx.workspaceRegistry = { resolveByPath: async () => owner, get: () => owner };
+  ctx.sessionController.resolveAgent = async (id) => sessions.has(id)
+    ? { agent: { session: sessions.get(id) } }
+    : { error: Object.assign(new Error("not found"), { code: "session/not-found" }) };
+  ctx.sessionController.create = async (request) => {
+    created.push(request);
+    sessions.set(request.sessionId, { header: { cwd: workspace } });
+    return { sessionId: request.sessionId };
+  };
+  apply(ctx, parse({ token: "t0ken", sessionStateDir: join(workspace, "http-start") }));
+  const server = await serve(ctx, routes);
+  try {
+    const url = `${server.origin}/v1/handoff/dsh/start-session`;
+    const body = { sourceSessionId: "session-source", requestId: "http-task-2", text: "只发本单" };
+    assert.equal((await fetch(url, { method: "POST", body: JSON.stringify(body) })).status, 401);
+    const post = (value) => fetch(url, { method: "POST", headers: { Authorization: "Bearer t0ken" }, body: JSON.stringify(value) });
+    assert.equal((await post({ ...body, cwd: "/another/project" })).status, 400);
+    assert.equal(created.length, 0);
+    const response = await post(body);
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.accepted, true);
+    assert.equal(result.workspaceId, owner.id);
+    assert.equal(result.cwd, workspace);
+    assert.equal(prompts[0].sessionId, result.sessionId);
+    assert.deepEqual(await (await post(body)).json(), result);
+    assert.equal(created.length, 1);
+    assert.equal(prompts.length, 1);
+    const conflict = await post({ ...body, text: "changed" });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "handoff/request-conflict");
+    const health = await (await fetch(`${server.origin}/v1/handoff/dsh/health`)).json();
+    assert.ok(health.capabilities.includes("start-session"));
+  } finally {
+    await server.close();
+  }
 });

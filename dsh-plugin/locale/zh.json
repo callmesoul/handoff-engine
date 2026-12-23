@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Handoff 会话桥接",
+    "description": "将交接任务完成通知回推原 DSH 会话。通过 handoffctl start-session 在源项目新建独立会话并投递下一张任务的发单说明，稳定 request id 防止重试重复建会话。说明入队不代表任务已创建；新会话仍需 preflight 和 create。要求本地执行宿主及已登记工作区，新会话使用 profile 默认模型。"
+  }
+}

@@ -24,12 +24,13 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { createSessionStarter, normalizeStartSession } from "./start-session.js";
 
 /** Stable Cordis plugin name. */
 const name = "dsh-handoff-bridge";
 
 /** Services required before the route can be claimed. */
-const inject = ["webServer", "sessionController"];
+const inject = ["webServer", "sessionController", "workspaceRegistry", "workingDirectory"];
 
 /** 端点文件格式版本；改结构时一起改。 */
 const ENDPOINT_VERSION = 1;
@@ -39,6 +40,7 @@ const FIELDS = {
   token: { kind: "string", fallback: "", check: () => true },
   tokenFile: { kind: "string", fallback: "", check: () => true },
   endpointFile: { kind: "string", fallback: "", check: () => true },
+  sessionStateDir: { kind: "string", fallback: "", check: () => true },
   maxBodyBytes: {
     kind: "number",
     fallback: 64 * 1024,
@@ -200,7 +202,7 @@ function sendJSON(res, status, body) {
 
 /** Map a session-controller failure onto the HTTP status the listener retries on. */
 function statusOfRemoteError(code) {
-  if (code === "session/not-found") return 404;
+  if (code === "session/not-found" || code === "workspace/not-found") return 404;
   if (
     code === "gateway/bad-request" ||
     code === "session/invalid-time-zone" ||
@@ -334,7 +336,9 @@ function apply(ctx, config) {
   const prefix = config.path.endsWith("/") ? config.path.slice(0, -1) : config.path;
   const promptPath = `${prefix}/prompt`;
   const healthPath = `${prefix}/health`;
+  const startSessionPath = `${prefix}/start-session`;
   const endpointFile = config.endpointFile || defaultEndpointFile();
+  const startSession = createSessionStarter(ctx, config.sessionStateDir || join(dshHome(), "handoff-session-starts"));
   let tokenPromise;
 
   const token = () => (tokenPromise ??= resolveToken(config));
@@ -359,11 +363,13 @@ function apply(ctx, config) {
         ok: true,
         name,
         path: promptPath,
+        startSessionPath,
+        capabilities: ["prompt", "start-session"],
         ...(typeof port === "number" && port > 0 ? { port } : {}),
       });
       return;
     }
-    if (target.pathname !== promptPath) {
+    if (target.pathname !== promptPath && target.pathname !== startSessionPath) {
       sendJSON(res, 404, { error: "unknown bridge endpoint" });
       return;
     }
@@ -379,7 +385,8 @@ function apply(ctx, config) {
     }
     let envelope;
     try {
-      envelope = normalizePrompt(JSON.parse(await readBody(req, config.maxBodyBytes)));
+      const body = JSON.parse(await readBody(req, config.maxBodyBytes));
+      envelope = target.pathname === startSessionPath ? normalizeStartSession(body) : normalizePrompt(body);
     } catch (error) {
       sendJSON(res, error.status ?? 400, { error: error.message });
       return;
@@ -391,6 +398,10 @@ function apply(ctx, config) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), config.promptTimeoutMs);
     try {
+      if (target.pathname === startSessionPath) {
+        sendJSON(res, 200, await startSession(envelope, controller.signal));
+        return;
+      }
       if (envelope.provider !== undefined) {
         await ctx.sessionController.selectModel({
           sessionId: envelope.sessionId,
@@ -411,18 +422,19 @@ function apply(ctx, config) {
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "gateway/internal";
       ctx.logger?.warn?.(error);
-      sendJSON(res, statusOfRemoteError(code), {
+      sendJSON(res, error.status ?? statusOfRemoteError(code), {
         error: error?.message ?? String(error),
         code,
+        ...(typeof error.sessionId === "string" ? { sessionId: error.sessionId } : {}),
       });
     } finally {
       clearTimeout(timer);
     }
   };
 
-  // 监听器没有 DSH 登录态。仅这两个端点交给插件鉴权：两者默认限本机，
+  // 调用方没有 DSH 登录态。仅这些端点交给插件鉴权：默认限本机，
   // 投递还必须通过上面的共享 Bearer 令牌校验。
-  for (const path of [healthPath, promptPath]) {
+  for (const path of [healthPath, promptPath, startSessionPath]) {
     ctx.effect(
       () => ctx.webServer.register({ kind: "exact", path, auth: "anonymous", handler: handle }),
       `handoff-bridge: route ${path}`,
@@ -453,6 +465,7 @@ function apply(ctx, config) {
       url,
       origin,
       path: promptPath,
+      startSessionPath,
       pid: process.pid,
       updatedAt: new Date().toISOString(),
     });

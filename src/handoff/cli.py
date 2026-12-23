@@ -27,6 +27,7 @@ from .deployment_evidence import (
     PENDING_DEPLOYMENT, delivery_identity, deployment_target, has_deployment_evidence,
     require_snapshot, set_aligned_deployment, unmerged_pr,
 )
+from .dsh_bridge import DshBridge
 from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError, TransitionError
 from .frontend_session import FrontendDispatcher, FrontendSessions
 from .gitcmd import git, resolve_remote_ref, run
@@ -1922,6 +1923,64 @@ def cmd_session(args, config: Config) -> dict:
     }
 
 
+def cmd_start_session(args, config: Config) -> dict:
+    """把发单说明交给同项目 DSH 新会话；本命令不创建交接任务。"""
+    source_session = args.source_session if args.source_session is not None else os.environ.get("DSH_SESSION_ID", "")
+    for name, value in (("source-session", source_session), ("request-id", args.request_id), ("title", args.title)):
+        if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise SchemaError(f"--{name} 不能含控制字符")
+    source_session = source_session.strip()
+    if not source_session:
+        raise SchemaError("缺少 DSH 源会话：请从 DSH 会话执行，或显式传 --source-session")
+    request_id = args.request_id.strip()
+    if not request_id:
+        raise SchemaError("--request-id 不能为空；重试必须复用同一个 request id")
+    source_path = Path(args.source_path).expanduser().resolve()
+    if not source_path.is_dir():
+        raise SchemaError(f"前端工作区不存在或不是目录: {source_path}")
+    prompt_path = Path(args.from_file).expanduser()
+    try:
+        text = prompt_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise SchemaError(f"无法读取 UTF-8 发单说明: {prompt_path}") from exc
+    if not text.strip():
+        raise SchemaError("发单说明不能为空")
+    title = args.title.strip() if args.title is not None else None
+    if title == "":
+        raise SchemaError("--title 不能为空")
+    # 路径属于 CLI 环境。宿主仍以源会话定位 workspace/cwd，不接收外部 cwd 覆盖。
+    context = (
+        "前端交接上下文（以下路径属于 handoffctl 执行环境，不用于切换 DSH 项目）：\n"
+        f"前端仓库 --source-path: {source_path}\n"
+        f"交接仓 --root: {config.root}\n\n"
+    )
+    bridge = DshBridge.from_config(
+        url=config.notifications.dsh_bridge_url,
+        token_env=config.notifications.dsh_bridge_token_env,
+        timeout=max(60.0, config.notifications.request_timeout_seconds),
+    )
+    try:
+        result = bridge.start_session(source_session, context + text, request_id=request_id, title=title)
+    except ExecutionError as exc:
+        exc.context.update(
+            source_session_id=source_session,
+            request_id=request_id,
+            note="结果未确认时，先用相同 request-id、说明和参数重试或核实目标会话；确认未交接前不得另建会话或在旧会话补发",
+        )
+        raise
+    return {
+        "accepted": True,
+        "handoff_status": "queued",
+        "executor": "dsh",
+        "session_id": result["sessionId"],
+        "source_session_id": result["sourceSessionId"],
+        "request_id": result["requestId"],
+        "workspace_id": result["workspaceId"],
+        "cwd": result["cwd"],
+        "note": "新会话已接收发单说明；交接任务是否创建须以新会话的 create 结果为准",
+    }
+
+
 def cmd_notify(args, config: Config) -> dict:
     """把一句话推进已有的 Codex 会话（codex queue）。
 
@@ -2271,6 +2330,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = _sub("session", help="查看任务背后的 Codex 会话与 resume 命令")
     p.add_argument("task_id")
     p.set_defaults(func=cmd_session)
+
+    p = _sub("start-session", help="在同项目新建 DSH 会话并投递发单说明（不直接创建任务）")
+    p.add_argument("--from-file", required=True, help="UTF-8 发单说明文本，不是任务草稿 JSON")
+    p.add_argument("--source-path", required=True, help="当前前端仓库路径，写入新会话的发单上下文")
+    p.add_argument("--request-id", required=True, help="逻辑发单请求的稳定 ID；重试必须复用")
+    p.add_argument("--source-session", help="DSH 源会话 id（默认 DSH_SESSION_ID）")
+    p.add_argument("--title", help="可选的新会话标题")
+    p.set_defaults(func=cmd_start_session)
 
     p = _sub("notify", help="把一句话推进已有的 Codex 会话（codex queue）")
     p.add_argument("--thread", required=True)

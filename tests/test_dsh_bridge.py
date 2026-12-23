@@ -385,3 +385,104 @@ def test_bridge_rejects_partial_model_override():
     )
     with pytest.raises(ConfigError, match="provider"):
         bridge.post("session-abc", "hello", request_id="evt-1", provider="deepseek-account")
+
+
+def started_session():
+    return {
+        "accepted": True,
+        "sessionId": "session-child",
+        "sourceSessionId": "session-origin",
+        "requestId": "handoff-next-1",
+        "workspaceId": "workspace-web",
+        "cwd": "/projects/web",
+    }
+
+
+def test_bridge_start_session_posts_under_custom_prefix():
+    seen = {}
+
+    class Client:
+        def request(self, method, url, *, headers=None, body=None, max_redirects=3):
+            seen.update(method=method, url=url, headers=headers, body=json.loads(body))
+            from handoff.http_client import Response
+            return Response(200, url, {}, json.dumps({**started_session(), "text": "do not echo"}))
+
+    bridge = DshBridge("http://127.0.0.1:1/custom/bridge/prompt", "tok", client=Client())
+    result = bridge.start_session("session-origin", "发起后续任务", request_id="handoff-next-1", title="独立任务")
+
+    assert seen["method"] == "POST"
+    assert seen["url"] == "http://127.0.0.1:1/custom/bridge/start-session"
+    assert seen["headers"]["Authorization"] == "Bearer tok"
+    assert seen["body"] == {
+        "sourceSessionId": "session-origin", "requestId": "handoff-next-1",
+        "text": "发起后续任务", "title": "独立任务",
+    }
+    assert result == started_session()
+
+
+@pytest.mark.parametrize("payload", ["", "<html>SPA</html>", "null", "[]", "{}", '{"accepted":true}'])
+def test_bridge_start_session_rejects_invalid_receipts(payload):
+    bridge = DshBridge("http://127.0.0.1:1/x/prompt", "tok", client=_fake_client(200, payload))
+    with pytest.raises(ExecutionError, match="回执"):
+        bridge.start_session("session-origin", "instructions", request_id="handoff-next-1")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("accepted", 1), ("accepted", False), ("sessionId", ""), ("sessionId", "session-origin"),
+    ("sourceSessionId", "session-other"), ("requestId", "different-request"),
+    ("workspaceId", None), ("cwd", "  "),
+])
+def test_bridge_start_session_rejects_incomplete_or_mismatched_receipts(field, value):
+    body = {**started_session(), field: value}
+    bridge = DshBridge("http://127.0.0.1:1/x/prompt", "tok", client=_fake_client(200, json.dumps(body)))
+    with pytest.raises(ExecutionError, match="回执"):
+        bridge.start_session("session-origin", "instructions", request_id="handoff-next-1")
+
+
+@pytest.mark.parametrize("status,code,match", [
+    (401, "unauthorized", "令牌"), (403, "forbidden", "本机"),
+    (404, "session/not-found", "源会话不存在"),
+    (404, "workspace/not-found", "工作区不存在"),
+    (404, "", "更新并重载"), (405, "", "更新并重载"),
+    (409, "handoff/request-conflict", "HTTP 409"), (500, "gateway/internal", "HTTP 500"),
+])
+def test_bridge_start_session_reports_http_errors(status, code, match):
+    bridge = DshBridge(
+        "http://127.0.0.1:1/x/prompt", "tok", client=_fake_client(status, json.dumps({"code": code})),
+    )
+    with pytest.raises(ExecutionError, match=match) as error:
+        bridge.start_session("session-origin", "instructions", request_id="handoff-next-1")
+    if status in (409, 500):
+        assert error.value.context["remote_code"] == code
+
+
+def test_bridge_start_session_reports_deleted_target_instead_of_source():
+    bridge = DshBridge(
+        "http://127.0.0.1:1/x/prompt", "tok",
+        client=_fake_client(404, json.dumps({"code": "session/not-found", "sessionId": "session-child"})),
+    )
+    with pytest.raises(ExecutionError, match="目标会话不存在: session-child") as error:
+        bridge.start_session("session-origin", "instructions", request_id="handoff-next-1")
+    assert error.value.context["remote_code"] == "session/not-found"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"source_session_id": ""}, {"source_session_id": "session-foo\n"},
+    {"request_id": "  "}, {"request_id": "request\x00id"},
+    {"text": " \n "}, {"title": ""}, {"title": "line1\nline2"},
+])
+def test_bridge_start_session_validates_request_before_transport(overrides):
+    class NoClient:
+        def request(self, *args, **kwargs):
+            pytest.fail("invalid request must not reach bridge")
+
+    bridge = DshBridge("http://127.0.0.1:1/x/prompt", "tok", client=NoClient())
+    values = {"source_session_id": "session-origin", "text": "instructions", "request_id": "handoff-next-1"}
+    with pytest.raises(ConfigError):
+        bridge.start_session(**{**values, **overrides})
+
+
+def test_bridge_start_session_requires_prompt_endpoint():
+    bridge = DshBridge("http://127.0.0.1:1/x", "tok", client=_fake_client(200, "{}"))
+    with pytest.raises(ConfigError, match="/prompt"):
+        bridge.start_session("session-origin", "instructions", request_id="handoff-next-1")

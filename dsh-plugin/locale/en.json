@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Handoff bridge",
+    "description": "Routes completed handoff tasks back to their source DSH sessions. handoffctl start-session creates a separate conversation in the source project and queues the next task's instructions. A stable request ID prevents duplicate sessions on retry. Instructions being queued does not mean a handoff task has been created. Requires a local execution host and a registered workspace; new conversations use the profile's default model."
+  }
+}
