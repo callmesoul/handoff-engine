@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import ids
@@ -34,8 +34,11 @@ WAKE_PATH = "/v1/handoff/wake"
 COMPLETE_PATH = "/v1/handoff/completed"
 SECRET_PREFLIGHT_PATH = "/v1/handoff/secret-preflight"
 SECRET_PROVISION_PATH = "/v1/handoff/secret-provision"
+DEPLOYMENT_CHECK_PATH = "/v1/handoff/deployment-check"
+DEPLOYMENT_CHECK_RESULT_PATH = "/v1/handoff/deployment-check/result"
 MAX_BODY_BYTES = 16 * 1024
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _TASK_RE = re.compile(r"^ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}$")
 
 
@@ -257,6 +260,193 @@ def _validate_event_url(url: str, expected_path: str, field: str = "url") -> Non
         raise ConfigError(f"{field} 必须是无账号密码的 http/https URL")
     if parts.path != expected_path or parts.query or parts.fragment:
         raise ConfigError(f"{field} 路径必须精确为 {expected_path}")
+
+
+def _validate_deployment_check(payload: dict) -> None:
+    if not isinstance(payload, dict):
+        raise SchemaError("部署检查正文必须是 JSON 对象")
+    expected = {"schema_version", "request_id", "task_id", "target_sha", "observed_sha", "occurred_at"}
+    unknown = set(payload) - expected
+    if unknown:
+        raise SchemaError(f"部署检查包含未知字段: {', '.join(sorted(unknown))}")
+    if payload.get("schema_version") != 1:
+        raise SchemaError("部署检查 schema_version 必须为 1")
+    if not ids.is_ulid(payload.get("request_id")):
+        raise SchemaError("部署检查 request_id 不是合法 ULID")
+    if not ids.is_task_id(payload.get("task_id")):
+        raise SchemaError("部署检查 task_id 非法")
+    for field in ("target_sha", "observed_sha"):
+        if not _FULL_SHA_RE.fullmatch(str(payload.get(field, ""))):
+            raise SchemaError(f"部署检查 {field} 必须是完整小写 SHA")
+    if not isinstance(payload.get("occurred_at"), str) or not payload["occurred_at"]:
+        raise SchemaError("部署检查 occurred_at 缺失")
+
+
+def _deployment_check_url(config: NotificationConfig) -> str:
+    explicit = config.deployment_check_url
+    if explicit:
+        _validate_event_url(explicit, DEPLOYMENT_CHECK_PATH, "部署提交图检查 URL")
+        return explicit
+    if not config.url:
+        raise ConfigError("未配置 notifications.deployment_check_url 或 notifications.url")
+    parts = urlsplit(config.url)
+    derived = urlunsplit((parts.scheme, parts.netloc, DEPLOYMENT_CHECK_PATH, "", ""))
+    _validate_event_url(derived, DEPLOYMENT_CHECK_PATH, "部署提交图检查 URL")
+    return derived
+
+
+class _UnavailableError(ExecutionError):
+    """本机服务暂时不能执行按需检查；与鉴权失败的 401 区分。"""
+
+
+def _remote_error(code: int, raw: bytes, *, action: str) -> str:
+    detail = raw[:1000].decode("utf-8", errors="replace").strip()
+    error = ""
+    try:
+        parsed = json.loads(detail)
+        if isinstance(parsed, dict):
+            error = str(parsed.get("error") or "")
+            reason = str(parsed.get("reason") or parsed.get("message") or "")
+            if code == 503 and error == "deployment_check_unavailable":
+                return f"{action}不可用（HTTP 503）：{reason or '后端进程未启用部署提交图检查'}"
+            detail = reason or error or detail
+    except json.JSONDecodeError:
+        pass
+    if code in (401, 403):
+        return f"{action}鉴权失败（HTTP {code}）：{detail[:300] or '签名、来源或时间戳未通过'}"
+    if code == 429:
+        return f"{action}正忙（HTTP 429）：{detail[:300]}"
+    return f"{action}返回 HTTP {code}：{detail[:300]}"
+
+
+def _check_state(payload: object, request_id: str, task_id: str) -> dict | None:
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        return None
+    if payload.get("request_id") != request_id or payload.get("task_id") != task_id:
+        return None
+    state = payload.get("state")
+    if state not in ("queued", "running", "completed", "unknown"):
+        return None
+    if state == "completed":
+        result = payload.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("status"), str):
+            return None
+        if result.get("request_id") != request_id or result.get("task_id") != task_id:
+            return None
+    return payload
+
+
+def request_deployment_check(
+    root: str | Path,
+    config: NotificationConfig,
+    *,
+    task_id: str,
+    target_sha: str,
+    observed_sha: str,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> dict:
+    """请后端用它可以读取的提交图按需判断；不向局域网发送仓库路径或命令。
+
+    请求与状态查询都签名。成功入队后轮询到完成、明确的不可用状态或超时；
+    网络、配置及协议问题折叠为 status=unavailable/timeout，交由调用方决定
+    是否退回自己的只读检查，不把诊断逻辑变成 deliver 的崩溃点。
+    """
+    try:
+        secret = load_secret(config)
+        check_url = _deployment_check_url(config)
+    except (ConfigError, ExecutionError, SchemaError) as exc:
+        return {"status": "unavailable", "reason": f"后端部署提交图检查未配置：{exc.message}"}
+    request_id = ids.ulid()
+    payload = {
+        "schema_version": 1,
+        "request_id": request_id,
+        "task_id": task_id,
+        "target_sha": target_sha,
+        "observed_sha": observed_sha,
+        "occurred_at": iso(),
+    }
+    body = _json_bytes(payload)
+    timestamp = str(int(time.time()))
+    request = Request(check_url, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("X-Handoff-Request-ID", request_id)
+    request.add_header("X-Handoff-Timestamp", timestamp)
+    request.add_header("X-Handoff-Signature", _signature(secret, timestamp, body))
+    opener = build_opener(ProxyHandler({}), _NoRedirect)
+    action = "后端部署提交图检查"
+    try:
+        try:
+            with opener.open(request, timeout=config.request_timeout_seconds) as response:
+                status = response.status
+                raw = response.read(MAX_BODY_BYTES + 1)
+        except HTTPError as exc:
+            return {"status": "unavailable", "reason": _remote_error(exc.code, exc.read(MAX_BODY_BYTES + 1), action=action)}
+        except (URLError, OSError, TimeoutError) as exc:
+            return {"status": "unavailable", "reason": f"无法连接{action}端点: {exc}"}
+        if status not in (200, 202):
+            return {"status": "unavailable", "reason": f"{action}返回 HTTP {status}"}
+        if len(raw) > MAX_BODY_BYTES:
+            return {"status": "unavailable", "reason": f"{action}响应过大"}
+        try:
+            accepted = _check_state(json.loads(raw.decode("utf-8")), request_id, task_id)
+        except (UnicodeError, json.JSONDecodeError):
+            accepted = None
+        if accepted is None:
+            return {"status": "unavailable", "reason": f"{action}响应协议不匹配"}
+        if accepted["state"] == "completed":
+            return dict(accepted["result"])
+
+        result_url = check_url.removesuffix(DEPLOYMENT_CHECK_PATH) + DEPLOYMENT_CHECK_RESULT_PATH
+        deadline = clock() + max(0.05, float(config.deployment_check_timeout_seconds))
+        last_error = "后端检查仍在排队或执行"
+        while True:
+            query = urlencode({"request_id": request_id})
+            poll_timestamp = str(int(time.time()))
+            signed_id = request_id.encode("ascii")
+            poll = Request(result_url + "?" + query, method="GET")
+            poll.add_header("X-Handoff-Timestamp", poll_timestamp)
+            poll.add_header("X-Handoff-Signature", _signature(secret, poll_timestamp, signed_id))
+            transient = False
+            try:
+                with opener.open(poll, timeout=config.request_timeout_seconds) as response:
+                    poll_status = response.status
+                    poll_raw = response.read(MAX_BODY_BYTES + 1)
+                if poll_status != 200:
+                    transient = True
+                    last_error = f"{action}结果端点返回 HTTP {poll_status}"
+                elif len(poll_raw) > MAX_BODY_BYTES:
+                    return {"status": "unavailable", "reason": f"{action}结果响应过大"}
+                else:
+                    snapshot = _check_state(json.loads(poll_raw.decode("utf-8")), request_id, task_id)
+                    if snapshot is None:
+                        return {"status": "unavailable", "reason": f"{action}结果响应协议不匹配"}
+                    if snapshot["state"] == "completed":
+                        return dict(snapshot["result"])
+                    if snapshot["state"] == "unknown":
+                        return {"status": "unavailable", "reason": "后端已没有该检查任务（可能已重启或任务过期）"}
+            except HTTPError as exc:
+                if exc.code in (400, 401, 403):
+                    return {"status": "unavailable", "reason": _remote_error(exc.code, exc.read(MAX_BODY_BYTES + 1), action=action)}
+                transient = True
+                last_error = _remote_error(exc.code, exc.read(MAX_BODY_BYTES + 1), action=action)
+            except (URLError, OSError, TimeoutError) as exc:
+                transient = True
+                last_error = f"查询{action}结果失败: {exc}"
+            except (UnicodeError, json.JSONDecodeError):
+                transient = True
+                last_error = f"{action}结果不是合法 JSON"
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return {
+                    "status": "timeout",
+                    "request_id": request_id,
+                    "task_id": task_id,
+                    "reason": f"等待{action}超时：{last_error}" if transient else f"等待{action}超时",
+                }
+            sleep(min(0.2, remaining))
+    except Exception as exc:  # 按需诊断的故障不能中断已经正常进行的部署验收。
+        return {"status": "unavailable", "reason": f"{action}客户端异常：{type(exc).__name__}: {exc}"}
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -783,6 +973,7 @@ class WakeServer:
     config: NotificationConfig
     wake_event: threading.Event | None = None
     on_event: Callable[[dict], None] | None = None
+    on_deployment_check: Callable[[dict], dict] | None = None
 
     def __post_init__(self):
         self._secret = load_secret(self.config)
@@ -793,6 +984,9 @@ class WakeServer:
         self._preflight_lock = threading.Lock()
         # request_id -> (expires_monotonic, request_body_sha256, response)
         self._preflight_receipts: dict[str, tuple[float, str, dict]] = {}
+        self._deployment_lock = threading.Lock()
+        # request_id -> 入队正文、执行状态及最多保留到过期的已完成结果。
+        self._deployment_jobs: dict[str, dict] = {}
 
     def start(self, host: str | None = None, port: int | None = None) -> tuple[str, int]:
         host = host if host is not None else self.config.listen_host
@@ -806,13 +1000,36 @@ class WakeServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
-                if self.path != "/healthz":
+                parts = urlsplit(self.path)
+                if parts.path == "/healthz" and not parts.query:
+                    self._reply(200, {"ok": True})
+                    return
+                if parts.path != DEPLOYMENT_CHECK_RESULT_PATH:
                     self._reply(404, {"ok": False, "error": "not_found"})
                     return
-                self._reply(200, {"ok": True})
+                try:
+                    query = parse_qs(parts.query, strict_parsing=True, keep_blank_values=True)
+                    request_ids = query.get("request_id", [])
+                    if set(query) != {"request_id"} or len(request_ids) != 1:
+                        raise SchemaError("部署检查结果查询必须且只能包含 request_id")
+                    result = owner._deployment_check_status(
+                        request_ids[0],
+                        timestamp=self.headers.get("X-Handoff-Timestamp", ""),
+                        signature=self.headers.get("X-Handoff-Signature", ""),
+                        client_ip=self.client_address[0],
+                    )
+                    self._reply(200, result)
+                except _UnavailableError as exc:
+                    self._reply(503, {"ok": False, "error": "deployment_check_unavailable", "reason": exc.message})
+                except ExecutionError as exc:
+                    self._reply(401, {"ok": False, "error": "unauthorized", "reason": exc.message})
+                except SchemaError as exc:
+                    self._reply(400, {"ok": False, "error": "invalid_request", "reason": exc.message})
 
             def do_POST(self):  # noqa: N802
-                if self.path not in (WAKE_PATH, COMPLETE_PATH, SECRET_PREFLIGHT_PATH, SECRET_PROVISION_PATH):
+                if self.path not in (
+                    WAKE_PATH, COMPLETE_PATH, SECRET_PREFLIGHT_PATH, SECRET_PROVISION_PATH, DEPLOYMENT_CHECK_PATH
+                ):
                     self._reply(404, {"ok": False, "error": "not_found"})
                     return
                 try:
@@ -820,6 +1037,16 @@ class WakeServer:
                     if length < 0 or length > MAX_BODY_BYTES:
                         raise SchemaError("通知正文长度非法")
                     body = self.rfile.read(length)
+                    if self.path == DEPLOYMENT_CHECK_PATH:
+                        result = owner._accept_deployment_check(
+                            body,
+                            request_id=self.headers.get("X-Handoff-Request-ID", ""),
+                            timestamp=self.headers.get("X-Handoff-Timestamp", ""),
+                            signature=self.headers.get("X-Handoff-Signature", ""),
+                            client_ip=self.client_address[0],
+                        )
+                        self._reply(200 if result.get("duplicate") else 202, result)
+                        return
                     if self.path == SECRET_PREFLIGHT_PATH:
                         result = owner._accept_secret_preflight(
                             body,
@@ -853,6 +1080,8 @@ class WakeServer:
                     if owner.on_event is not None:
                         owner.on_event(payload)
                     self._reply(202 if fresh else 200, {"ok": True, "duplicate": not fresh, "task_id": payload["task_id"]})
+                except _UnavailableError as exc:
+                    self._reply(503, {"ok": False, "error": "deployment_check_unavailable", "reason": exc.message})
                 except (SchemaError, ExecutionError) as exc:
                     self._reply(401 if isinstance(exc, ExecutionError) else 400, {"ok": False, "error": exc.message})
                 except (ValueError, UnicodeError, json.JSONDecodeError):
@@ -887,6 +1116,163 @@ class WakeServer:
             self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+    def _prune_deployment_jobs(self, now: float) -> None:
+        for key in [
+            key for key, job in self._deployment_jobs.items()
+            if job["state"] == "completed" and job["expires"] <= now
+        ]:
+            self._deployment_jobs.pop(key, None)
+
+    def _accept_deployment_check(
+        self,
+        body: bytes,
+        *,
+        request_id: str,
+        timestamp: str,
+        signature: str,
+        client_ip: str,
+    ) -> dict:
+        self._check_source(client_ip)
+        try:
+            sent_at = int(timestamp)
+        except ValueError as exc:
+            raise ExecutionError("部署检查请求时间戳非法") from exc
+        if abs(int(time.time()) - sent_at) > self.config.max_skew_seconds:
+            raise ExecutionError("部署检查请求已过期")
+        if not hmac.compare_digest(signature, _signature(self._secret, timestamp, body)):
+            raise ExecutionError("部署检查请求签名无效")
+        payload = json.loads(body.decode("utf-8"))
+        _validate_deployment_check(payload)
+        if request_id != payload["request_id"]:
+            raise ExecutionError("request_id 与正文不一致")
+        if self.on_deployment_check is None:
+            raise _UnavailableError("当前后端进程未启用部署提交图检查（需要 backend worker 或 backend panel）")
+        digest = hashlib.sha256(body).hexdigest()
+        now = time.monotonic()
+        with self._deployment_lock:
+            self._prune_deployment_jobs(now)
+            existing = self._deployment_jobs.get(request_id)
+            if existing is not None:
+                if existing["digest"] != digest:
+                    raise ExecutionError("相同 request_id 的部署检查正文不一致")
+                return self._deployment_public(request_id, existing, duplicate=True)
+            active = sum(job["state"] in ("queued", "running") for job in self._deployment_jobs.values())
+            if active >= 4:
+                raise _UnavailableError("后端部署提交图检查正忙，请稍后重试")
+            if len(self._deployment_jobs) >= 4096:
+                completed = [key for key, job in self._deployment_jobs.items() if job["state"] == "completed"]
+                if completed:
+                    oldest = min(completed, key=lambda key: self._deployment_jobs[key]["expires"])
+                    self._deployment_jobs.pop(oldest, None)
+                else:
+                    raise _UnavailableError("后端部署提交图检查队列已满，请稍后重试")
+            self._deployment_jobs[request_id] = {
+                "task_id": payload["task_id"],
+                "digest": digest,
+                "state": "queued",
+                "payload": dict(payload),
+                "result": None,
+                "expires": float("inf"),
+            }
+        try:
+            threading.Thread(
+                target=self._run_deployment_check,
+                args=(request_id,),
+                name="handoff-deployment-check",
+                daemon=True,
+            ).start()
+        except RuntimeError as exc:
+            with self._deployment_lock:
+                job = self._deployment_jobs.get(request_id)
+                if job is not None:
+                    job["state"] = "completed"
+                    job.pop("payload", None)
+                    job["result"] = {
+                        "schema_version": 1,
+                        "request_id": request_id,
+                        "task_id": payload["task_id"],
+                        "status": "internal_error",
+                        "reason": f"无法启动后端检查线程: {exc}",
+                    }
+                    job["expires"] = time.monotonic() + max(60, self.config.max_skew_seconds * 2)
+        with self._deployment_lock:
+            return self._deployment_public(request_id, self._deployment_jobs[request_id], duplicate=False)
+
+    def _deployment_public(self, request_id: str, job: dict, *, duplicate: bool) -> dict:
+        response = {
+            "schema_version": 1,
+            "request_id": request_id,
+            "task_id": job["task_id"],
+            "state": job["state"],
+            "duplicate": duplicate,
+        }
+        if job["result"] is not None:
+            response["result"] = dict(job["result"])
+        return response
+
+    def _run_deployment_check(self, request_id: str) -> None:
+        with self._deployment_lock:
+            job = self._deployment_jobs.get(request_id)
+            if job is None:
+                return
+            job["state"] = "running"
+            payload = dict(job.pop("payload"))
+            callback = self.on_deployment_check
+        try:
+            if callback is None:
+                raise _UnavailableError("当前后端进程未启用部署提交图检查")
+            result = callback(payload)
+            if not isinstance(result, dict) or not isinstance(result.get("status"), str) or not result["status"]:
+                raise TypeError("部署检查回调未返回 status")
+            normalized = dict(result)
+            normalized.update(
+                schema_version=1,
+                request_id=request_id,
+                task_id=payload["task_id"],
+            )
+        except Exception as exc:
+            normalized = {
+                "schema_version": 1,
+                "request_id": request_id,
+                "task_id": payload["task_id"],
+                "target_sha": payload["target_sha"],
+                "observed_sha": payload["observed_sha"],
+                "status": "internal_error",
+                "reason": f"后端部署检查异常 {type(exc).__name__}: {str(exc)[:500]}",
+            }
+        with self._deployment_lock:
+            job = self._deployment_jobs.get(request_id)
+            if job is not None:
+                job["result"] = normalized
+                job["state"] = "completed"
+                job["expires"] = time.monotonic() + max(60, self.config.max_skew_seconds * 2)
+
+    def _deployment_check_status(
+        self,
+        request_id: str,
+        *,
+        timestamp: str,
+        signature: str,
+        client_ip: str,
+    ) -> dict:
+        self._check_source(client_ip)
+        try:
+            sent_at = int(timestamp)
+        except ValueError as exc:
+            raise ExecutionError("部署检查结果查询时间戳非法") from exc
+        if abs(int(time.time()) - sent_at) > self.config.max_skew_seconds:
+            raise ExecutionError("部署检查结果查询已过期")
+        if not ids.is_ulid(request_id):
+            raise SchemaError("部署检查 request_id 不是合法 ULID")
+        if not hmac.compare_digest(signature, _signature(self._secret, timestamp, request_id.encode("ascii"))):
+            raise ExecutionError("部署检查结果查询签名无效")
+        with self._deployment_lock:
+            self._prune_deployment_jobs(time.monotonic())
+            job = self._deployment_jobs.get(request_id)
+            if job is None:
+                return {"schema_version": 1, "request_id": request_id, "state": "unknown"}
+            return self._deployment_public(request_id, job, duplicate=False)
 
     def _accept_secret_preflight(
         self,

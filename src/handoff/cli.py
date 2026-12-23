@@ -1109,9 +1109,11 @@ def cmd_deliver(args, config: Config) -> dict:
     if not is_full_sha(target_sha) and not force_no_target:
         raise HandoffError("任务缺少 merge_sha/head_sha，无法对齐部署")
     ancestry = None
+    evidence_check: dict | None = None
+    evidence_checks: dict[tuple[str, str], dict] = {}
 
     def contains(target: str, observed: str) -> tuple[bool, str | None]:
-        nonlocal ancestry
+        nonlocal ancestry, evidence_check
         if target == observed:
             return True, None
         if force_no_target and observed == seeded_sha:
@@ -1125,7 +1127,36 @@ def cmd_deliver(args, config: Config) -> dict:
             return True, None
         if ancestry is None:
             ancestry = CommitAncestry(root, config.repo(task["target"]["repo"]))
-        return ancestry.contains(target, observed)
+        local_contains, local_error = ancestry.contains(target, observed)
+        if local_contains or not local_error:
+            # 本机提交图能正常读取时，正面和明确的负面结论都不必打扰后端。
+            return local_contains, None
+        # 本机读不到提交图（典型是前端没有目标仓库的私网凭据），请真正运行
+        # 后端 worker/panel 的进程用它可以读取的图判断，而不是反复读同一个坏 clone。
+        key = (target, observed)
+        if key not in evidence_checks:
+            evidence_checks[key] = notification.request_deployment_check(
+                root, config.notifications,
+                task_id=task_id, target_sha=target, observed_sha=observed,
+            )
+        remote = evidence_checks[key]
+        evidence_check = remote
+        status = remote.get("status")
+        if status == "included":
+            # 发布成功不等于前端已经看见：重新同步共享 store，并按与定时重验
+            # 相同的证明字段、worker actor 和目标身份复验。
+            current = store.get(task_id)
+            if delivery_identity(current) != delivery_identity(task) or unmerged_pr(current):
+                raise ConflictError(f"{task_id}: 后端核验期间交付目标已更新，请重试")
+            if has_deployment_evidence(store, current, env, observed):
+                return True, None
+            remote_reason = remote.get("reason") or "后端工作区尚未同步到这次发布的证明"
+            return False, f"后端已确认提交包含关系，但前端共享库还没有部署证明（{clean(str(remote_reason), 500)}）；本机只读检查：{clean(local_error, 500)}"
+        if status == "not_included":
+            # 后端已读到权威提交图，明确不包含就是负面结论，而不是「读不到」。
+            return False, None
+        remote_reason = remote.get("reason") or f"按需检查返回 {status}"
+        return False, f"后端按需检查未完成（{status}）：{clean(str(remote_reason), 500)}；本机只读检查：{clean(local_error, 500)}"
 
     seeded_sha = None
     if force_no_target:
@@ -1170,9 +1201,12 @@ def cmd_deliver(args, config: Config) -> dict:
             contains=contains,
         )
         if outcome.status != "deployed":
+            explicit_reason = None
+            if evidence_check is not None and evidence_check.get("status") == "not_included":
+                explicit_reason = clean(str(evidence_check.get("reason") or ""), 500) or None
             failure = _failure_record(
                 stage="deploy",
-                message=outcome.error or "部署尚未对齐",
+                message=explicit_reason or outcome.error or "部署尚未对齐",
                 observed_sha=outcome.observed_sha,
                 category="environment",
                 remediation="等待部署完成并确认版本接口可达后重试 deliver",
@@ -1192,15 +1226,18 @@ def cmd_deliver(args, config: Config) -> dict:
                 summary=f"部署未对齐：{clean(outcome.error or '', 120)}",
                 metadata={"target_sha": target_sha, "observed_sha": outcome.observed_sha},
             )
-            return {
+            pending_result = {
                 "id": task_id,
                 "result": "deployment_not_ready",
                 "target_sha": target_sha,
                 "observed_sha": outcome.observed_sha,
-                "error": outcome.error,
+                "error": explicit_reason or outcome.error,
                 "failure": failure,
                 "message": "部署尚未对齐或缺少部署证据；等后端自动重验后再试",
             }
+            if evidence_check is not None:
+                pending_result["evidence_check"] = evidence_check
+            return pending_result
         proven_observed = outcome.observed_sha
 
         def mark_deployed(t: dict) -> None:
@@ -1227,13 +1264,19 @@ def cmd_deliver(args, config: Config) -> dict:
         # 的单子，重新 deliver 时不能因为状态已经是 verified 就放行。
         if gap := acceptance_report.missing_evidence_reason(task, observed_sha=observed):
             raise ConflictError(f"已验收快照缺少本轮业务证据（{gap}），请先运行 reverify")
-        return {
+        already = {
             "id": task_id, "result": "already_verified", "checks": task["result"]["checks"],
             "target_sha": target_sha, "observed_sha": observed,
             "message": "当前环境已包含交付提交；结构化检查是历史结果，前端联调通过后再 accept",
         }
+        if evidence_check is not None:
+            already["evidence_check"] = evidence_check
+        return already
     if not contains_target:
-        detail = error or relation_error or "环境提交不包含目标提交"
+        detail = error or relation_error
+        if not detail and evidence_check is not None and evidence_check.get("status") == "not_included":
+            detail = evidence_check.get("reason")
+        detail = detail or "环境提交不包含目标提交"
         failure = _failure_record(
             stage="deploy",
             message=detail,
@@ -1263,7 +1306,7 @@ def cmd_deliver(args, config: Config) -> dict:
                 summary="环境版本未证明包含目标任务，验收延期",
                 metadata={"target_sha": target_sha, "observed_sha": observed},
             )
-        return {
+        drift_result = {
             "id": task_id,
             "result": "environment_drift",
             "target_sha": target_sha,
@@ -1271,6 +1314,9 @@ def cmd_deliver(args, config: Config) -> dict:
             "failure": failure,
             "message": "环境版本落后、分叉或暂时无法证明包含目标提交；任务未判失败，可稍后重验",
         }
+        if evidence_check is not None:
+            drift_result["evidence_check"] = evidence_check
+        return drift_result
 
     if task["status"] == "deployed":
         def begin_verification(t: dict) -> None:
@@ -1546,6 +1592,8 @@ def cmd_deliver(args, config: Config) -> dict:
         "target_sha": target_sha,
         "observed_sha": observed,
     }
+    if evidence_check is not None:
+        result["evidence_check"] = evidence_check
     if notification_result is not None:
         result["completion_notification"] = notification_result
     return result
@@ -1659,7 +1707,10 @@ def cmd_worker(args, config: Config) -> dict:
         return {"processed": processed, "worker": args.worker}
     wake_server = None
     if listen:
-        wake_server = notification.WakeServer(config.root, config.notifications, wake_event)
+        wake_server = notification.WakeServer(
+            config.root, config.notifications, wake_event,
+            on_deployment_check=worker.handle_deployment_check if args.role == "backend" else None,
+        )
         host, port = wake_server.start(*listen)
         print(f"局域网通知监听 http://{host}:{port}{notification.WAKE_PATH}", file=sys.stderr, flush=True)
     try:

@@ -586,6 +586,8 @@ class NotificationConfig:
     preflight_url: str | None = None
     # 同一后端 listener 的密钥自动写入端点；未配置时从 url 自动派生。
     provision_url: str | None = None
+    # 同一后端 worker/panel 的部署提交图按需检查端点；未配置时从 url 自动派生。
+    deployment_check_url: str | None = None
     secret_env: str = "HANDOFF_NOTIFY_SECRET"
     outbox_database: str = ".handoff-run/notify/outbox.sqlite3"
     inbox_database: str = ".handoff-run/notify/inbox.sqlite3"
@@ -600,6 +602,7 @@ class NotificationConfig:
     dsh_bridge_token_env: str | None = None
     restore_models: FrontendRestoreModelsConfig = field(default_factory=FrontendRestoreModelsConfig)
     request_timeout_seconds: float = 5
+    deployment_check_timeout_seconds: float = 30
     max_skew_seconds: int = 300
     retry_initial_seconds: float = 2
     retry_max_seconds: float = 300
@@ -854,6 +857,12 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
                 "/v1/handoff/secret-provision",
                 "provision_url",
             )
+        if notifications.deployment_check_url:
+            _validate_notification_url(
+                notifications.deployment_check_url,
+                "/v1/handoff/deployment-check",
+                "deployment_check_url",
+            )
         if notifications.completion_url:
             _validate_notification_url(
                 notifications.completion_url,
@@ -862,6 +871,7 @@ def _apply_local(local: dict, repositories, environments, checks, admin, codex, 
             )
         for name in (
             "request_timeout_seconds",
+            "deployment_check_timeout_seconds",
             "max_skew_seconds",
             "retry_initial_seconds",
             "retry_max_seconds",

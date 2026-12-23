@@ -39,7 +39,7 @@ from ..codex_runner import (
     validate_sandbox,
 )
 from ..config import Config
-from ..deployment_evidence import refresh_deployment_evidence
+from ..deployment_evidence import check_deployment_evidence, refresh_deployment_evidence
 from ..errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from ..frontend_session import FrontendSessions
 from ..gitcmd import git, git_out
@@ -1980,7 +1980,10 @@ class PanelService:
         cfg = self.config.notifications
         event = threading.Event()
         try:
-            server = notification.WakeServer(self.root, cfg, event)
+            server = notification.WakeServer(
+                self.root, cfg, event,
+                on_deployment_check=self._handle_deployment_check if self.role == "backend" else None,
+            )
             host, port = server.start(cfg.listen_host, cfg.listen_port)
         except (OSError, HandoffError) as exc:
             self._wake_status = {
@@ -1992,6 +1995,15 @@ class PanelService:
         # WakeServer 置位的是它自己的 event，桥接到面板 _wake
         threading.Thread(target=self._bridge_wake, args=(event,), name="panel-wake-bridge", daemon=True).start()
         self._wake_status = {"ok": True, "url": f"http://{host}:{port}{notification.WAKE_PATH}"}
+
+    def _handle_deployment_check(self, request: dict) -> dict:
+        if self.role != "backend":
+            return {"status": "not_applicable", "reason": "当前面板不是后端角色"}
+        return check_deployment_evidence(
+            self._store(), self.config, request,
+            actor=Actor("worker", self.config.panel.worker_id),
+            log=lambda message: print(f"[panel] [部署按需检查] {message}", flush=True),
+        )
 
     def _bridge_wake(self, event: threading.Event) -> None:
         while not self._auto_stop.is_set():

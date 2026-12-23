@@ -18,7 +18,7 @@ from .codex_runner import CodexRunner, build_prompt
 from .config import Config
 from .deploy import CommitAncestry, VersionProbe, configured_probe_client, wait_for_deployment
 from .deployment_evidence import (
-    EVENT_TYPE, PENDING_DEPLOYMENT, deployment_target, evidence_fields, refresh_deployment_evidence,
+    EVENT_TYPE, PENDING_DEPLOYMENT, check_deployment_evidence, deployment_target, evidence_fields, refresh_deployment_evidence,
     require_snapshot, set_aligned_deployment, unmerged_pr,
 )
 from .errors import (
@@ -210,6 +210,16 @@ class Worker:
             self.log(f"本轮部署证据检查跳过：{clean(exc.message, 500)}")
         finally:
             self._next_evidence_sweep = time.monotonic() + self._evidence_interval()
+
+    def handle_deployment_check(self, request: dict) -> dict:
+        """由已鉴权的局域网按需检查调用；只使用本后端 worker 的凭据与提交图。"""
+        if self.options.target_role != "backend":
+            return {"status": "not_applicable", "reason": "当前 worker 不是 backend 角色"}
+        return check_deployment_evidence(
+            self.store, self.config, request,
+            actor=Actor("worker", self.options.worker_id),
+            log=lambda message: self.log(f"[部署按需检查] {message}"),
+        )
 
     def run_once(self) -> str | None:
         self.store.sync()
