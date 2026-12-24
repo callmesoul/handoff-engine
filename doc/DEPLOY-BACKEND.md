@@ -338,6 +338,24 @@ GET /version → 200
 
 合并 gate 由 PR 平台负责。`gh pr merge --auto` 成功只代表「已开启」，worker 会继续轮询到 `MERGED` 才写 `merge_sha`。
 
+### PR 冲突的自动处理（2026-12-23 起）
+
+自动合并发现 PR 与目标分支 `CONFLICTING` 时，按顺序尝试：
+
+1. **沙箱修复**（原行为，需要显式注入可信隔离执行器，默认没有）：走
+   `conflict_resolution`，推送前后都有任务单 CAS 保护。
+2. **回推原执行会话**（新增，`panel.conflict_delegate`，默认开）：把冲突修复
+   指令发给产出这份代码的原会话——dsh 走 `dsh-handoff-bridge` 插件投递
+   prompt，codex 走本机 `codex queue --thread`。同一 PR base 只回推一次
+   （`result.conflict_delegate_notified` 标记）；会话在原 worktree 修复、
+   提交并推送后，worker 在下一轮合并重试时把 PR 新 head 对账回任务单
+   （`merge.conflict_fix_accepted`）并继续自动合并。没有可回推的会话、
+   或推送通道失败时写 `merge.blocked` 事件，退回人工处理。
+
+前提：dsh 回推需要在本机 DSH profile 启用 `dsh-handoff-bridge` 插件（它会
+把端点写进 `~/.dsh/handoff-bridge.json`）；codex 回推要求该会话仍在同一台
+机器的 app-server 上。两条通道都不可用时不阻塞交付，只是退回人工。
+
 ---
 
 ## 7. 首次闭环

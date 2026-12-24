@@ -6,6 +6,7 @@ worker 只用专用 clone + 每次 attempt 独立 worktree。
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import shutil
@@ -65,6 +66,46 @@ _SECRET_MARKERS = [
     re.compile(rb"\bsk-[A-Za-z0-9]{20,}"),
     re.compile(rb"\bAKIA[0-9A-Z]{16}\b"),
 ]
+
+
+def _git_reported_error(stderr: str) -> bool:
+    """git 是否在 stderr 里报了错。
+
+    `git hash-object` 遇到非 required 的 clean filter 失败时不会以非零退出，
+    而是打 `error:` 后拿回退内容继续算哈希；这种结果不能当作「Git 实际入库
+    尺寸」来放宽超限判断。CRLF 转换的 `warning:` 是正常输出，不算失败。
+    """
+    for line in (stderr or "").splitlines():
+        if line.lstrip().lower().startswith(("error:", "fatal:")):
+            return True
+    return False
+
+
+def _stored_blob_size(cwd: Path, relative: str) -> int | None:
+    """返回工作区文件按 Git 规则实际入库的 blob 字节数，算不出来返回 None。
+
+    `hash-object --path` 与 `git add` 走同一条 clean 过滤链（core.autocrlf、
+    .gitattributes 的 text/eol、自定义 clean filter），所以工作区的 CRLF 膨胀
+    不计入提交尺寸；`cat-file -s` 只取对象大小，不读出也不解码整份内容。
+
+    任何不可信情况（命令失败、filter 报错、输出不是对象 id）都返回 None，由
+    调用方退回磁盘 raw 尺寸（fail closed）。
+    """
+    rel = Path(relative).as_posix()
+    try:
+        hashed = git(cwd, "hash-object", "-w", f"--path={rel}", "--", rel)
+        if not hashed.ok or _git_reported_error(hashed.stderr):
+            return None
+        sha = hashed.stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
+            return None
+        sized = git(cwd, "cat-file", "-s", sha)
+        if not sized.ok or _git_reported_error(sized.stderr):
+            return None
+        size = int(sized.stdout.strip())
+    except (GitError, OSError, ValueError):
+        return None
+    return size if size >= 0 else None
 
 
 @dataclass
@@ -343,9 +384,18 @@ class Workspace:
             if not target.exists():
                 continue
             try:
-                size = target.stat().st_size
+                raw_size = target.stat().st_size
             except OSError:
                 continue
+            size = raw_size
+            if raw_size > max_file_bytes:
+                # 只有磁盘上已超限的文件才多花 git 调用。Windows 上 CRLF 会让
+                # 文本文件的 raw 尺寸虚高（事故里 4,212,919 vs 入库 4,107,101），
+                # 而提交保存的是 clean 过滤后的 blob，limit 必须按它来量。
+                # 测不出来就保持 raw 尺寸：坏掉的 filter 不能把超大文件洗小放行。
+                stored = _stored_blob_size(self.path, path)
+                if stored is not None:
+                    size = stored
             if size > max_file_bytes:
                 problems.append(f"{path}: 文件过大（{size} 字节 > {max_file_bytes}）")
                 continue
@@ -476,7 +526,10 @@ def _looks_binary(path: Path) -> bool:
     if b"\0" in chunk:
         return True
     try:
-        chunk.decode("utf-8")
+        # 只探测开头 8000 字节，绝不把整份大文件解码成文本。final=False 允许读取
+        # 边界正好切在一个多字节 UTF-8 字符中间（通用 UTF-8 长文本很常见），
+        # 那不算二进制；真正的非法字节序列仍会被判为二进制。
+        codecs.getincrementaldecoder("utf-8")().decode(chunk, final=False)
     except UnicodeDecodeError:
         return True
     return False

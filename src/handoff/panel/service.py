@@ -1202,6 +1202,7 @@ class PanelService:
                 auto_retry=self.config.panel.auto_retry,
                 max_auto_retries=self.config.panel.max_auto_retries,
                 retry_base_seconds=self.config.panel.retry_base_seconds,
+                notify_session_on_conflict=self.config.panel.conflict_delegate,
             )
             run.auto_merge = options.auto_merge
             # run 上保留调用方的「要不要跟进」意图：执行线程不等部署，
@@ -2646,8 +2647,13 @@ class PanelService:
                     no_change_target = (task.get("deployment") or {}).get("target_sha")
                     if not result.get("head_sha"):
                         if not no_change_target:
+                            worktree_hint = (result.get("worktree") or "").strip()
                             raise ExecutionError(
-                                "任务缺少 head_sha（改动尚未提交），无法部署验收；请先在工作目录提交改动"
+                                "任务缺少 head_sha（改动尚未提交），无法部署验收；"
+                                "不要重跑执行器，请在交付 worktree"
+                                + (f"（{worktree_hint}）" if worktree_hint else "")
+                                + "提交本次改动后补录："
+                                f"handoffctl record-result {task_id} --head-sha <提交 SHA> --branch <分支>"
                             )
                         steps.append(
                             f"无改动交付：无 head_sha，跳过推送，按基线 {no_change_target[:12]} 对齐部署"
@@ -2697,6 +2703,7 @@ class PanelService:
             auto_merge=True,
             wait_deployment=False,  # 部署对齐 + 验收统一交给 cmd_deliver
             merge_timeout_seconds=300,
+            notify_session_on_conflict=self.config.panel.conflict_delegate,
         )
         repair_runner = self._conflict_runner_for_advance(task)
         worker = Worker(

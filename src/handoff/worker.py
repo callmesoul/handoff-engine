@@ -89,6 +89,10 @@ class WorkerOptions:
     # 刻意**不动** `target.base_ref` 本身：换基线不等于换目标分支，PR 的 base 与
     # 允许的 base_ref 白名单仍按任务单来。
     refresh_base: bool = False
+    # PR 与目标分支冲突、且沙箱修复路径不可用时，把冲突修复回推给产出这份代码
+    # 的原执行会话（dsh 走 bridge、codex 走 codex queue）。会话推送后，合并推迟
+    # 重试循环会重新检测 mergeable 并自动合并。关掉就退回旧行为：留给人处理。
+    notify_session_on_conflict: bool = True
 
 
 class Worker:
@@ -853,7 +857,14 @@ class Worker:
                 return self._merge_once(
                     task_id, self.store.get(task_id), repo, host, pr_number, allow_repair=False
                 )
+            if self.options.notify_session_on_conflict:
+                self._delegate_pr_conflict(task, pr_number, pr)
             return False
+        # 回推修复落地后 PR head 会前进，先把它对账回任务单，否则 merge_gate
+        # 会以「PR head 与任务单记录不一致」把修复挡在合并外，回推链路永远
+        # 收不了尾。只认带 conflict_delegate_notified 标记的任务：没有标记的
+        # head 不一致仍然是异常推送，维持原来的拒绝行为。
+        task = self._reconcile_delegated_head(task_id, task, pr)
         decision = merge_gate.evaluate(task, pr, self.config.checks)
         if not decision.ok:
             self.log(f"{task_id}: 自动合并 gate 未通过，留给人：{'; '.join(decision.reasons[:5])}")
@@ -1050,6 +1061,99 @@ class Worker:
         except (ResolutionError, HandoffError) as exc:
             self.log(f"{task_id}: 冲突修复未完成，保留 PR 等待处理：{clean(str(exc), 800)}")
             return False
+
+    def _delegate_pr_conflict(self, task: dict, pr_number: int, pr) -> None:
+        """沙箱修复不可用：把冲突修复回推原执行会话（每个 PR base 只回推一次）。
+
+        推送与否都不改变任务状态：失败/无通道时只记录 merge.blocked，人仍然
+        可以像以前一样手工处理；会话推送成功后，推迟重试循环会自动合并。
+        """
+        from .conflict_delegate import conflict_delegate_target, send_conflict_delegate
+
+        task_id = task["id"]
+        result = task.get("result") or {}
+        if task.get("status") != "awaiting_merge" or pr.state.upper() != "OPEN":
+            return
+        if not result.get("branch") or not result.get("head_sha"):
+            return
+        base_sha = getattr(pr, "base_sha", None) or "unknown"
+        marker = result.get("conflict_delegate_notified") or {}
+        if marker.get("pr_number") == pr_number and marker.get("base_sha") == base_sha:
+            return  # 这个冲突来源已经回推过，等会话修复推送
+        executor, session = conflict_delegate_target(task)
+        try:
+            if not executor:
+                raise HandoffError(
+                    "交付时没有登记可回推的执行会话（executor="
+                    f"{result.get('executor') or 'unknown'}）"
+                )
+            send_conflict_delegate(
+                task=task, pr_number=pr_number, pr=pr,
+                config=self.config, executor=executor, session=session,
+            )
+        except HandoffError as exc:
+            reason = f"冲突回推原会话失败：{clean(exc.message, 200)}"
+            self.log(f"{task_id}: {reason}；PR 保留给人处理")
+            self._record_merge_blocked(task_id, reason)
+            return
+        latest = self.store.get(task_id)
+
+        def record(current: dict) -> None:
+            current["result"]["conflict_delegate_notified"] = {
+                "pr_number": pr_number, "base_sha": base_sha, "at": iso(),
+            }
+
+        try:
+            self.store.update(
+                task_id, expected_revision=latest["revision"], mutate=record,
+                event_type="merge.conflict_delegated",
+                summary=f"PR #{pr_number} 与 {getattr(pr, 'base_ref', None) or '?'} 冲突，"
+                        f"已回推原执行会话（{executor}）修复",
+                actor=Actor("worker", self.options.worker_id),
+                metadata={"pr_number": pr_number, "base_sha": base_sha,
+                          "executor": executor, "session": session},
+            )
+        except HandoffError as exc:
+            # 指令已经送达，标记写不进去只影响去重：下一轮重试会再推一次。
+            self.log(f"{task_id}: 记录冲突回推标记失败（{exc.code}: {exc.message}）")
+            return
+        self.log(f"{task_id}: PR #{pr_number} 冲突已回推原执行会话（{executor}），等待修复推送")
+
+    def _reconcile_delegated_head(self, task_id: str, task: dict, pr) -> dict:
+        """回推会话已推送冲突修复：采纳 PR 新 head 为交付 head，清除回推标记。
+
+        信任依据：这个 head 由我们亲自回推的原执行会话推送（该会话最了解任务
+        语义），且只发生在标记存在的任务上。与沙箱修复路径的 before_push CAS
+        相比这里少了「推送前比对」，代价是接受了修复期间分支上的其他推送——
+        换来的是不需要沙箱执行器也能闭环。合并 gate、CI 与分支保护照常生效。
+        """
+        result = task.get("result") or {}
+        marker = result.get("conflict_delegate_notified") or {}
+        if not marker:
+            return task
+        if pr.state.upper() != "OPEN" or not pr.head_sha or pr.head_sha == result.get("head_sha"):
+            return task
+        latest = self.store.get(task_id)
+        if (latest.get("result") or {}).get("head_sha") == pr.head_sha:
+            return latest
+
+        def record(current: dict) -> None:
+            current["result"]["head_sha"] = pr.head_sha
+            current["result"]["checks"] = []
+            current["result"]["conflict_delegate_notified"] = None
+
+        updated = self.store.update(
+            task_id, expected_revision=latest["revision"], mutate=record,
+            event_type="merge.conflict_fix_accepted",
+            summary=f"冲突修复已由回推会话推送到 PR（head {pr.head_sha[:12]}），"
+                    "采纳为交付 head 并重跑验收检查",
+            actor=Actor("worker", self.options.worker_id),
+            metadata={"old_head": (latest.get("result") or {}).get("head_sha"),
+                      "new_head": pr.head_sha, "pr_number": pr.number,
+                      "delegated_base_sha": marker.get("base_sha")},
+        )
+        self.log(f"{task_id}: 回推修复已推送（{pr.head_sha[:12]}），交付 head 已对账")
+        return updated
 
     def _wait_deployment(self, task_id: str, merge_sha: str) -> None:
         task = self.store.get(task_id)
