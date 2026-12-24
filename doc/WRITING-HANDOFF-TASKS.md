@@ -20,7 +20,8 @@
 ### 把必验项放进真正的门禁
 
 - **能自动验证**：写入 `acceptance.checks`，必验项显式设 `severity: "blocking"`。可选用结构化 HTTP、OpenAPI 契约比对，或已登记的脚本/测试套件。同一个业务断言不再要求人工截图或录屏。OpenAPI 比对不验证业务行为，`/version` 只证明版本；本地检查也不会自动变成 dev 实测。
-- **必须实测且无法由自动检查充分证明**：在草稿顶层开启 `require_business_evidence: true`，在 `acceptance.report` 写清场景、预期、执行方和最小证据。如需机器逐项核对，在 `acceptance.evidence_scenarios` 按 ID 配置标量 `expected`（默认必验，至少一项必验）。报告要求本身不是门禁；不要把同一断言同时配置为自动检查和人工实测门禁。
+- **必须实测且无法由自动检查充分证明**：在草稿顶层开启 `require_business_evidence: true`，在 `acceptance.report` 写清场景、预期、执行方和最小证据。如需机器逐项核对，在 `acceptance.evidence_scenarios` 按 ID 配置标量 `expected` 和 `owner`（默认必验，至少一项必验）。报告要求本身不是门禁；不要把同一断言同时配置为自动检查和人工实测门禁。
+- **逐场景写明执行方。** 新任务每个场景都必须显式写 `owner: "backend"` 或 `owner: "frontend"`。前端场景另写 `depends_on`（没有前置项写 `[]`），列出它依赖的必验后端场景 ID；后端场景不得写 `depends_on`，依赖只能指向前端场景所依赖的必验后端场景。没有 `owner` 的旧草稿仍可读；一旦存在 `owner`，整张单就按严格分工校验。新发单或修订会要求补齐分工。`owner` 不是访问权限，前端依赖只表示本版本的前端取证要等相应后端观测已实测且与预期相符；不要把同一断言分给双方重复取证。
 - **还不确定哪里有问题**：先发调查单，写清要核对的事实和调查输出，不把定位、修复、部署和所有边界验收都绑在一起。
 
 #### A 类 / B 类：先分类，再写场景
@@ -77,20 +78,21 @@ dropspot-api 已登记两个 A 类脚本（`tools/dev_evidence.py`，`config/che
 - <场景 ID>：<为什么自动检查不够；前置条件；操作 → 预期>。
   执行方：<前端 / 后端>；最小证据：<脱敏实际值及必要材料>。
   有必验实测项时：require_business_evidence: true，并写 acceptance.report。
-  需要逐项机器核对时：填 acceptance.evidence_scenarios 的 ID 和 expected。
+  需要逐项机器核对时：填 acceptance.evidence_scenarios 的 ID、expected 和 owner；
+  前端场景写 depends_on: [<必须是本单必验后端场景的 ID>]，没有依赖写 []。
 
 待确认：<产品或环境前置项；没有就写无>
 ```
 
 ## 原单补证：人只补缺项，自动检查照常重跑
 
-1. **只缺证据，不取消重发、不重启实现或部署。** 先用 `handoffctl show <id> --json` 和 `handoffctl report <id>` 查看现状。只有任务仍为 `deployed`、已开启证据门禁且属于当前 attempt（至少为 1），才由目标侧运行 `handoffctl submit-evidence <id> --attempt <N> --from-file <redacted.md>`。它会替换共享报告正文，不会合并；提交时把仍有效的旧结果和新取证放进同一份报告。提交不推进状态；随后运行 `handoffctl deliver <id> --json`，引擎重跑已配置的检查，不把上次通过当作本次结果。
+1. **只缺证据，不取消重发、不重启实现或部署。** 先用 `handoffctl show <id> --json` 和 `handoffctl report <id>` 查看现状。只有任务仍为 `deployed`、已开启证据门禁且属于当前 attempt（至少为 1）才可提交。按场景分工的任务必须运行 `handoffctl submit-evidence <id> --attempt <N> --role backend|frontend --from-file <redacted.md>`，文件只能包含该执行方负责的场景，且 `observed_sha` 要是当前部署实测版本。引擎把双方在**同 attempt、同 SHA** 下的有效证据合并核对；一次提交只替换本角色的贡献，不覆盖另一方的有效实测。报告缺失、版本失效或实测不符不会拿另一方的结果顶替。没有分工的旧任务仍按后端目标侧提交整份报告（不传 `--role`，会整体替换正文）。提交不推进状态；随后运行 `handoffctl deliver <id> --json`，引擎重跑已配置的检查，不把上次通过当作本次结果。
 2. **同 SHA 也要确认旧证据仍有效。** 只复用同 attempt、同环境、同观测 SHA、验收契约及所依赖的数据、配置和权限仍适用的结果；无法确认时重测受影响项。共享 dev 先准备数据、权限和执行人，再与部署负责人约短窗口，覆盖采证和最终验收。采证中换版就停止拼接证据，待环境稳定后只补当前版本缺失或失效的场景。
 3. **没测与测了不符分开处理。** 读 `evidence_gap`，未测或失效的按分工补；结果与预期不符的记录真实值，交由负责人排查缺陷或核对验收约定，不当成少传了一份证明。引擎检查摘要、本地隔离测试和 `/version` 都不能替代 dev 业务实测。
 
 ### 逐场景证据的最小格式
 
-例如草稿中约定 `"evidence_scenarios": {"legacy-edit-saved": {"expected": true}}`。共享报告正文注明 attempt、环境及必要的脱敏背景，并包含**一个**如下的围栏。将示例 SHA 换成完整的 40 位小写实测 SHA（不是目标合并 SHA，除非两者实际相同），`scenarios` 填各已约定场景的真实 JSON 标量，类型和值都要与预期一致才能通过。缺测不要填预期值冒充实测，单有自然语言也不能通过逐场景门禁。
+例如草稿中约定 `"evidence_scenarios": {"legacy-edit-saved": {"expected": true, "owner": "backend"}}`。共享报告正文（分工任务里是**本角色提交的正文**）注明 attempt、环境及必要的脱敏背景，并包含**一个**如下的围栏。将示例 SHA 换成完整的 40 位小写实测 SHA（不是目标合并 SHA，除非两者实际相同），`scenarios` 只填本角色负责的已约定场景，值为真实 JSON 标量，类型和值都要与预期一致才能通过。缺测不要填预期值冒充实测，单有自然语言也不能通过逐场景门禁。
 
 ````markdown
 ```handoff-evidence
@@ -99,3 +101,20 @@ dropspot-api 已登记两个 A 类脚本（`tools/dev_evidence.py`，`config/che
 ````
 
 完整约束见[交接协议：业务证据门禁](HANDOFF-SPEC.md#dev-联调和业务证据门禁)。
+
+
+分工草稿的片段（`backend-ledger` 由后端验，`frontend-result` 必须等该后端实测匹配后才能由前端提交）：
+
+```json
+{
+  "require_business_evidence": true,
+  "acceptance": {
+    "evidence_scenarios": {
+      "backend-ledger": {"expected": "posted", "owner": "backend"},
+      "frontend-result": {"expected": "visible", "owner": "frontend", "depends_on": ["backend-ledger"]}
+    }
+  }
+}
+```
+
+自动检查通过且部署 SHA 对齐后，引擎不会把已分工给前端的场景计入后端缺项。它先等相应后端依赖实测就绪，再通过原前端会话的 `task.frontend_evidence_requested` 事件通知前端用例执行人。通知不是验收结果：前端仍须实际取证并以 `--role frontend` 提交，再运行 `deliver`。若没有已配置的前端通知地址，可显式提交；没有新前端证据或结果不符时，任务继续停在等待状态。

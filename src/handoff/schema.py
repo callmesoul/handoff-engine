@@ -180,6 +180,9 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
             errs.append("acceptance.evidence_scenarios: 需要启用 require_business_evidence")
         if not any(scenario.get("required", True) for scenario in scenarios.values()):
             errs.append("acceptance.evidence_scenarios: 至少需要一个必验场景")
+        # Explicit role graphs are new, fail-closed semantics. Acceptance without
+        # owner/depends_on stays on the legacy path for existing task snapshots.
+        errs.extend(acceptance_report.scenario_assignment_errors(acceptance))
 
     seen_ids: set[str] = set()
     for idx, check in enumerate(acceptance.get("checks") or []):
@@ -309,14 +312,20 @@ _SENTENCE_MARKS = ("。", "；", "\r", "\n")
 _EXPECTED_STRING_LIMIT = 80
 
 
-def evidence_scenario_errors(acceptance) -> list[str]:
-    """写出叙述式 expected 的场景，在写入前就拒绝，别等验收时才暴露。"""
+def evidence_scenario_errors(acceptance, *, require_owners: bool = False) -> list[str]:
+    """写出叙述式 expected 或无效分工的场景，在写入前就拒绝。
+
+    ``require_owners`` 是新任务/分工迁移的写入策略；读旧快照和普通语义
+    校验默认不启用它，只有显式 owner/depends_on 才进入 fail-closed 分工模式。
+    """
     if not isinstance(acceptance, dict):
         return []
     scenarios = acceptance.get("evidence_scenarios")
     if not isinstance(scenarios, dict):
         return []
-    errors: list[str] = []
+    errors: list[str] = acceptance_report.scenario_assignment_errors(
+        acceptance, require_owners=require_owners
+    )
     for scenario_id, spec in scenarios.items():
         if not isinstance(spec, dict):
             continue

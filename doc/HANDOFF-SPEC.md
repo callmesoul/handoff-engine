@@ -105,13 +105,16 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 
 - 在 `requirement` 写清数据负责人（准备并维护 dev 数据）、授权流程（申请/审批人或渠道、最小权限、获批后的取用方式）、前端验收负责人及实际执行人。发单前确认这些安排；不添加自造字段。只记录脱敏场景、数据别名和公开 secret 引用；不得把 token、Cookie、签名 URL 或原始业务数据写进任务单、契约、附件、报告或日志。
 - 按证据项分工：已获授权且能从页面、用户流程或公开业务接口验证的，优先由前端实现用例、执行并提供脱敏结果；只有依赖后端内部状态、独有工具或权限的才交给后端。取证和写入交接仓是两件事：目标侧可以汇总前端提供的本轮证据，不需要重新执行前端场景。
+- 混合任务用 `acceptance.evidence_scenarios.<id>.owner` 固定分工。字段值只能是 `backend` 或 `frontend`；一旦出现任一 `owner`，同单所有场景都要显式声明。`frontend` 必须带 `depends_on` 数组，元素只能是同单的必验后端场景 ID（没有依赖用 `[]`）；`backend` 不得带 `depends_on`。不能指向自己、可选场景、未知或重复 ID，也不能以传递依赖把后端场景交回前端。无 `owner` 的旧快照仍可读取；新发单和 `amend` 必须显式分工。未声明 `owner` 的历史场景沿用旧规则，不因升级突然变成缺证据。分工只是执行职责，不是鉴权边界；各执行方必须实际完成自己的场景。
 - `acceptance.report` 描述报告要求：场景、执行者、观测环境与 SHA、预期/实际结果、证据及未覆盖项。新建前端→后端任务的默认共享报告要求本身不启用下述门禁。`require_business_evidence` 是草稿和任务顶层的可选布尔值，缺省 `false`，省略时不改变原有部署和检查流程。需要真实场景结果才能验收时才设为 `true`；报告不能代替可自动化的阻断检查。
-- 开启门禁后，当前 attempt 的 `result.report` 必须来自实际执行器报告（`source: "runner"`）或目标侧显式提交（`source: "submitted"`）。引擎生成的检查摘要（`source: "engine"`）、来源未标记的历史报告或其他 attempt 的报告均不满足门禁。机器校验来源和轮次；负责人仍须核对业务结论。
-- 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。目标侧可在该任务仍为 `deployed` 时运行 `handoffctl submit-evidence <task-id> --attempt <N> --from-file <redacted.md>`，其中 `<N>` 为当前 attempt（至少为 1）。文件须为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。
+- 开启门禁后，当前 attempt 的 `result.report` 必须来自实际执行器报告（`source: "runner"`）或显式提交（`source: "submitted"`）。引擎生成的检查摘要（`source: "engine"`）、来源未标记的历史报告或其他 attempt 的报告均不满足门禁。机器校验来源和轮次；负责人仍须核对业务结论。
+- 有分工的场景证据按角色保存到 `result.report.contributions.{backend,frontend}`，每份包含 `attempt`、从该份 `handoff-evidence` 解析的 `observed_sha` 和脱敏正文 `body`；顶层 `body` 是便于人阅读的汇总，门禁会重新解析各角色贡献，不信任汇总中的抄写值。后端 worker 的有效报告只记作 `backend` 贡献，不允许用它替代 `frontend`；缺失、格式错误或含无权限场景的报告不记该角色贡献，也不会阻断 `deliver` 返回明确的缺项。显式提交只能写自己的场景，后端实测不符可作为真实观测留档并诊断，前端还要先满足所依赖的后端实测。修正同一 attempt、同 SHA 的贡献替换该角色旧值并保留另一个仍有效的角色；SHA 或 attempt 改变则丢弃旧贡献，旧报告不会成为新版本的实测。
+- 环境稳定且无阻断失败，但缺少合格证据时，验收返回 `awaiting_business_evidence`，保留通过的检查结果，任务仍为 `deployed`，不是 `failed`、`verified` 或 `frontend_accepted`。分工任务按角色运行 `handoffctl submit-evidence <task-id> --attempt <N> --role backend|frontend --from-file <redacted.md>`；没有 `owner` 的旧任务不传 `--role`，保持整份报告替换的向后兼容行为。`<N>` 为当前 attempt（至少为 1）；文件为 UTF-8 脱敏正文（最多 12,000 字符），不能只有链接或路径。提交有审计记录、不改变状态；再运行 `handoffctl deliver <task-id>`。`acceptance.report` 与分工的职责说明仍须让执行人知道何时开始取证。
+- 分工任务在自动检查通过、版本稳定且需要前端实测时，由 `deliver`（或等待期间的后端补证提交）唤醒原前端会话。只有在**当前 attempt 与部署 SHA** 下，某前端场景的所有必验后端依赖均有实测且与预期相符，才把该场景列入取证请求；后端缺测或实测不符不会提前催前端，也不会用预期值冒充观测；前端已提交当前 attempt/SHA 的真实观测（即使不符预期）也不重复催交，只由最终验收报告实测不符。事件为 `task.frontend_evidence_requested`，携带任务标识、attempt、观测 SHA、`scenario_ids` 和存储提交号；它使用与完成通知相同的受控入队、签名投递及重试路径，但**不是** `task.completed`，不改变状态、不自动签收、不绕过最终 `deliver`。相同任务、attempt、SHA 和场景集合的去重键只成功入队一次；新增就绪场景会发送更新后的稳定集合。通知通道失败只记录可核对的状态，不把缺证据改为失败或已验证；已授权的前端也可按缺项显式提交。
 - 业务实测证据写进本轮共享报告正文，不另存一份。Studio 在任务详情的「共享报告」里展示，符合补交条件时可在同处手工编辑，或先生成 AI 草稿再核对提交。
 - 前端用 `handoffctl report <id>` 阅读报告；`/version` 只证明部署版本。任务进入 `verified` 后，仍须由前端验收负责人核对证据并确认前端验收，才可 `accept`。
 
-**逐场景机器核对（可选）**：启用 `require_business_evidence` 后，可以在任务草稿的 `acceptance.evidence_scenarios` 里独立约定预期，例如 `{"anonymous-denied": {"expected": 403}, "legacy-entry": {"expected": 200, "required": false}}`。默认必验，至少要有一个必验场景。`acceptance.report` 仍写场景步骤、数据别名和负责方。共享报告的 Markdown 正文除脱敏说明外，加上一个 `handoff-evidence` 围栏（下面的 SHA 为格式示例，提交时必须换成实测版本）：
+**逐场景机器核对（可选）**：启用 `require_business_evidence` 后，可以在任务草稿的 `acceptance.evidence_scenarios` 里独立约定预期和负责方。例如后端负责必验场景、前端负责仅需页面直接确认的可选场景：`{"anonymous-denied": {"expected": 403, "owner": "backend"}, "legacy-entry": {"expected": 200, "required": false, "owner": "frontend", "depends_on": []}}`。默认必验，至少要有一个必验场景；新任务的显式分工规则见上文。`acceptance.report` 仍写场景步骤、数据别名和负责方。共享报告的 Markdown 正文除脱敏说明外，加上一个 `handoff-evidence` 围栏（下面的 SHA 为格式示例，提交时必须换成实测版本）：
 
 ````markdown
 ```handoff-evidence
@@ -119,7 +122,7 @@ dev 环境需要 `/version` 返回当前运行的 commit sha。没有这个，�
 ```
 ````
 
-- 实测值必须是与约定预期类型和值相同的 JSON 标量。`null` 是明确的实测值，不等于缺少该场景。可选场景未覆盖或结果不符只在报告说明，不阻断。只写真实实测；自动探测不能替未覆盖的场景补值。
+- 实测值必须是与约定预期类型和值相同的 JSON 标量。`null` 是明确的实测值，不等于缺少该场景。可选场景未覆盖或结果不符只在报告说明，不阻断。只写真实实测；自动探测不能替未覆盖的场景补值。分工时每个角色围栏只列自己的场景 ID；引擎合并的只是已提交的实测记录，不推断场景实际发生了什么。
 - 引擎核对必验场景和本次验收观测的 SHA，`deliver --json` 在 `evidence_gap` 中列出缺失或不匹配的场景 ID。它核对的是**提交的观测记录**，不替代业务负责人复核，也不把 SHA 当成业务结果。
 - 不声明 `evidence_scenarios` 的既有任务继续兼容原报告：将预期/实际写清，例如「预期 HTTP 403；实际 HTTP 403」，未覆盖项单列。自由文本无法可靠核对每个必验项；需要严格核对的任务应声明场景。启用新字段前先更新读写交接仓的引擎实例。
 

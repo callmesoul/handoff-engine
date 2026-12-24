@@ -7,6 +7,8 @@ import sqlite3
 import threading
 from dataclasses import replace
 
+import pytest
+
 from handoff import notification
 from handoff.cli import main as cli_main
 from handoff.config import Config, FrontendRestoreModelsConfig, NotificationConfig
@@ -15,6 +17,7 @@ from handoff.frontend_session import (
     FrontendSessions,
     discover_codex_desktop_env,
 )
+from handoff.errors import SchemaError
 from handoff.gitcmd import Result
 from helpers import make_bare_remote, make_store_repo, repo_entry, write_config
 
@@ -169,6 +172,72 @@ def test_completion_without_session_is_marked_skipped_once(tmp_path, monkeypatch
     assert history["records"][0]["skipped_at"] is not None
     assert "未登记原前端会话" in history["records"][0]["last_error"]
     assert history["records"][0]["last_stderr"] is None
+
+
+def test_evidence_request_recovers_after_session_registration(tmp_path, monkeypatch):
+    """证据请求先被暂存跳过，补登记原会话后仍可派发，且不重复入队。"""
+    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return Result(argv, 0, "", "")
+
+    cfg = config(tmp_path)
+    dispatcher = FrontendDispatcher(
+        tmp_path, cfg, runner=runner, codex_env_resolver=dict,
+    )
+    request = evidence_requested()
+    assert dispatcher.enqueue(request)
+    assert dispatcher.enqueue(completed())
+
+    first = dispatcher.send_due()
+    assert first["sent"] == 0 and first["skipped"] == 2 and first["pending"] == 0
+    skipped = dispatcher.sessions.completion_history(task_id=TASK_ID, dispatch_state="skipped")
+    assert skipped["summary"]["skipped"] == 2
+
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+
+    # 只恢复证据请求；已有的完成通知跳过语义不变。
+    states = dispatcher.sessions.completion_history(task_id=TASK_ID)
+    assert states["summary"] == {
+        "total": 2, "pending": 1, "failed": 0, "dispatched": 0, "skipped": 1,
+    }
+    recovered = dispatcher.sessions.completion_history(
+        task_id=TASK_ID, dispatch_state="pending",
+    )["records"][0]
+    assert recovered["event_id"] == request["event_id"]
+    assert recovered["skipped_at"] is None and recovered["last_error"] is None
+    assert recovered["attempts"] == 0
+
+    second = dispatcher.send_due()
+    assert second == {"sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
+    assert len(calls) == 1
+    assert calls[0][:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+
+    # 重复登记不会把已派发的请求重新放回队列。
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+    assert dispatcher.send_due()["sent"] == 0
+    assert len(calls) == 1
+
+
+def test_stale_skip_cannot_overtake_session_registration(tmp_path, monkeypatch):
+    """模拟 send_due 已读到任务无会话、但 register 先提交的交错。"""
+    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    cfg = config(tmp_path)
+    dispatcher = FrontendDispatcher(tmp_path, cfg, codex_env_resolver=dict)
+    request = evidence_requested()
+    dispatcher.enqueue(request)
+    [due] = dispatcher.sessions.due()
+    assert dispatcher.sessions.session(TASK_ID) is None
+
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+
+    # 旧读快照随后尝试写 skipped_at，不应覆盖刚登记会话的待派发状态。
+    assert dispatcher.sessions.skipped(due["event_id"], reason="过期读快照") is False
+    history = dispatcher.sessions.completion_history(task_id=TASK_ID)
+    assert history["records"][0]["dispatch_state"] == "pending"
+    assert dispatcher.send_due()["sent"] == 1
 
 
 def test_codex_dispatch_persists_sanitized_stderr(tmp_path, monkeypatch):
@@ -336,3 +405,92 @@ def test_task_created_inbox_remembers_signed_reply_url(tmp_path, monkeypatch):
         assert server.inbox.completion_url(TASK_ID) == reply_url
     finally:
         server.stop()
+
+
+def evidence_requested():
+    task = {
+        "id": TASK_ID,
+        "revision": 9,
+        "attempt": 3,
+        "status": "deployed",
+        "deployment": {"observed_sha": "d" * 40},
+    }
+    return notification.frontend_evidence_requested_payload(
+        task=task, store_commit="e" * 40, scenario_ids=["checkout.cancel", "checkout.open"]
+    )
+
+
+def test_evidence_request_round_trip_routes_once_to_same_thread_with_safe_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_FRONTEND_SESSION_SECRET", SECRET)
+    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return Result(argv, 0, "", "")
+
+    cfg = config(tmp_path)
+    dispatcher = FrontendDispatcher(tmp_path, cfg, runner=runner, codex_env_resolver=dict)
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+    server = notification.WakeServer(tmp_path, cfg, on_event=dispatcher.enqueue)
+    host, port = server.start()
+    try:
+        sender = notification.Notifier(
+            tmp_path,
+            replace(cfg, url=f"http://{host}:{port}{notification.COMPLETE_PATH}"),
+        )
+        request = evidence_requested()
+        event_id = sender.enqueue(request)
+        assert sender.send_due(event_id=event_id)["sent"] == 1
+        assert dispatcher.send_due() == {
+            "sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": [],
+        }
+
+        history = dispatcher.sessions.completion_history(task_id=TASK_ID, dispatch_state="dispatched")
+        record = history["records"][0]
+        assert record["event_id"] == event_id
+        assert record["event_type"] == "task.frontend_evidence_requested"
+        assert record["task_status"] is None
+        assert record["attempt"] == 3
+        assert record["observed_sha"] == "d" * 40
+        assert record["scenario_ids"] == ["checkout.cancel", "checkout.open"]
+
+        argv, kwargs = calls[0]
+        assert argv[:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+        prompt = argv[argv.index("--message") + 1]
+        assert kwargs["cwd"] == str(tmp_path)
+        assert f"handoffctl show {TASK_ID} --json" in prompt
+        assert "attempt 3" in prompt
+        assert f"deployment.observed_sha 仍为 {'d' * 40}" in prompt
+        assert "checkout.cancel, checkout.open" in prompt
+        assert "revision 9、store commit " in prompt and "仅供追溯" in prompt
+        assert "后续补证或验收可能推进 revision/store_commit" in prompt
+        assert "这不代表请求失效，不据此判过期" in prompt
+        assert "并核对 revision/store_commit" not in prompt
+        assert "已过期" in prompt and "直接跳过" in prompt
+        assert "不是验收通过或任务完成" in prompt and "绝不能据此 accept" in prompt
+        assert "人工核对" in prompt and "不要编造实测值" in prompt
+        assert (
+            f"handoffctl submit-evidence {TASK_ID} --attempt 3 --role frontend "
+            "--from-file <证据文件.md>" in prompt
+        )
+        assert f"handoffctl deliver {TASK_ID}" in prompt
+        assert f"handoffctl accept {TASK_ID}" not in prompt
+
+        # The network may redeliver, but the event_id is consumed only once.
+        sender._send(sender.outbox.status(event_id), SECRET.encode("utf-8"))
+        assert dispatcher.send_due()["sent"] == 0
+        assert len(calls) == 1
+    finally:
+        server.stop()
+
+
+def test_frontend_queue_only_routes_known_completion_or_evidence_events(tmp_path):
+    sessions = FrontendSessions(config(tmp_path).session_database)
+    unknown = notification.task_created_payload(
+        task_id=TASK_ID, revision=1, store_commit="a" * 40,
+        reply_url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}",
+    )
+    with pytest.raises(SchemaError, match="只接受 task.completed 或 task.frontend_evidence_requested"):
+        sessions.enqueue_completion(unknown)
+    assert sessions.pending_count() == 0

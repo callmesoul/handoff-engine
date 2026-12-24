@@ -415,7 +415,19 @@
             "required": ["expected"],
             "properties": {
               "expected": {"type": ["string", "number", "boolean", "null"], "maxLength": 400},
-              "required": {"type": "boolean", "default": true}
+              "required": {"type": "boolean", "default": true},
+              "owner": {
+                "type": "string",
+                "enum": ["backend", "frontend"],
+                "description": "显式声明负责取证和提交实测值的角色；一旦任一场景提供 owner，所有场景都必须显式声明。"
+              },
+              "depends_on": {
+                "type": "array",
+                "uniqueItems": true,
+                "maxItems": 30,
+                "items": {"$ref": "#/$defs/check_id"},
+                "description": "仅 frontend 场景可声明：取证前必须由后端必验场景提供的实测依赖 ID；无依赖时为 []。"
+              }
             }
           }
         }
@@ -989,7 +1001,34 @@
           "properties": {
             "attempt": { "type": "integer", "minimum": 1 },
             "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" },
-            "source": { "enum": ["runner", "submitted", "engine"] }
+            "source": { "enum": ["runner", "submitted", "engine"] },
+            "contributions": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "显式分工任务按角色保存的脱敏实测 Markdown 报告；判定时按 attempt、observed_sha 与角色重新严格解析。",
+              "properties": {
+                "backend": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["attempt", "observed_sha", "body"],
+                  "properties": {
+                    "attempt": { "type": "integer", "minimum": 1 },
+                    "observed_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" }
+                  }
+                },
+                "frontend": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["attempt", "observed_sha", "body"],
+                  "properties": {
+                    "attempt": { "type": "integer", "minimum": 1 },
+                    "observed_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 12000, "pattern": "\\S" }
+                  }
+                }
+              }
+            }
           }
         },
         "worktree": {

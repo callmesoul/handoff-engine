@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -760,3 +761,236 @@ def test_reconcile_dry_run_does_not_enqueue(tmp_path, monkeypatch):
     assert result["missing"] == [task["id"]]
     assert result["replayed"][0]["status"] == "dry_run"
     assert notification.Outbox(cfg.outbox_path(tmp_path)).pending_count() == 0
+
+
+def evidence_task(**overrides):
+    task = {
+        "id": TASK_ID,
+        "revision": 4,
+        "attempt": 2,
+        "status": "deployed",
+        "deployment": {"observed_sha": "d" * 40},
+        "source": {"repo": "org/web"},
+        "title": "PRIVATE TITLE",
+        "requirement": "PRIVATE USER CONTENT",
+    }
+    task.update(overrides)
+    return task
+
+
+def evidence_payload(task=None, *, scenario_ids=None, commit="c" * 40):
+    return notification.frontend_evidence_requested_payload(
+        task=task or evidence_task(),
+        store_commit=commit,
+        scenario_ids=scenario_ids or ["checkout.open", "checkout.cancel"],
+    )
+
+
+def test_evidence_payload_is_nonterminal_allowlisted_and_canonical():
+    event = evidence_payload(scenario_ids=["checkout.open", "checkout.cancel", "checkout.open"])
+
+    assert set(event) == {
+        "schema_version", "event_id", "type", "task_id", "revision", "store_commit",
+        "occurred_at", "observed_sha", "attempt", "scenario_ids",
+    }
+    assert event["type"] == "task.frontend_evidence_requested"
+    assert event["attempt"] == 2
+    assert event["observed_sha"] == "d" * 40
+    assert event["scenario_ids"] == ["checkout.cancel", "checkout.open"]
+    assert "status" not in event
+    assert "source_repo" not in event
+    serialized = json.dumps(event, ensure_ascii=False)
+    assert "PRIVATE" not in serialized
+    assert TASK_ID in notification.frontend_evidence_dedup_key(
+        task_id=TASK_ID, attempt=2, observed_sha="d" * 40,
+        scenario_ids=["checkout.open", "checkout.cancel"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("observed_sha", None, "observed_sha"),
+        ("observed_sha", "D" * 40, "observed_sha"),
+        ("attempt", True, "attempt"),
+        ("attempt", -1, "attempt"),
+        ("scenario_ids", [], "scenario_ids"),
+        ("scenario_ids", ["checkout.open", "checkout.cancel"], "排序"),
+        ("scenario_ids", ["checkout.open", "checkout.open"], "排序"),
+        ("scenario_ids", ["../PRIVATE"], "格式"),
+        ("title", "PRIVATE USER CONTENT", "未知字段"),
+    ],
+)
+def test_evidence_transport_rejects_malformed_or_extra_fields(field, value, message):
+    event = evidence_payload()
+    event[field] = value
+    with pytest.raises(SchemaError, match=message):
+        notification._validate_payload(event)
+
+
+def test_evidence_emission_reuses_completion_callback_and_deduplicates_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_TEST_NOTIFY_SECRET", SECRET)
+    received = []
+    cfg = config(tmp_path)
+    server = notification.WakeServer(tmp_path, cfg, on_event=received.append)
+    host, port = server.start()
+    callback = f"http://{host}:{port}{notification.COMPLETE_PATH}"
+    try:
+        sender_cfg = replace(
+            cfg, url=f"http://{host}:{port}{notification.WAKE_PATH}", completion_url=callback
+        )
+        created = notification.task_created_payload(
+            task_id=TASK_ID, revision=4, store_commit="a" * 40, reply_url=callback
+        )
+        sender = notification.Notifier(tmp_path, sender_cfg)
+        assert sender.send_due(event_id=sender.enqueue(created))["sent"] == 1
+
+        # Same task root has no local completion_url: reuse the task.created callback.
+        result = notification.emit_frontend_evidence_requested(
+            tmp_path, cfg, evidence_task(), "c" * 40,
+            ["checkout.open", "checkout.cancel", "checkout.open"],
+        )
+        assert result["status"] == "pending"
+        assert result["delivery"] == "background_notifier"
+        assert result["duplicate"] is False
+        assert result["pending"] == 1
+        event_id = result["event_id"]
+        row = sender.outbox.status(event_id)
+        assert row["url"] == callback
+        assert row["attempts"] == 0
+        assert row["delivered_at"] is None
+        assert json.loads(row["payload"])["scenario_ids"] == ["checkout.cancel", "checkout.open"]
+        assert "PRIVATE" not in row["payload"]
+        assert row["dedup_key"] == notification.frontend_evidence_dedup_key(
+            task_id=TASK_ID, attempt=2, observed_sha="d" * 40,
+            scenario_ids=["checkout.open", "checkout.cancel"],
+        )
+
+        # Revision/local timestamps and input ordering do not create repeat prompts.
+        again = notification.emit_frontend_evidence_requested(
+            tmp_path, cfg, evidence_task(revision=9), "e" * 40,
+            ["checkout.cancel", "checkout.open"],
+        )
+        assert again["event_id"] == event_id
+        assert again["duplicate"] is True
+        assert again["status"] == "pending"
+        assert sender.outbox.pending_count() == 1
+
+        assert sender.send_due(event_id=event_id) == {
+            "sent": 1, "failed": 0, "pending": 0, "errors": [],
+        }
+        assert [event["type"] for event in received] == ["task.created", "task.frontend_evidence_requested"]
+        assert server.inbox.count() == 2
+        assert server.inbox.completion_url(TASK_ID) == callback
+
+        completed_view = notification.emit_frontend_evidence_requested(
+            tmp_path, cfg, evidence_task(), "c" * 40,
+            ["checkout.cancel", "checkout.open"],
+        )
+        assert completed_view["event_id"] == event_id
+        assert completed_view["duplicate"] is True
+        assert completed_view["status"] == "sent"
+        assert sender.outbox.pending_count() == 0
+    finally:
+        server.stop()
+
+
+def test_evidence_dedup_key_tracks_attempt_observation_and_ready_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_TEST_NOTIFY_SECRET", SECRET)
+    cfg = config(tmp_path, completion_url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}")
+    variants = [
+        notification.emit_frontend_evidence_requested(
+            tmp_path, cfg, task, "c" * 40, scenarios
+        )
+        for task, scenarios in [
+            (evidence_task(), ["checkout.open"]),
+            (evidence_task(attempt=3), ["checkout.open"]),
+            (evidence_task(deployment={"observed_sha": "f" * 40}), ["checkout.open"]),
+            (evidence_task(), ["checkout.open", "checkout.cancel"]),
+        ]
+    ]
+    assert len({result["event_id"] for result in variants}) == 4
+    assert all(result["duplicate"] is False for result in variants)
+    assert notification.Outbox(cfg.outbox_path(tmp_path)).pending_count() == 4
+
+
+def test_evidence_enqueue_failure_leaves_no_dedup_claim_and_retry_preserves_delivery(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_TEST_NOTIFY_SECRET", SECRET)
+    cfg = config(tmp_path, completion_url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}")
+    original = notification.Outbox.enqueue_unique
+
+    def fail_insert(self, payload, url, *, dedup_key):
+        raise notification.sqlite3.OperationalError("simulated disk full")
+
+    monkeypatch.setattr(notification.Outbox, "enqueue_unique", fail_insert)
+    failed = notification.emit_frontend_evidence_requested(
+        tmp_path, cfg, evidence_task(), "c" * 40, ["checkout.open"]
+    )
+    assert failed["status"] == "error"
+    assert failed["event_id"]
+    assert "simulated disk full" in failed["error"]
+    assert notification.Outbox(cfg.outbox_path(tmp_path)).pending_count() == 0
+
+    monkeypatch.setattr(notification.Outbox, "enqueue_unique", original)
+    retried = notification.emit_frontend_evidence_requested(
+        tmp_path, cfg, evidence_task(), "c" * 40, ["checkout.open"]
+    )
+    assert retried["status"] == "pending"
+    assert retried["duplicate"] is False
+    assert retried["pending"] == 1
+
+    # Network delivery is still the normal durable outbox retry path.
+    delivery = notification.Notifier(tmp_path, cfg).send_due(event_id=retried["event_id"])
+    assert delivery["failed"] == 1 and delivery["pending"] == 1
+    row = notification.Outbox(cfg.outbox_path(tmp_path)).status(retried["event_id"])
+    assert row["attempts"] == 1 and row["delivered_at"] is None
+    retry_request = notification.emit_frontend_evidence_requested(
+        tmp_path, cfg, evidence_task(), "c" * 40, ["checkout.open"]
+    )
+    assert retry_request["event_id"] == retried["event_id"]
+    assert retry_request["duplicate"] is True
+    assert notification.Outbox(cfg.outbox_path(tmp_path)).pending_count() == 1
+
+@pytest.mark.parametrize("preexisting", [False, True], ids=["fresh", "legacy"])
+def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexisting):
+    """多个进程同时打开空库或旧库时，补列和唯一索引迁移不能相互碰撞。"""
+    for round_number in range(3):
+        path = tmp_path / f"outbox-{round_number}.sqlite3"
+        if preexisting:
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE outbox (
+                        event_id TEXT PRIMARY KEY,
+                        url TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_at REAL NOT NULL,
+                        last_error TEXT,
+                        created_at TEXT NOT NULL,
+                        delivered_at TEXT
+                    )
+                    """
+                )
+        barrier = threading.Barrier(16)
+        errors = []
+
+        def initialize():
+            try:
+                barrier.wait(timeout=10)
+                notification.Outbox(path)
+            except Exception as exc:  # noqa: BLE001 - 聚合到主线程断言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=initialize) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+            assert not thread.is_alive()
+        assert errors == []
+
+        with sqlite3.connect(path) as conn:
+            assert "dedup_key" in {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(outbox)")}
+            assert "outbox_dedup_key" in indexes

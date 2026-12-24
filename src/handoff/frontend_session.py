@@ -250,6 +250,26 @@ class FrontendSessions:
                     stamp,
                 ),
             )
+            # 证据请求可能在会话补登记前到达并被跳过。登记成功后恢复这些
+            # 未派发的证据请求；task.completed 的既有跳过策略保持不变。
+            skipped = conn.execute(
+                "SELECT event_id, payload FROM completions "
+                "WHERE task_id=? AND dispatched_at IS NULL AND skipped_at IS NOT NULL",
+                (task_id,),
+            ).fetchall()
+            now = time.time()
+            for row in skipped:
+                try:
+                    payload = json.loads(row["payload"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if payload.get("type") != "task.frontend_evidence_requested":
+                    continue
+                conn.execute(
+                    "UPDATE completions SET skipped_at=NULL, last_error=NULL, attempts=0, "
+                    "next_attempt_at=? WHERE event_id=? AND skipped_at IS NOT NULL",
+                    (now, row["event_id"]),
+                )
 
     def session(self, task_id: str) -> sqlite3.Row | None:
         with _connect(self.path) as conn:
@@ -266,8 +286,10 @@ class FrontendSessions:
             )
 
     def enqueue_completion(self, payload: dict) -> bool:
-        if payload.get("type") != "task.completed":
-            raise SchemaError("前端会话队列只接受 task.completed")
+        if payload.get("type") not in ("task.completed", "task.frontend_evidence_requested"):
+            raise SchemaError(
+                "前端会话队列只接受 task.completed 或 task.frontend_evidence_requested"
+            )
         now = time.time()
         with _connect(self.path) as conn:
             cur = conn.execute(
@@ -322,13 +344,24 @@ class FrontendSessions:
                 ),
             )
 
-    def skipped(self, event_id: str, *, reason: str) -> None:
-        """没有原前端会话可派发:标记一次即终态,不再进退避重试。"""
+    def skipped(self, event_id: str, *, reason: str) -> bool:
+        """没有原前端会话时标记跳过；返回是否真的写入终态。
+
+        检查会话与写入跳过状态必须在同一语句内完成。若 register() 恰好在
+        两者之间提交，本次不标跳过，下一轮 send_due 即可派发。
+        """
         with _connect(self.path) as conn:
-            conn.execute(
-                "UPDATE completions SET skipped_at=?, last_error=? WHERE event_id=?",
+            cur = conn.execute(
+                """
+                UPDATE completions SET skipped_at=?, last_error=?
+                WHERE event_id=? AND dispatched_at IS NULL AND skipped_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sessions WHERE sessions.task_id=completions.task_id
+                  )
+                """,
                 (iso(), clean(reason, 1000), event_id),
             )
+            return cur.rowcount == 1
 
     def pending_count(self) -> int:
         with _connect(self.path) as conn:
@@ -345,7 +378,7 @@ class FrontendSessions:
         dispatch_state: str = "all",
         limit: int = 50,
     ) -> dict:
-        """查询 task.completed 的本地持久化及派发历史。"""
+        """查询完成通知及前端证据请求的本地持久化与派发历史。"""
         states = {"all", "pending", "failed", "dispatched", "skipped"}
         if dispatch_state not in states:
             raise SchemaError(f"未知 completion 派发状态: {dispatch_state}")
@@ -413,11 +446,14 @@ class FrontendSessions:
                 {
                     "event_id": row["event_id"],
                     "task_id": row["task_id"],
+                    "event_type": payload.get("type"),
                     "task_status": payload.get("status"),
                     "revision": payload.get("revision"),
                     "store_commit": payload.get("store_commit"),
                     "observed_sha": payload.get("observed_sha"),
                     "source_repo": payload.get("source_repo"),
+                    "attempt": payload.get("attempt"),
+                    "scenario_ids": payload.get("scenario_ids"),
                     "occurred_at": payload.get("occurred_at"),
                     "dispatch_state": state,
                     "queued_at": row["created_at"],
@@ -553,11 +589,11 @@ class FrontendDispatcher:
             if self.sessions.session(payload["task_id"]) is None:
                 # 老任务、手工补发的历史任务没有登记过原前端会话,重试永远不会成功;
                 # 直接标记不可派发,免得队列无限退避、日志每 5 分钟刷一次。
-                self.sessions.skipped(
+                if self.sessions.skipped(
                     row["event_id"],
                     reason=f"任务 {payload['task_id']} 未登记原前端会话,已标记不可派发",
-                )
-                skipped += 1
+                ):
+                    skipped += 1
                 continue
             try:
                 self._send(row)
@@ -659,6 +695,28 @@ class FrontendDispatcher:
 
     def _message(self, payload: dict) -> str:
         task_id = payload["task_id"]
+        if payload.get("type") == "task.frontend_evidence_requested":
+            revision = payload["revision"]
+            commit = payload["store_commit"]
+            observed = payload["observed_sha"]
+            attempt = payload["attempt"]
+            scenarios = ", ".join(payload["scenario_ids"])
+            return (
+                f"后端交接任务 {task_id} 的请求：补充 attempt {attempt} 的 frontend 证据。"
+                f"请求生成时的交接仓 revision {revision}、store commit {commit} 仅供追溯；"
+                f"当前部署 observed_sha {observed}；ready scenarios: {scenarios}。\n"
+                f"请先执行 handoffctl show {task_id} --json，核对任务仍为 deployed、attempt 仍为 {attempt}、"
+                f"deployment.observed_sha 仍为 {observed}。后续补证或验收可能推进 revision/store_commit，"
+                "这不代表请求失效，不据此判过期；二者仅供追溯。\n"
+                "若任务已结束、attempt/deployment.observed_sha 已变化，或所列场景均已提交证据，"
+                "这条请求已过期，直接跳过：不要提交证据，不要重跑 deliver，也不要 accept。"
+                "否则只对仍然待取证且当前已就绪的场景提交真实观测。\n"
+                "这是非终态证据请求，不是验收通过或任务完成，绝不能据此 accept 或把请求当作已提交证据。"
+                "仅在已有真实观察结果（按任务需要完成人工核对）后才准备证据；不要编造实测值。\n"
+                f"把证据写入文件后执行 handoffctl submit-evidence {task_id} --attempt {attempt} "
+                "--role frontend --from-file <证据文件.md>；提交成功后按需执行 "
+                f"handoffctl deliver {task_id} 重新交付验收。"
+            )
         status = payload["status"]
         revision = payload["revision"]
         commit = payload["store_commit"]

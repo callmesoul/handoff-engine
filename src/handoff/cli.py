@@ -331,9 +331,9 @@ def cmd_create(args, config: Config) -> dict:
     draft["acceptance"] = acceptance_report.for_new_task(draft.get("acceptance"), draft["source"], target)
     # 证据场景的 expected 必须是实测值能等值比对的标量；叙述句在这里就拦下，
     # 免得发单后每次真实取证都被判「实测值与预期不符」。
-    scenario_errors = schema.evidence_scenario_errors(draft["acceptance"])
+    scenario_errors = schema.evidence_scenario_errors(draft["acceptance"], require_owners=True)
     if scenario_errors:
-        raise SchemaError("业务证据场景的 expected 不是可核对的标量", errors=scenario_errors)
+        raise SchemaError("业务证据场景分工或预期值未通过校验", errors=scenario_errors)
     # 可脚本化场景不得落成人工业证据门禁，也不得同一断言双门禁；在写 Git 之前拦下。
     preflight_errors = draft_preflight.preflight(draft)
     if preflight_errors:
@@ -487,34 +487,82 @@ def cmd_report(args, config: Config) -> dict:
 
 
 def cmd_submit_evidence(args, config: Config) -> dict:
-    """Target-side submission through the trusted shared store, not a verification override."""
+    """补交本轮某个执行方的证据；不是验收通过，也不改变任务状态。"""
     store = TaskStore(config.root, config, push=not args.no_push)
     task = store.get(args.task_id)
     if task.get("require_business_evidence") is not True or task["status"] != "deployed":
         raise ConflictError("只可为已部署且要求业务证据的任务补交证据")
     if args.attempt < 1 or args.attempt != task["attempt"]:
         raise ConflictError(f"证据必须属于当前已认领轮次（当前 attempt={task['attempt']}）")
+    assigned = acceptance_report.has_assigned_scenarios(task)
+    role = getattr(args, "role", None)
+    if assigned:
+        if role not in ("backend", "frontend"):
+            raise SchemaError("按场景分工的任务必须显式指定 --role backend 或 --role frontend")
+    else:
+        if role not in (None, "backend"):
+            raise SchemaError("这个历史任务没有声明场景执行方；补证命令不支持 --role frontend")
+        role = "backend"
     try:
         with Path(args.from_file).expanduser().open(encoding="utf-8") as fh:
             raw = fh.read(acceptance_report.MAX_LENGTH + 1)
     except (OSError, UnicodeError) as exc:
         raise SchemaError("无法读取证据文件，请提供 UTF-8 文本") from exc
-    report = acceptance_report.from_submission(task, raw, config)
-
+    report = (
+        acceptance_report.from_role_submission(task, raw, config, role=role)
+        if assigned else acceptance_report.from_submission(task, raw, config)
+    )
     def apply(current: dict) -> None:
         require_snapshot(current, task)
         current["result"]["report"] = report
         current["result"].pop("verification_outcome", None)
 
+    observed = (task.get("deployment") or {}).get("observed_sha")
     written = store.update(
         task["id"], expected_revision=task["revision"], mutate=apply,
-        event_type="verification.evidence_submitted", summary="交付方补交本轮业务证据",
-        actor=Actor("user", args.actor or "cli"), metadata={"report_source": report["source"]},
+        event_type="verification.evidence_submitted", summary=f"{role} 补交本轮业务证据",
+        actor=Actor("user", args.actor or "cli"),
+        metadata={"report_source": report["source"], "role": role},
     )
-    return {
+    response = {
         "id": written["id"], "status": written["status"], "attempt": written["attempt"],
         "revision": written["revision"], "message": "已保存本轮证据，请重新运行 deliver 验收",
     }
+    # Only newly available backend facts (or a later deliver) should wake the
+    # frontend. Do not require a prior deliver to still be marked awaiting: a
+    # partial frontend submission clears that marker, while a backend submission
+    # that unlocks a dependency must still wake the original session.
+    if role == "backend":
+        request = _request_frontend_evidence(
+            store, config, written, observed=observed, allowed=True,
+        )
+        if request is not None:
+            response["frontend_evidence_request"] = request
+    if assigned and report.get("contributions"):
+        response["evidence_roles"] = sorted(report["contributions"])
+    return response
+
+
+def _request_frontend_evidence(
+    store: TaskStore,
+    config: Config,
+    task: dict,
+    *,
+    observed: str | None,
+    allowed: bool,
+) -> dict | None:
+    """通知原先的前端会话补做已就绪的场景；不改变任务状态或验收结论。"""
+    if not allowed or task.get("status") != "deployed" or not acceptance_report.has_assigned_scenarios(task):
+        return None
+    if not isinstance(observed, str) or not is_full_sha(observed):
+        return None
+    pending = acceptance_report.pending_frontend_scenario_ids(task, observed)
+    if not pending:
+        return None
+    commit = task.get("_commit") or store.task_commit(task["id"])
+    return notification.emit_frontend_evidence_requested(
+        store.root, config.notifications, task, commit, pending,
+    )
 
 
 def _task_brief(task: dict) -> dict:
@@ -719,9 +767,9 @@ def cmd_amend(args, config: Config) -> dict:
         raise SchemaError("修订文件包含未允许字段", errors=extras)
     if "acceptance" not in amendment:
         raise SchemaError("修订文件必须包含 acceptance")
-    scenario_errors = schema.evidence_scenario_errors(amendment["acceptance"])
+    scenario_errors = schema.evidence_scenario_errors(amendment["acceptance"], require_owners=True)
     if scenario_errors:
-        raise SchemaError("业务证据场景的 expected 不是可核对的标量", errors=scenario_errors)
+        raise SchemaError("业务证据场景分工或预期值未通过校验", errors=scenario_errors)
     replacements = amendment.get("requirement_replacements") or []
     if not isinstance(replacements, list):
         raise SchemaError("requirement_replacements 必须是数组")
@@ -1546,13 +1594,13 @@ def cmd_deliver(args, config: Config) -> dict:
             t["result"]["verification_outcome"] = waiting
             t["failure"] = None
 
-        store.transition(
+        written = store.transition(
             task_id, "deployed", expected_revision=base_revision, mutate=await_evidence,
             event_type="verification.deferred", summary=acceptance_report.AWAITING_MESSAGE,
             metadata={"outcome": waiting, "observed_sha": observed,
                       "warning_count": len(warnings), "evidence_gap": reason},
         )
-        return {
+        response = {
             "id": task_id, "result": waiting, "status": "deployed",
             "summary": check_summary, "checks": checks, "warning_count": len(warnings),
             "target_sha": target_sha, "observed_sha": observed,
@@ -1561,6 +1609,12 @@ def cmd_deliver(args, config: Config) -> dict:
             "message": acceptance_report.AWAITING_MESSAGE,
             "evidence_gap": reason,
         }
+        request = _request_frontend_evidence(
+            store, config, written, observed=final_observed, allowed=True,
+        )
+        if request is not None:
+            response["frontend_evidence_request"] = request
+        return response
 
     written = store._write(
         task_id,
@@ -2178,6 +2232,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--attempt", required=True, type=int)
     p.add_argument("--from-file", required=True, help="包含证据正文的 UTF-8 文件")
+    p.add_argument("--role", choices=("backend", "frontend"),
+                   help="按场景分工的任务必填：仅提交自己负责的场景")
     p.add_argument("--actor")
     p.add_argument("--no-push", action="store_true")
     p.set_defaults(func=cmd_submit_evidence)

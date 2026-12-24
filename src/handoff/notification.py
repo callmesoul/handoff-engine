@@ -40,6 +40,8 @@ MAX_BODY_BYTES = 16 * 1024
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _TASK_RE = re.compile(r"^ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}$")
+_SCENARIO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+FRONTEND_EVIDENCE_EVENT = "task.frontend_evidence_requested"
 
 
 def task_created_payload(
@@ -76,6 +78,49 @@ def task_completed_payload(*, task: dict, store_commit: str) -> dict:
         "observed_sha": (task.get("deployment") or {}).get("observed_sha"),
         "source_repo": (task.get("source") or {}).get("repo"),
     }
+
+
+def _normalize_evidence_scenario_ids(scenario_ids: list[str]) -> list[str]:
+    if not isinstance(scenario_ids, (list, tuple)) or not scenario_ids:
+        raise SchemaError("frontend evidence scenario_ids 必须是非空列表")
+    if any(not isinstance(item, str) or not _SCENARIO_RE.fullmatch(item) for item in scenario_ids):
+        raise SchemaError("frontend evidence scenario_id 格式非法")
+    return sorted(set(scenario_ids))
+
+
+def frontend_evidence_requested_payload(
+    *, task: dict, store_commit: str, scenario_ids: list[str]
+) -> dict:
+    """Build an internal routing hint, never evidence or an acceptance result."""
+    normalized = _normalize_evidence_scenario_ids(scenario_ids)
+    deployment = task.get("deployment") or {}
+    return {
+        "schema_version": 1,
+        "event_id": ids.ulid(),
+        "type": FRONTEND_EVIDENCE_EVENT,
+        "task_id": task["id"],
+        "revision": task["revision"],
+        "store_commit": store_commit,
+        "occurred_at": iso(),
+        "observed_sha": deployment.get("observed_sha"),
+        "attempt": task.get("attempt"),
+        "scenario_ids": normalized,
+    }
+
+
+def frontend_evidence_dedup_key(
+    *, task_id: str, attempt: int, observed_sha: str, scenario_ids: list[str]
+) -> str:
+    """Stable key for one attempt/deployment/ready-scenario set (not a revision)."""
+    return _json_bytes(
+        {
+            "type": FRONTEND_EVIDENCE_EVENT,
+            "task_id": task_id,
+            "attempt": attempt,
+            "observed_sha": observed_sha,
+            "scenario_ids": _normalize_evidence_scenario_ids(scenario_ids),
+        }
+    ).decode("utf-8")
 
 
 def _json_bytes(payload: dict) -> bytes:
@@ -118,8 +163,12 @@ def _validate_payload(payload: dict) -> None:
         expected = base | {"reply_url"}
     elif event_type == "task.completed":
         expected = base | {"status", "observed_sha", "source_repo"}
+    elif event_type == FRONTEND_EVIDENCE_EVENT:
+        expected = base | {"observed_sha", "attempt", "scenario_ids"}
     else:
-        raise SchemaError("通知 type 只允许 task.created/task.completed")
+        raise SchemaError(
+            "通知 type 只允许 task.created/task.completed/task.frontend_evidence_requested"
+        )
     unknown = set(payload) - expected
     if unknown:
         raise SchemaError(f"通知包含未知字段: {', '.join(sorted(unknown))}")
@@ -147,6 +196,20 @@ def _validate_payload(payload: dict) -> None:
         repo = payload.get("source_repo")
         if not isinstance(repo, str) or "/" not in repo or len(repo) > 255:
             raise SchemaError("task.completed source_repo 非法")
+    if event_type == FRONTEND_EVIDENCE_EVENT:
+        if not _SHA_RE.fullmatch(str(payload.get("observed_sha", ""))):
+            raise SchemaError("frontend evidence observed_sha 必须是完整小写 SHA")
+        attempt = payload.get("attempt")
+        if type(attempt) is not int or attempt < 0:
+            raise SchemaError("frontend evidence attempt 必须是非负整数")
+        scenario_ids = payload.get("scenario_ids")
+        if not isinstance(scenario_ids, list) or not scenario_ids:
+            raise SchemaError("frontend evidence scenario_ids 必须是非空列表")
+        normalized = _normalize_evidence_scenario_ids(scenario_ids)
+        if scenario_ids != normalized:
+            raise SchemaError("frontend evidence scenario_ids 必须已排序且不重复")
+        if len(scenario_ids) > 30:
+            raise SchemaError("frontend evidence scenario_ids 最多 30 项")
 
 
 def _validate_secret_preflight(payload: dict) -> None:
@@ -462,6 +525,9 @@ class Outbox:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         with _connect(self.path) as conn:
+            # 旧库补列与建唯一索引必须是一个串行迁移。否则两个进程可能同时
+            # 看到缺列，后取得锁的一方执行 ALTER 时会报 duplicate column name。
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outbox (
@@ -475,6 +541,13 @@ class Outbox:
                     delivered_at TEXT
                 )
                 """
+            )
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}
+            if "dedup_key" not in columns:
+                conn.execute("ALTER TABLE outbox ADD COLUMN dedup_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS outbox_dedup_key "
+                "ON outbox(dedup_key) WHERE dedup_key IS NOT NULL"
             )
 
     def enqueue(self, payload: dict, url: str) -> bool:
@@ -490,6 +563,34 @@ class Outbox:
                 (payload["event_id"], url, _json_bytes(payload).decode("utf-8"), now, iso()),
             )
         return cur.rowcount == 1
+
+    def enqueue_unique(self, payload: dict, url: str, *, dedup_key: str) -> tuple[str, bool]:
+        """Atomically record one semantic event; a failed insert leaves no claim."""
+        _validate_payload(payload)
+        if not isinstance(dedup_key, str) or not dedup_key or len(dedup_key) > 4096:
+            raise SchemaError("通知 dedup_key 非法")
+        with _connect(self.path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO outbox
+                    (event_id, url, payload, next_attempt_at, created_at, dedup_key)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload["event_id"],
+                    url,
+                    _json_bytes(payload).decode("utf-8"),
+                    time.time(),
+                    iso(),
+                    dedup_key,
+                ),
+            )
+            row = conn.execute(
+                "SELECT event_id FROM outbox WHERE dedup_key=?", (dedup_key,)
+            ).fetchone()
+        if row is None:
+            raise ExecutionError("通知入队未持久化")
+        return str(row["event_id"]), cur.rowcount == 1
 
     def due(self, *, limit: int = 20, event_id: str | None = None) -> list[sqlite3.Row]:
         sql = "SELECT * FROM outbox WHERE delivered_at IS NULL AND next_attempt_at <= ?"
@@ -582,6 +683,16 @@ class Notifier:
         _validate_event_url(target, expected_path, "通知目标 URL")
         self.outbox.enqueue(payload, target)
         return payload["event_id"]
+
+    def enqueue_once(
+        self, payload: dict, *, url: str | None = None, dedup_key: str
+    ) -> tuple[str, bool]:
+        target = url or self.config.url
+        if not target:
+            raise ConfigError("通知目标 URL 未配置")
+        expected_path = WAKE_PATH if payload.get("type") == "task.created" else COMPLETE_PATH
+        _validate_event_url(target, expected_path, "通知目标 URL")
+        return self.outbox.enqueue_unique(payload, target, dedup_key=dedup_key)
 
     def send_due(self, *, limit: int = 20, event_id: str | None = None) -> dict:
         secret = load_secret(self.config)
@@ -1504,6 +1615,75 @@ def emit_task_completed(root: str | Path, config: NotificationConfig, task: dict
             "event_id": payload["event_id"],
             "error": exc.message,
         }
+
+
+def emit_frontend_evidence_requested(
+    root: str | Path,
+    config: NotificationConfig,
+    task: dict,
+    store_commit: str,
+    scenario_ids: list[str],
+) -> dict:
+    """Queue a signed, nonterminal hint on the existing completion callback URL.
+
+    The key intentionally excludes revision/store_commit: multiple deliver runs for
+    the same attempt, observed deployment and ready set are one request. A changed
+    set, attempt or observed SHA gets a new key. Returning a result never accepts
+    evidence or settles a task; retrying after a failed insert is safe.
+    """
+    candidate_id: str | None = None
+    notifier: Notifier | None = None
+    try:
+        payload = frontend_evidence_requested_payload(
+            task=task, store_commit=store_commit, scenario_ids=scenario_ids
+        )
+        _validate_payload(payload)
+        candidate_id = payload["event_id"]
+    except (SchemaError, KeyError, TypeError) as exc:
+        return {
+            "status": "error",
+            "error": getattr(exc, "message", str(exc)),
+        }
+    target = config.completion_url
+    try:
+        if not target:
+            target = Inbox(config.inbox_path(Path(root))).completion_url(task["id"])
+        if not target:
+            return {"status": "disabled", "reason": "no_completion_url"}
+        _validate_event_url(target, COMPLETE_PATH, "通知目标 URL")
+        notifier = Notifier(root, config)
+        dedup_key = frontend_evidence_dedup_key(
+            task_id=payload["task_id"],
+            attempt=payload["attempt"],
+            observed_sha=payload["observed_sha"],
+            scenario_ids=payload["scenario_ids"],
+        )
+        event_id, inserted = notifier.enqueue_once(payload, url=target, dedup_key=dedup_key)
+        row = notifier.outbox.status(event_id)
+        return {
+            "status": "pending" if row and row.get("delivered_at") is None else "sent",
+            "delivery": "background_notifier",
+            "event_id": event_id,
+            "duplicate": not inserted,
+            "pending": notifier.outbox.pending_count(),
+        }
+    except (ConfigError, ExecutionError, SchemaError, sqlite3.Error, OSError) as exc:
+        persisted = None
+        if notifier is not None and candidate_id:
+            try:
+                persisted = notifier.outbox.status(candidate_id)
+            except sqlite3.Error:
+                persisted = None
+        result = {
+            "status": "error",
+            "event_id": candidate_id,
+            "error": getattr(exc, "message", str(exc)),
+        }
+        if persisted is not None:
+            result["status"] = "pending" if persisted.get("delivered_at") is None else "sent"
+            result["delivery"] = "background_notifier"
+            result["event_id"] = persisted["event_id"]
+        return result
 
 
 def replay_task_completed(

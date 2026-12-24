@@ -273,7 +273,7 @@ def test_create_rejects_prose_expectation_before_writing(tmp_path, monkeypatch, 
 def test_amend_rejects_prose_expectation(tmp_path, monkeypatch, capsys):
     env = _scenario_env(tmp_path, monkeypatch)
     env.draft["require_business_evidence"] = True
-    env.draft["acceptance"]["evidence_scenarios"] = {"spot-auth": {"expected": 401}}
+    env.draft["acceptance"]["evidence_scenarios"] = {"spot-auth": {"expected": 401, "owner": "backend"}}
     draft_path = tmp_path / "draft.json"
     draft_path.write_text(json.dumps(env.draft), encoding="utf-8")
     assert cli.main([

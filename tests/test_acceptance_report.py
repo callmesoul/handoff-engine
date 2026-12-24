@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from handoff import cli, ids, schema
+from handoff import acceptance_report, cli, ids, schema
 from handoff.codex_runner import CodexOutcome
 from handoff.config import Config
 from handoff.errors import ConflictError, HandoffError, SchemaError
@@ -675,3 +675,168 @@ def test_structured_contract_cannot_enter_verified_using_legacy_prose(report_env
     with pytest.raises(SchemaError) as exc:
         schema.validate_task_full(task, env.config)
     assert any("需要一份完整的 handoff-evidence" in reason for reason in exc.value.errors)
+
+
+def _assigned_task(env):
+    task = _task(env)
+    head = task["target"]["base_sha"]
+    task.update(status="deployed", attempt=2, require_business_evidence=True)
+    task["result"].update(branch="delivery", head_sha=head, verification_outcome="awaiting_business_evidence")
+    task["deployment"].update(status="deployed", target_sha=head, observed_sha=head)
+    task["acceptance"]["checks"] = [{
+        "id": "regression", "type": "test_suite", "repo": "org/web",
+        "name": "fixture-passes", "severity": "blocking",
+    }]
+    task["acceptance"]["evidence_scenarios"] = {
+        "backend-ledger": {"expected": "posted", "owner": "backend"},
+        "frontend-result": {"expected": "visible", "owner": "frontend", "depends_on": ["backend-ledger"]},
+        "frontend-direct": {"expected": True, "owner": "frontend", "depends_on": []},
+    }
+    return task, head
+
+
+def _evidence(body, head, actuals):
+    return body + "\n\n```handoff-evidence\n" + json.dumps(
+        {"observed_sha": head, "scenarios": actuals}, ensure_ascii=False
+    ) + "\n```\n"
+
+
+def test_role_evidence_merges_without_overwrite_and_requests_only_ready_pending(report_env, tmp_path, monkeypatch, capsys):
+    env = report_env
+    task, head = _assigned_task(env)
+    tid = env.store.create(task)["id"]
+    requests = []
+
+    def emit(root, cfg, task, commit, ids):
+        requests.append(list(ids))
+        return {"status": "disabled", "reason": "no_completion_url"}
+
+    monkeypatch.setattr(cli.notification, "emit_frontend_evidence_requested", emit)
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (head, None))
+
+    first = cli.cmd_deliver(SimpleNamespace(task_id=tid, no_push=True), env.config)
+    assert first["result"] == "awaiting_business_evidence"
+    assert "本轮没有交付方提交的证据报告" in first["evidence_gap"]
+    assert requests == [["frontend-direct"]]
+    assert first["frontend_evidence_request"]["status"] == "disabled"
+
+    evidence_file = tmp_path / "role-evidence.md"
+    # Independent frontend evidence may be submitted first, but its own submission
+    # must not send a second request back into the same conversation.
+    evidence_file.write_text(_evidence("独立页面场景已实测。", head, {"frontend-direct": True}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "frontend", "--from-file", str(evidence_file),
+    ]) == 0
+    frontend_submit = json.loads(capsys.readouterr().out)
+    assert frontend_submit["evidence_roles"] == ["frontend"]
+    assert len(requests) == 1
+    partial = env.store.get(tid)
+    assert "verification_outcome" not in partial["result"]
+    assert set(partial["result"]["report"]["contributions"]) == {"frontend"}
+
+    evidence_file.write_text(_evidence("后端流水已实测。", head, {"backend-ledger": "posted"}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "backend", "--from-file", str(evidence_file),
+    ]) == 0
+    backend_submit = json.loads(capsys.readouterr().out)
+    assert backend_submit["evidence_roles"] == ["backend", "frontend"]
+    assert requests == [["frontend-direct"], ["frontend-result"]]
+    merged = env.store.get(tid)["result"]["report"]
+    assert set(merged["contributions"]) == {"backend", "frontend"}
+    assert "独立页面场景已实测" in merged["contributions"]["frontend"]["body"]
+
+    # Dependent frontend evidence is accepted only after the matching backend fact,
+    # and a second deliver rechecks both roles and can reach verified.
+    evidence_file.write_text(_evidence("依赖就绪后页面已实测。", head, {"frontend-result": "visible"}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "frontend", "--from-file", str(evidence_file),
+    ]) == 0
+    capsys.readouterr()
+    final_submit = env.store.get(tid)["result"]["report"]
+    assert set(final_submit["contributions"]) == {"backend", "frontend"}
+    assert "后端流水已实测" in final_submit["contributions"]["backend"]["body"]
+    again = cli.cmd_deliver(SimpleNamespace(task_id=tid, no_push=True), env.config)
+    assert again["result"] == "verified", again
+    assert env.store.get(tid)["status"] == "verified"
+    assert len(requests) == 2
+
+
+def test_frontend_mismatch_is_diagnosed_without_requesting_its_evidence_again(
+    report_env, tmp_path, monkeypatch, capsys,
+):
+    env = report_env
+    task, head = _assigned_task(env)
+    tid = env.store.create(task)["id"]
+    requests = []
+
+    def emit(root, cfg, task, commit, ids):
+        requests.append(list(ids))
+        return {"status": "disabled", "reason": "no_completion_url"}
+
+    monkeypatch.setattr(cli.notification, "emit_frontend_evidence_requested", emit)
+    monkeypatch.setattr(cli.VersionProbe, "fetch", lambda *_: (head, None))
+    evidence_file = tmp_path / "role-evidence.md"
+
+    evidence_file.write_text(_evidence("页面独立项实测失败。", head, {"frontend-direct": False}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "frontend", "--from-file", str(evidence_file),
+    ]) == 0
+    capsys.readouterr()
+    # The frontend's own observation is stored for the gate but does not wake
+    # the same session with a request to collect it again.
+    assert requests == []
+    evidence_file.write_text(_evidence("后端流水已实测。", head, {"backend-ledger": "posted"}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "backend", "--from-file", str(evidence_file),
+    ]) == 0
+    capsys.readouterr()
+    assert requests == [["frontend-result"]]
+    saved = env.store.get(tid)
+    assert acceptance_report.ready_frontend_scenario_ids(saved, head) == ["frontend-direct", "frontend-result"]
+    assert acceptance_report.pending_frontend_scenario_ids(saved, head) == ["frontend-result"]
+    gap = acceptance_report.missing_evidence_reason(saved, observed_sha=head)
+    assert "前端必验场景实测值与预期不符：frontend-direct" in gap
+    assert "前端必验场景未提交实测值：frontend-result" in gap
+
+    # A later deliver still diagnoses the mismatch, while only the truly
+    # unobserved ready scenario is eligible for the persistent request event.
+    deferred = cli.cmd_deliver(SimpleNamespace(task_id=tid, no_push=True), env.config)
+    assert deferred["result"] == "awaiting_business_evidence"
+    assert requests == [["frontend-result"], ["frontend-result"]]
+    assert "前端必验场景实测值与预期不符：frontend-direct" in deferred["evidence_gap"]
+    assert env.store.get(tid)["status"] == "deployed"
+
+
+def test_mismatching_backend_evidence_blocks_frontend_dependency(report_env, tmp_path, monkeypatch, capsys):
+    env = report_env
+    task, head = _assigned_task(env)
+    tid = env.store.create(task)["id"]
+    evidence_file = tmp_path / "mismatch.md"
+    evidence_file.write_text(_evidence("后端结果不符。", head, {"backend-ledger": "pending"}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "backend", "--from-file", str(evidence_file),
+    ]) == 0
+    capsys.readouterr()
+    saved = env.store.get(tid)
+    assert saved["result"]["report"]["contributions"]["backend"]["observed_sha"] == head
+    assert acceptance_report.pending_frontend_scenario_ids(saved, head) == ["frontend-direct"]
+    assert acceptance_report.ready_frontend_scenario_ids(saved, head) == ["frontend-direct"]
+    gap = acceptance_report.missing_evidence_reason(saved, observed_sha=head)
+    assert "后端必验场景实测值与预期不符" in gap
+    assert "frontend-result" in gap and "后端实测不符" in gap
+
+    evidence_file.write_text(_evidence("尚不能测依赖场景。", head, {"frontend-result": "visible"}), encoding="utf-8")
+    assert cli.main([
+        "submit-evidence", tid, "--root", str(env.work), "--json", "--no-push",
+        "--attempt", "2", "--role", "frontend", "--from-file", str(evidence_file),
+    ]) == 3
+    error = json.loads(capsys.readouterr().out)
+    assert "后端依赖未满足" in str(error)
+    assert "frontend-result" not in env.store.get(tid)["result"]["report"]["contributions"].get("frontend", {}).get("body", "")
+    assert env.store.get(tid)["status"] == "deployed"

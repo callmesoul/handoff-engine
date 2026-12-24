@@ -34,6 +34,68 @@ def _parse_json(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _single_block(body: str) -> tuple[re.Match[str] | None, str | None]:
+    """Return the sole evidence fence match, or a stable format diagnostic."""
+    normal = body.replace("\r\n", "\n")
+    blocks = [match for match in _FENCE.finditer(normal) if match[1].strip() == "handoff-evidence"]
+    if len(blocks) != 1 or len(_SCENARIO_FENCE.findall(normal)) != 1:
+        return None, "本轮需要一份完整的 handoff-evidence 场景证据块"
+    return blocks[0], None
+
+
+def parse_role_observations(
+    body: str, scenarios: dict, observed_sha: str | None
+) -> tuple[dict | None, str | None]:
+    """Parse one role's sanitized report without judging its actual values.
+
+    This is the write-side contract for role submissions: shape and version are
+    strict, while missing and mismatching business values are preserved for the
+    gate to diagnose later.
+    """
+    match, error = _single_block(body)
+    if error:
+        return None, error
+    assert match is not None
+    data = _parse_json(match[2])
+    if data is None or set(data) != {"observed_sha", "scenarios"} or not isinstance(data["scenarios"], dict):
+        return None, "handoff-evidence 格式错误：需要 observed_sha 和以场景 ID 为键的 scenarios 对象"
+    sha = data["observed_sha"]
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+        return None, "handoff-evidence 缺少有效的实测 observed_sha"
+    if sha != observed_sha:
+        return None, "证据的 observed_sha 与本次验收环境不一致，请在当前部署版本重新取证"
+    actuals = data["scenarios"]
+    if any(
+        key not in scenarios
+        or type(value) not in (str, int, float, bool, type(None))
+        or (isinstance(value, float) and not math.isfinite(value))
+        for key, value in actuals.items()
+    ):
+        return None, "handoff-evidence 含未约定的场景 ID，或实测值不是 JSON 标量"
+    return dict(actuals), None
+
+
+def replace_role_observations(body: str, observed_sha: str, actuals: dict) -> str | None:
+    """Keep sanitized Markdown prose, refreshing its sole evidence block.
+
+    A partial role correction must retain earlier valid observations. Rewriting
+    only the parsed scenarios object keeps those values bound to the same
+    already-sanitized report instead of accepting arbitrary replacement text.
+    """
+    normal = body.replace("\r\n", "\n")
+    match, error = _single_block(normal)
+    if error:
+        return None
+    assert match is not None
+    payload = json.dumps(
+        {"observed_sha": observed_sha, "scenarios": {key: actuals[key] for key in sorted(actuals)}},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return normal[: match.start(2)] + payload + "\n" + normal[match.end(2) :]
+
+
 def scenario_gap(body: str, scenarios: dict, observed_sha: str | None) -> str | None:
     body = body.replace("\r\n", "\n")
     blocks = [match[2] for match in _FENCE.finditer(body) if match[1].strip() == "handoff-evidence"]
