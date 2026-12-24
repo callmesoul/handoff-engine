@@ -37,8 +37,10 @@ Agent 的最终回复是一段自然语言 + JSON。这里复用 `codex_runner._
 （`turn/end.reason.error.code`，取值来自 `@deepseek-ai/dsh-llm` 的
 `LLM_FAILURE_CODES`），不是猜文案。
 
-换模型时不接续上一轮的 DSH 会话：那个会话绑的就是刚失败的那个模型/provider。
-整条链的日志落成同一个 attempt 的日志文件，人看到的是一轮里发生了什么。
+换模型时**接续同一个 DSH 会话**：先用 host 侧的 `model.select` 把会话切到候选
+模型，再在这条会话里继续派同一轮 prompt。上下文、工具调用历史与工作区都留在
+原会话里，人点开「打开会话」看到的是从头到尾的一条线；整条链的日志也落成
+同一 attempt 的日志文件。
 """
 
 from __future__ import annotations
@@ -355,6 +357,19 @@ class DshAgentRunner:
         # 最后一次模型级失败。整条候选链走完仍失败时，这个必须随 outcome 一起交给
         # worker——worker 靠它判断「等额度恢复后自动重试」还是「判死等人处理」。
         last_failure: dict | None = None
+        # 续跑 id 必须是宿主签发的会话 id（session-…）。旧索引/旧历史列表曾把
+        # `run-…` 执行句柄当成会话 id 传进来：宿主只会回 `session "run-…" not found`，
+        # 而且桥接会把它原样回显成 sessionId，再记进索引就会把后续续跑一起带坏。
+        # 遇到这种脏 id 不要发给宿主，也不要落索引；退回同一工作区开新会话继续。
+        if self.resume_session and not session_index.is_dsh_session_id(self.resume_session):
+            bad_session = self.resume_session
+            self.resume_session = None
+            line = (
+                f"⚠ 忽略无效的续跑会话 id {bad_session}：DSH 会话 id 应形如 session-<uuid>，"
+                "run-… 只是单次执行句柄，不是会话。改为在同一个工作区开新会话继续。"
+            )
+            history.append(line)
+            self._emit(line)
         # 第一条记录：让「继续上次会话」在这一轮还没产出任何东西时就有据可查。
         # 父类只在开跑前解析一次会话 id，接不上索引就会直接报「没有可续跑的会话」。
         self._remember_session(
@@ -369,9 +384,13 @@ class DshAgentRunner:
             history.append(line)
             self._emit(line)
 
+        # 整条候选链共用同一个 DSH 会话：主模型额度用尽/不可用时，候选模型
+        # 接续 `chain_session` 并在原会话里换模型，不另起炉灶。
+        chain_session = self.resume_session
         for index, target in enumerate(chain, start=1):
             if index > 1:
-                line = f"▶ 换候选模型 {index}/{len(chain)}：{self._label(target)}"
+                where = f"（接着同一会话 {chain_session}）" if chain_session else ""
+                line = f"▶ 换候选模型 {index}/{len(chain)}：{self._label(target)}{where}"
                 history.append(line)
                 self._emit(line)
             outcome, failure, logs = self._attempt_target(
@@ -382,9 +401,12 @@ class DshAgentRunner:
                 cancel_event=cancel_event,
                 target=target,
                 deadline=deadline,
-                # 只有链上第一个模型能接续上次会话：后面的是换模型重来
-                allow_resume=index == 1,
+                # 候选模型也在同一会话里继续（host 用 model.select 切换模型）
+                allow_resume=True,
+                resume_session=chain_session,
             )
+            if session_index.is_dsh_session_id(str(outcome.thread_id or "")):
+                chain_session = outcome.thread_id
             if failure:
                 last_failure = failure
             history.extend(logs)
@@ -431,7 +453,10 @@ class DshAgentRunner:
                     deadline=deadline,
                     # 不再接续：这一轮就是要绕开那把锁
                     allow_resume=False,
+                    resume_session=None,
                 )
+                if session_index.is_dsh_session_id(str(outcome.thread_id or "")):
+                    chain_session = outcome.thread_id
                 if failure:
                     last_failure = failure
                 history.extend(logs)
@@ -449,7 +474,7 @@ class DshAgentRunner:
             self.session_index,
             task_id=task_id,
             attempt=attempt,
-            session_id=outcome.thread_id or self.resume_session or "",
+            session_id=outcome.thread_id or chain_session or "",
             run_id=outcome.run_id,
             cwd=str(worktree),
             status=outcome.status,
@@ -477,6 +502,7 @@ class DshAgentRunner:
         target: dict,
         deadline: float,
         allow_resume: bool,
+        resume_session: str | None = None,
     ) -> tuple[CodexOutcome, dict | None, list[str]]:
         """用同一个模型跑一轮;档位不被 provider 接受时丢掉档位再试一次。
 
@@ -499,6 +525,7 @@ class DshAgentRunner:
             target=target,
             deadline=deadline,
             allow_resume=allow_resume,
+            resume_session=resume_session,
         )
         if not (
             failure
@@ -521,6 +548,7 @@ class DshAgentRunner:
             target={**target, "effort": None},
             deadline=deadline,
             allow_resume=False,
+            resume_session=None,
         )
         return retry_outcome, retry_failure, logs + retry_logs
 
@@ -535,6 +563,7 @@ class DshAgentRunner:
         target: dict,
         deadline: float,
         allow_resume: bool,
+        resume_session: str | None = None,
     ) -> tuple[CodexOutcome, dict | None, list[str]]:
         """用**一个**指定模型跑一轮，返回 (结果, 模型级失败原因, 本段日志)。"""
         run_id = ids.ulid()
@@ -542,6 +571,17 @@ class DshAgentRunner:
         request_id = f"handoff-{task_id}-{attempt}"
         started = time.monotonic()
 
+        # 这条候选要接续哪个会话：`resume_session` 是整条链共用的当前会话，
+        # 省略时退回上一轮续跑 id。`_start` 读的是 self.resume_session，所以
+        # 临时替换、派完即还原，避免改变 runner 自身的续跑语义。
+        target_resume = (
+            resume_session if resume_session is not None
+            else (self.resume_session if allow_resume else None)
+        )
+        if not session_index.is_dsh_session_id(str(target_resume or "")):
+            target_resume = None
+        saved_resume = self.resume_session
+        self.resume_session = target_resume
         try:
             handle = self._start(
                 worktree,
@@ -565,9 +605,14 @@ class DshAgentRunner:
                 None,
                 [],
             )
+        finally:
+            self.resume_session = saved_resume
 
         agent_run = str(handle.get("runId") or "")
-        session_id = str(handle.get("sessionId") or "") or (self.resume_session if allow_resume else None)
+        reported_session = str(handle.get("sessionId") or "").strip()
+        session_id = reported_session if session_index.is_dsh_session_id(reported_session) else ""
+        if not session_id and allow_resume and target_resume:
+            session_id = str(target_resume)
         if not agent_run:
             return (
                 CodexOutcome(
@@ -623,7 +668,7 @@ class DshAgentRunner:
                     continue
                 missed_polls = 0
                 reported = str(payload.get("sessionId") or "").strip()
-                if reported and reported != session_id:
+                if session_index.is_dsh_session_id(reported) and reported != session_id:
                     session_id = reported
                     self._remember_session(
                         task_id=task_id,
@@ -759,9 +804,8 @@ class DshAgentRunner:
     ) -> dict:
         """派一次 run。`target` 是候选链里的一个模型；缺省用实例上的主模型。"""
         chosen = target or {"provider": self.provider, "model": self.model, "effort": self.effort}
-        # 换候选模型时**不能**接续上一个模型的会话：那个 DSH 会话绑的正是刚
-        # 失败的那个模型/provider，续跑只会把同样的失败再演一遍。所以只有链上
-        # 第一次尝试才带 resumeSessionId。
+        # 候选模型沿用同一个会话：host 侧会用 model.select 把会话切到新模型，
+        # 因此这里照常带 resumeSessionId，不另起新会话。
         resume = self.resume_session if reuse_session else None
         body = {
             "cwd": str(worktree),
@@ -831,7 +875,7 @@ class DshAgentRunner:
     ) -> None:
         """把这一轮的会话 id 记进索引；写不进去不影响执行（见 session_index.record）。"""
         sid = str(session_id or "").strip()
-        if not sid:
+        if not session_index.is_dsh_session_id(sid):
             return
         session_index.record(
             self.session_index,
@@ -868,7 +912,7 @@ class DshAgentRunner:
             # 首行必须是会话元数据：父类的 `_log_sessions` 就是靠它把失败的 attempt
             # 也认出来（那条路径原本只服务 codex 的 thread.started）。写成同形
             # 结构，dsh 的会话才能出现在「历史会话」里，而不只在索引里。
-            if session_id:
+            if session_id and session_index.is_dsh_session_id(session_id):
                 fh.write(
                     json.dumps(
                         {"type": "thread.started", "thread_id": session_id, "executor": "dsh"},

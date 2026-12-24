@@ -74,6 +74,7 @@ const inject = [
   "agents",
   "sessionController",
   "agentPresets",
+  "sessionTitle",
   "llm",
   "sessions",
 ];
@@ -629,6 +630,18 @@ async function removeEndpoint(file) {
   }
 }
 
+/**
+ * Resume targets must be real DSH session ids (`session-<uuid>`), never a
+ * per-run handle (`run-<uuid>`): the plugin echoes this value back as
+ * `run.sessionId`, and the engine records it as the session to continue.
+ * Bounded so an arbitrarily long string cannot be smuggled in as an id.
+ */
+const SESSION_ID_PATTERN = /^session-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function isValidSessionId(value) {
+  return typeof value === "string" && SESSION_ID_PATTERN.test(value);
+}
+
 /** A fresh Session identity in the shape DSH uses. */
 function newSessionId() {
   return `session-${randomUUIDish()}`;
@@ -963,6 +976,50 @@ function apply(ctx, config) {
     return null;
   }
 
+  /**
+   * 给已经存在的会话切换模型：后备模型接续原会话的关键一步。
+   *
+   * DSH 的 resume 会保留会话里已记录的模型选择，agentOptions 不会覆盖它；
+   * 复用仍在册的 agent 时同样不会重设 agentOptions。所以不管是活句柄复用还是
+   * 冷会话 resume，只要这轮指定了模型，都要显式走 model.select() 落成会话的
+   * 持久选择，才能「在原会话里换备用模型继续」。
+   */
+  function selectModelOnAgent(agent, run) {
+    if (!run.model) return;
+    try {
+      const current = agent.model?.current?.() ?? {};
+      const selection = {
+        provider: run.provider || current.provider || "",
+        model: run.model,
+      };
+      if (run.effort) selection.reasoningEffort = run.effort;
+      if (!selection.provider) {
+        pushLine(run, `⚠ 模型 ${run.model} 缺少 provider，未能在原会话切换模型`);
+        return;
+      }
+      agent.model?.select?.(selection);
+      pushLine(
+        run,
+        `▶ 原会话切换模型：${selection.provider}/${selection.model}` +
+          `${selection.reasoningEffort ? `（${selection.reasoningEffort}）` : ""}`,
+      );
+    } catch (error) {
+      pushLine(run, `⚠ 原会话切换模型失败：${oneLine(error?.message ?? String(error), 200)}`);
+    }
+  }
+
+  /**
+   * 任务新会话的名字：任务号后 8 位 + 第几次 attempt。
+   * 用 sessionTitle.rename 钉住它，免得宿主按首条 prompt 自动改名。
+   */
+  function taskSessionTitle(run) {
+    const taskId = typeof run.taskId === "string" ? run.taskId.trim() : "";
+    const tail = taskId ? taskId.slice(-8) : "";
+    const attempt = Number(run.attempt);
+    if (!tail || !Number.isInteger(attempt) || attempt < 1) return null;
+    return `${tail}-attempt-${attempt}`;
+  }
+
   // -- Agent 执行 ------------------------------------------------------------
   function activeRun() {
     for (const run of runs.values()) {
@@ -1244,40 +1301,15 @@ function apply(ctx, config) {
       if (live) {
         agent = live;
         run.sessionId = run.resumeSessionId;
-        if (run.model) {
-          try {
-            const current = agent.model?.current?.() ?? {};
-            const selection = {
-              provider: run.provider || current.provider || "",
-              model: run.model,
-            };
-            if (run.effort) selection.reasoningEffort = run.effort;
-            if (selection.provider) agent.model?.select?.(selection);
-          } catch {
-            // 切模型失败不阻断续跑：沿用会话当前模型即可
-          }
-        }
+        selectModelOnAgent(agent, run);
         pushLine(run, `▶ 接着上一轮 DSH 会话 ${run.sessionId}（原 Agent 仍在册，上下文不丢）`);
       } else if (reused) {
         handle = reused;
         agent = handle.agent;
         run.sessionId = run.resumeSessionId;
-        // 复用的是同一个仍活着的 agent，不会像 resume 那样重设 agentOptions；把面板
-        // 这轮选的模型用 model.select 落成会话的持久选择（DSH 会自动插一条换模型提示），
-        // 免得「换模型继续」被静默变成「沿用上一轮的模型」。
-        if (run.model) {
-          try {
-            const current = handle.agent.model?.current?.() ?? {};
-            const selection = {
-              provider: run.provider || current.provider || "",
-              model: run.model,
-            };
-            if (run.effort) selection.reasoningEffort = run.effort;
-            if (selection.provider) handle.agent.model?.select?.(selection);
-          } catch {
-            // 切模型失败不阻断续跑：沿用会话当前模型即可
-          }
-        }
+        // 复用的是同一个仍活着的 agent，不会像 resume 那样重设 agentOptions；
+        // 显式 select 避免「换备用模型继续」被静默变成「沿用失败的模型」。
+        selectModelOnAgent(handle.agent, run);
         pushLine(run, `▶ 接着上一轮 DSH 会话 ${run.sessionId}（仍在册，上下文不丢）`);
       } else if (run.resumeSessionId) {
         // `agentLoop.resume()` 自 0.2.3-alpha.4 起是私有的：创建与恢复都改走
@@ -1292,6 +1324,9 @@ function apply(ctx, config) {
         });
         agent = handle.agent;
         run.sessionId = handle.agent.id;
+        // resume 保留会话里已记录的模型，agentOptions 不会覆盖历史选择：
+        // 冷会话接续并换备用模型时必须再 select 一次。
+        selectModelOnAgent(agent, run);
       } else {
         handle = await persistentAgents().create({
           sessionId: run.sessionId,
@@ -1307,6 +1342,15 @@ function apply(ctx, config) {
           signal: controller.signal,
         });
         agent = handle.agent;
+        const title = taskSessionTitle(run);
+        if (title) {
+          try {
+            ctx.sessionTitle?.rename?.(agent.session, title);
+            pushLine(run, `▶ 会话命名：${title}`);
+          } catch (error) {
+            pushLine(run, `⚠ 会话命名失败：${oneLine(error?.message ?? String(error), 200)}`);
+          }
+        }
       }
       run.handle = handle;
       run.agent = agent;
@@ -2009,6 +2053,23 @@ function apply(ctx, config) {
         sendJSON(res, 400, { ok: false, error: "prompt must contain non-whitespace" });
         return;
       }
+      // 续跑只接受真实会话 id（session-<uuid>）。run-... 是本插件一次运行的句柄，
+      // 不是会话：原样收下会被回显成 run.sessionId、由引擎记成“会话”，宿主直到
+      // 续跑才报 session "run-..." not found。空/缺省/纯空白仍然表示开新会话。
+      // 这一步必须在登记 run、调用 agent 之前，拒绝的请求不能留下任何痕迹。
+      const resumeSessionId =
+        typeof payload.resumeSessionId === "string" && payload.resumeSessionId.trim()
+          ? payload.resumeSessionId.trim()
+          : null;
+      if (resumeSessionId && !isValidSessionId(resumeSessionId)) {
+        sendJSON(res, 400, {
+          ok: false,
+          error:
+            `invalid resumeSessionId ${JSON.stringify(oneLine(resumeSessionId, 120))}: ` +
+            'expected a DSH session id shaped "session-<uuid>"; "run-..." is a per-run handle, not a session id',
+        });
+        return;
+      }
       // 容量按**在跑的** run 算，不是按登记表大小：跑完的记录会留一会儿给
       // 面板取结果，拿它们占坑会让「已经跑完的单」把并发额度永久吃掉。
       // 上限跟随引擎「自动配置」里的并行数（见 maxConcurrentRuns）。
@@ -2024,10 +2085,6 @@ function apply(ctx, config) {
         return;
       }
       const runId = `run-${randomUUIDish()}`;
-      const resumeSessionId =
-        typeof payload.resumeSessionId === "string" && payload.resumeSessionId.trim()
-          ? payload.resumeSessionId.trim()
-          : null;
       const run = {
         id: runId,
         phase: "running",
@@ -2036,6 +2093,8 @@ function apply(ctx, config) {
         // 一个工作区」，即老行为。
         workspaceRoot: sharedWorkspaceRoot(cwd, config.workspaceRoot),
         prompt,
+        taskId: typeof payload.taskId === "string" ? payload.taskId.trim() : "",
+        attempt: Number.isInteger(payload.attempt) && payload.attempt > 0 ? payload.attempt : null,
         requestId: typeof payload.requestId === "string" && payload.requestId.trim()
           ? payload.requestId.trim()
           : `handoff-studio-${runId}`,

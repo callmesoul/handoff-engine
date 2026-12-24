@@ -203,6 +203,14 @@ const effectNames = [];
     modelController: {
       catalog: async () => catalog,
     },
+    // 宿主会话标题服务：新建任务会话时要钉上「任务号后8位-attempt-N」
+    sessionTitle: {
+      renames: [],
+      rename(session, title) {
+        this.renames.push({ sessionId: session?.id, title });
+        return { title, source: { kind: "user" } };
+      },
+    },
     // 直接属性读在真实 Cordis 下会抛（未 inject）；断言走 approvalCalls。
     get approval() {
       throw new Error('cannot get property "approval" without inject');
@@ -650,6 +658,73 @@ test("续跑复用仍在册的会话句柄，不再重复 resume", async (t) => 
   });
 });
 
+test("新任务会话命名用任务号后 8 位加第几次 attempt，续跑不改名", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
+  const headers = { ...auth, "content-type": "application/json" };
+  const first = await call("/agent/run", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      cwd: process.cwd(), prompt: "one",
+      taskId: "ho-20261224-abcdefghijkl12345678", attempt: 3,
+    }),
+  });
+  assert.equal(first.status, 202);
+  const h1 = await first.json();
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h1.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(ctx.sessionTitle.renames, [
+    { sessionId: h1.sessionId, title: "12345678-attempt-3" },
+  ]);
+
+  // 接着这条会话跑下一次 attempt，名字保持不动
+  const second = await call("/agent/run", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      cwd: process.cwd(), prompt: "two",
+      taskId: "ho-20261224-abcdefghijkl12345678", attempt: 4,
+      resumeSessionId: h1.sessionId,
+    }),
+  });
+  assert.equal(second.status, 202);
+  const h2 = await second.json();
+  assert.equal(h2.sessionId, h1.sessionId);
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h2.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(ctx.sessionTitle.renames.length, 1, "续跑不该覆盖原会话名称");
+});
+
+test("冷会话 resume 换备用模型也要用 model.select，否则会沿用失败的模型", async (t) => {
+  const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
+  const second = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd: process.cwd(), prompt: "fallback", taskId: "ho-cold", attempt: 1,
+      resumeSessionId: "session-cold",
+      provider: "prov-b", model: "model-b", effort: "high",
+    }),
+  });
+  assert.equal(second.status, 202);
+  const h2 = await second.json();
+  for (let i = 0; i < 50; i += 1) {
+    const polled = await call(`/agent/run/${h2.runId}`, { headers: auth });
+    if ((await polled.json()).phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(ctx.agentLoop.resumed, ["session-cold"]);
+  assert.deepEqual(ctx.agentLoop.created[0].model.selections.at(-1), {
+    provider: "prov-b", model: "model-b", reasoningEffort: "high",
+  });
+});
+
 test("任务 Agent 挂在进程 root 上，插件卸载不会带走会话", async (t) => {
   const { call, auth, ctx } = await withPlugin(t, { finalText: "ok" });
   // 模拟真实 Cordis：ctx[root] 是不随插件 fiber 卸载的进程级上下文。
@@ -806,6 +881,133 @@ test("run validation rejects a missing cwd or blank prompt", async (t) => {
     body: JSON.stringify({ cwd: process.cwd(), prompt: "   " }),
   });
   assert.equal(blank.status, 400);
+});
+
+// 现场事故：续跑时把一次运行的句柄 run-... 当成会话 id 传进来，接口照单全收并
+// 回显成 run.sessionId，引擎把它记成会话，宿主后来才报 session "run-..." not found。
+// 不是会话 id 的 resumeSessionId 必须在登记 run / 调 agent 之前就拒绝。
+test("run validation rejects a resumeSessionId that is not a session id", async (t) => {
+  const { call, auth, ctx, prompts } = await withPlugin(t, { finalText: "ok" });
+  const headers = { ...auth, "content-type": "application/json" };
+  const incidentHandle = "run-d81efbc8-2345-442f-b6cd-1ec77ff59ad6";
+  const invalidIds = [
+    incidentHandle,
+    // 前后带空白也先 trim 再校验，句柄换个写法照样是句柄
+    `  ${incidentHandle}\t`,
+    "run-00000000-0000-4000-8000-000000000000",
+    // 前缀 / 形状不对的也不算会话（newSessionId() 只会生成 session-<uuid>）
+    "session-",
+    "session-.bad-first-char",
+    "session-has space",
+    "Session-d34f878d-b6e4-4b04-887a-5128b1b3cda2",
+    `session-${"a".repeat(129)}`,
+  ];
+  for (const resumeSessionId of invalidIds) {
+    const response = await call("/agent/run", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cwd: process.cwd(), prompt: "do it", resumeSessionId }),
+    });
+    assert.equal(
+      response.status,
+      400,
+      `must reject resumeSessionId=${JSON.stringify(resumeSessionId)}`,
+    );
+    const body = await response.json();
+    assert.equal(body.ok, false);
+    assert.match(body.error, /invalid resumeSessionId/);
+    assert.match(body.error, /"run-\.\.\." is a per-run handle, not a session id/);
+    assert.match(body.error, /session-<uuid>/);
+    // 拒绝时不能像成功响应那样回显 sessionId / runId
+    assert.equal(body.sessionId, undefined);
+    assert.equal(body.runId, undefined);
+  }
+  // 没登记 run，也没调用过 agent / 发过 prompt（等于没开始过任何一轮）
+  assert.equal(ctx.agentLoop.created.length, 0);
+  assert.equal(ctx.agentLoop.resumed.length, 0);
+  assert.equal(prompts.length, 0);
+  // 被拒的请求也不占并发额度：默认上限是 1，紧接着的合法新会话必须能起跑，
+  // 且拿到的是自己新生成的 session-<uuid>，不是被拒的 run-... 句柄。
+  const fresh = await _finishOneRun(call, auth);
+  assert.match(
+    fresh.sessionId,
+    /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
+  assert.notEqual(fresh.sessionId, incidentHandle);
+  assert.equal(ctx.agentLoop.created.length, 1);
+});
+
+test("missing, empty and whitespace-only resumeSessionId still start a fresh session", async (t) => {
+  const { call, auth, ctx, prompts } = await withPlugin(t, { finalText: "ok" });
+  const headers = { ...auth, "content-type": "application/json" };
+  const variants = [
+    ["missing", {}],
+    ["empty", { resumeSessionId: "" }],
+    ["whitespace-only", { resumeSessionId: "   \t\n  " }],
+  ];
+  const seen = [];
+  for (const [label, extra] of variants) {
+    const started = await call("/agent/run", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        cwd: process.cwd(), prompt: "do it", taskId: "ho-fresh", attempt: 1, ...extra,
+      }),
+    });
+    assert.equal(started.status, 202, `${label} resumeSessionId must still start a run`);
+    const handle = await started.json();
+    assert.match(
+      handle.sessionId,
+      /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      `${label}: must mint a fresh session id`,
+    );
+    assert.ok(!seen.includes(handle.sessionId), "each fresh run gets its own session id");
+    seen.push(handle.sessionId);
+    let state = null;
+    for (let i = 0; i < 50; i += 1) {
+      state = await (await call(`/agent/run/${handle.runId}`, { headers: auth })).json();
+      if (state.phase === "finished") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(state.phase, "finished", `${label}: run should finish`);
+    assert.equal(state.error, null);
+    assert.equal(state.sessionId, handle.sessionId);
+  }
+  // 三次都是新建，没有走 resume，prompt 发到了各自的会话
+  assert.deepEqual(ctx.agentLoop.resumed, []);
+  assert.deepEqual(ctx.agentLoop.created.map((agent) => agent.id), seen);
+  assert.deepEqual(prompts.map((request) => request.sessionId), seen);
+});
+
+test("a valid session id is still trimmed and resumed unchanged", async (t) => {
+  const { call, auth, ctx, prompts } = await withPlugin(t, { finalText: "ok" });
+  const sessionId = "session-d34f878d-b6e4-4b04-887a-5128b1b3cda2";
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      cwd: process.cwd(),
+      prompt: "carry on",
+      resumeSessionId: `  ${sessionId}  `,
+    }),
+  });
+  assert.equal(started.status, 202);
+  const handle = await started.json();
+  assert.equal(handle.sessionId, sessionId, "trimmed valid id is echoed as the session id");
+  let state = null;
+  for (let i = 0; i < 50; i += 1) {
+    state = await (await call(`/agent/run/${handle.runId}`, { headers: auth })).json();
+    if (state.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "finished");
+  assert.equal(state.error, null);
+  assert.equal(state.sessionId, sessionId);
+  // 没有仍活着的句柄 → 照旧走 resume，用的就是传入的那个会话 id
+  assert.deepEqual(ctx.agentLoop.resumed, [sessionId]);
+  assert.equal(ctx.agentLoop.created.length, 1);
+  assert.equal(ctx.agentLoop.created[0].id, sessionId);
+  assert.deepEqual(prompts.map((request) => request.sessionId), [sessionId]);
 });
 
 test("unknown run ids are 404", async (t) => {

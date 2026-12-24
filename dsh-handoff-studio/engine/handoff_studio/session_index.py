@@ -42,12 +42,18 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
 
 #: 索引文件名（相对 `.handoff-run/`）。
 INDEX_FILENAME = "studio-sessions.jsonl"
+
+#: DSH 真正的会话 id 形状：`session-<uuid>`（新建与恢复都由宿主发这种 id）。
+#: `run-…` 只是单次执行句柄，不是会话；拿它去 resume 只会得到
+#: `session "run-…" not found`，再把它当会话写进索引则会把后续续跑一起带坏。
+_DSH_SESSION_ID_RE = re.compile(r"^session-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 #: 只保留最近这么多条，避免索引无限长（一次执行一行，几十万行没有意义）。
 MAX_RECORDS = 4000
@@ -71,6 +77,11 @@ def _stamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def is_dsh_session_id(value: object) -> bool:
+    """是否是可用于续跑的 DSH 会话 id；`run-…` 等执行句柄一律为 False。"""
+    return isinstance(value, str) and bool(_DSH_SESSION_ID_RE.fullmatch(value.strip()))
+
+
 def record(
     path: str | Path | None,
     *,
@@ -89,7 +100,9 @@ def record(
     if not path:
         return
     session_id = str(session_id or "").strip()
-    if not session_id:
+    if not is_dsh_session_id(session_id):
+        # 空 id、run 句柄或别的执行器 id 都不是可续跑的 DSH 会话。写进去只会
+        # 污染索引：下一次「继续上次会话」会拿它去 resume，必然 not found。
         return
     payload = {
         "task_id": str(task_id or ""),
@@ -156,7 +169,9 @@ def _load(path: str | Path | None) -> list[dict]:
             item = json.loads(line)
         except ValueError:
             continue
-        if isinstance(item, dict) and item.get("session_id"):
+        # 读的时候也过滤：修复前写下的历史索引里可能已经有 session_id=run-…
+        # 的坏行，不能因为存量脏数据让这个任务永远续不上。
+        if isinstance(item, dict) and is_dsh_session_id(item.get("session_id")):
             rows.append(item)
     return rows
 
@@ -207,4 +222,12 @@ def task_sessions(path: str | Path | None, task_id: str, *, executor: str = "dsh
     return rows
 
 
-__all__ = ["INDEX_FILENAME", "MAX_RECORDS", "index_path", "last_session", "record", "task_sessions"]
+__all__ = [
+    "INDEX_FILENAME",
+    "MAX_RECORDS",
+    "index_path",
+    "is_dsh_session_id",
+    "last_session",
+    "record",
+    "task_sessions",
+]

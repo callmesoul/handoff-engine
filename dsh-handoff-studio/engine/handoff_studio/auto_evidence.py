@@ -456,6 +456,106 @@ def facts_block_from_checks(obs: dict) -> str:
     return "## 实测数据（本轮 dev 验收 HTTP 检查原样摘录）\n```text\n" + text + "\n```\n"
 
 
+#: 自动补证据执行器（DSH Agent）最多启动次数：按 (task_id, attempt) 计。
+#: 一次运行可能要很多分钟；用次数上限防止「证据始终补不齐」变成无限派单。
+AGENT_MAX_RUNS_PER_ATTEMPT = 2
+
+
+def scenario_evidence_needed(task: dict) -> bool:
+    """这张任务单是否需要**派执行器做场景实测**来补证据。
+
+    仅当：状态 deployed、本轮验收是 awaiting_business_evidence、任务单声明了
+    `acceptance.evidence_scenarios`。这些场景要求真实业务动作/多步闭环，通用只读
+    探测（decide 的 evidence 通道）不能代替，所以 decide() 仍必须返回 idle——
+    这里只告诉服务层：该换一条路，启动「补证据执行器」。
+    """
+    if not isinstance(task, dict) or task.get("status") != "deployed":
+        return False
+    if task.get("require_business_evidence") is not True:
+        return False
+    if (task.get("result") or {}).get("verification_outcome") != AWAITING:
+        return False
+    return bool((task.get("acceptance") or {}).get("evidence_scenarios"))
+
+
+def build_agent_prompt(
+    task: dict,
+    *,
+    root: str,
+    workdir: str | None = None,
+    handoffctl: str | None = None,
+) -> str:
+    """生成「自动补证据执行器」的提示词（自包含：任务单 + 场景清单 + 交付步骤）。
+
+    只引用任务单里的字段与本地工具位置；不复制任何凭据值。报告必须由执行器在
+    dev 实测后写，禁止伪造；未实测的场景宁可不填。
+    """
+    acc = task.get("acceptance") or {}
+    scenarios = acc.get("evidence_scenarios") or {}
+    dep = task.get("deployment") or {}
+    ctl = handoffctl or "handoffctl"
+    tid = task.get("id")
+    attempt = task.get("attempt") or 1
+    obs_sha = (
+        dep.get("observed_sha")
+        or dep.get("target_sha")
+        or (task.get("result") or {}).get("merge_sha")
+        or ""
+    )
+    report = str(acc.get("report") or "").strip()
+    requirement = str(task.get("requirement") or "").strip()
+
+    lines = [
+        "你是自动补证据执行器（无人值守）。任务代码已经实现、合并、部署，自动检查已通过；",
+        "现在的唯一任务是：在 dev 环境按 `acceptance.evidence_scenarios` 逐场景做真实实测，",
+        "写脱敏证据报告，提交并重跑验收。",
+        "",
+        "## 任务",
+        f"- 任务 ID：{tid}",
+        f"- 标题：{task.get('title') or ''}",
+        f"- attempt：{attempt}",
+        f"- 环境：{dep.get('environment') or 'dev'} {dep.get('url') or ''}",
+        f"- 本次验收观测到的 dev SHA（observed_sha）：{obs_sha}",
+        f"- 交接仓根目录（HANDOFF_ROOT）：{root}",
+    ]
+    if workdir:
+        lines += [f"- 你的临时工作目录：{workdir}（把报告等草稿写在这里，不要改业务仓库代码）"]
+    lines += [
+        "",
+        "## 必验场景（acceptance.evidence_scenarios，每个都要真实实测）",
+    ]
+    for sid, spec in scenarios.items():
+        exp = spec.get("expected") if isinstance(spec, dict) else spec
+        lines.append(f"- {sid}：预期 {json.dumps(exp, ensure_ascii=False)}")
+    if report:
+        lines += ["", "## 证据的硬性要求（来自验收契约 acceptance.report）", report[:4000]]
+    if requirement:
+        lines += ["", "## 需求（原文，供理解业务规则）", requirement[:6000]]
+
+    lines += [
+        "",
+        "## 可用资源与硬性规则",
+        "- 你继承了本机已有授权：可用环境变量 / `config/local.yaml` 中的 secrets refs / `.handoff-run/secrets` / 交接仓内的脱敏夹具凭据来调用 dev API。",
+        "- **绝不**把 Cookie、token、密码、签名 URL、真实客户数据写进报告或日志；报告用脱敏别名。",
+        "- 只做真实观测：每个场景标 `true` 必须有本 attempt 的实测支撑；没测到/测不了就**不要**把它写进 scenarios（交付会标待补），并在报告正文写明未覆盖与原因。**不许编造**。",
+        "- 不要修改业务仓库代码、不要 commit/push 业务仓、不要改任务单；发现业务缺陷就如实写进报告并停下该场景。",
+        "- 变更 dev 数据只限于一次性隔离夹具；尽量可清理，并记录清理/保留情况。",
+        f"- 工具：`{ctl} --root \"{root}\" show {tid} --json` 可看完整任务单；`handoffctl` 不在 PATH 时尝试 `D:\\\\handoff\\\\engine\\\\.venv-win\\\\Scripts\\\\handoffctl.exe`。",
+        "",
+        "## 交付步骤（必须按顺序执行）",
+        f"1. 读任务单（show），确认 status=deployed、result.verification_outcome=awaiting_business_evidence、deployment.observed_sha 与上面的 observed_sha 一致；不一致则停下并报告。",
+        "2. 逐场景在 dev 做真实 API/SQL/测试实测并记录观测值。",
+        f"3. 把脱敏报告写到 {workdir or '.'} 下的一个文件（UTF-8 Markdown）。报告必须包含且仅包含一个 `handoff-evidence` 围栏，内容如：",
+        "```handoff-evidence",
+        '{"observed_sha":"<上面的 observed_sha>","scenarios":{"<场景ID>":true}}',
+        "```",
+        "4. 提交证据：`<handoffctl> --root <root> submit-evidence <task_id> --attempt " + str(attempt) + " --from-file <报告文件>`",
+        "5. 重跑验收：`<handoffctl> --root <root> deliver <task_id> --json`，看 `result` 是否为 verified。若仍是 awaiting_business_evidence，读 evidence_gap 说明缺哪些场景；可补则继续补。",
+        "6. 最后输出简明总结：每个场景的最终布尔值/是否实测；未覆盖的项与原因；提交/验收结果。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def compose(task: dict, obs: dict, prose: str | None) -> str:
     """拼出最终证据正文：模型的散文（可选）+ 事实块。
 

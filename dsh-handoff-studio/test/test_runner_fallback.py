@@ -79,6 +79,8 @@ class FakeBridge:
         self.script = list(script)
         self.starts: list[dict] = []
         self.polls: list[str] = []
+        # 每次 _start 前 runner.resume_session 的值（由 make_runner 记录）
+        self.resume_ids: list[str | None] = []
 
     def start(self, worktree, prompt, *, task_id, attempt, request_id, target=None, reuse_session=True):
         # 这层只关心「派给谁」：模型/provider 与是否允许接续上次会话
@@ -90,7 +92,10 @@ class FakeBridge:
                 "reuse_session": reuse_session,
             }
         )
-        return {"runId": f"run-{len(self.starts)}", "sessionId": f"session-{len(self.starts)}"}
+        resume_id = self.resume_ids[-1] if self.resume_ids else None
+        # 模拟真实宿主：带上 resumeSessionId 就在同一会话里继续
+        session_id = resume_id if reuse_session and resume_id else f"session-{len(self.starts)}"
+        return {"runId": f"run-{len(self.starts)}", "sessionId": session_id}
 
     def poll(self, run: str, after: int) -> dict:
         self.polls.append(run)
@@ -111,7 +116,11 @@ def make_runner(bridge: FakeBridge, *, model="m1", provider="p1", effort=None, f
         effort=effort,
         fallbacks=fallbacks,
     )
-    runner._start = bridge.start  # noqa: SLF001 - 测试替身
+    def start_with_resume(worktree, prompt, **kwargs):
+        bridge.resume_ids.append(runner.resume_session)
+        return bridge.start(worktree, prompt, **kwargs)
+
+    runner._start = start_with_resume  # noqa: SLF001 - 测试替身
     runner._poll = bridge.poll  # noqa: SLF001
     runner._cancel = lambda run: None  # noqa: SLF001
     runner._version = "test"  # noqa: SLF001 - 别去打 HTTP
@@ -215,8 +224,8 @@ def test_a_quota_failure_moves_to_the_next_candidate():
     assert [body["provider"] for body in bridge.starts] == ["p1", "p2"]
 
 
-def test_a_fallback_does_not_resume_the_failed_models_session():
-    """换模型绝不能接续上一个模型的会话：那个会话绑的就是刚失败的模型。"""
+def test_a_fallback_continues_in_the_failed_models_session():
+    """额度用尽换备用模型时，必须在原来那条 DSH 会话里继续，而不是新开一条。"""
     bridge = FakeBridge(
         [
             {"phase": "finished", "text": "", "failure": {"code": "ACCOUNT_QUOTA", "message": ""}},
@@ -225,11 +234,29 @@ def test_a_fallback_does_not_resume_the_failed_models_session():
     )
     runner = make_runner(bridge, model="m1", fallbacks=[{"provider": "p2", "model": "m2"}])
     runner.resume_session = "session-old"
-    runner.run(Path("."), "do it", task_id="ho-1", attempt=2)
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=2)
 
-    # 第一次允许接续（这才是「续跑」的本意），换模型那次必须新开
+    assert outcome.status == "completed"
+    # 两次都在同一会话里：host 侧用 model.select 把会话切到备用模型
     assert bridge.starts[0]["reuse_session"] is True
-    assert bridge.starts[1]["reuse_session"] is False
+    assert bridge.starts[1]["reuse_session"] is True
+    assert bridge.resume_ids == ["session-old", "session-old"]
+
+
+def test_a_fallback_on_a_fresh_session_stays_in_that_session():
+    """本轮新开的会话，主模型额度用尽后备用模型也接着这条会话跑。"""
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": "", "failure": {"code": "QUOTA", "message": "no balance"}},
+            {"phase": "finished", "text": COMPLETED},
+        ]
+    )
+    runner = make_runner(bridge, model="m1", fallbacks=[{"provider": "p2", "model": "m2"}])
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert bridge.resume_ids == [None, "session-1"]
+    assert [body["model"] for body in bridge.starts] == ["m1", "m2"]
 
 
 def test_all_candidates_exhausted_reports_every_reason():

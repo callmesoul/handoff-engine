@@ -419,3 +419,196 @@ def test_a_missing_session_does_not_retry(tmp_path):
 
     assert outcome.status == "failed"
     assert bridge.starts == 1
+
+
+# -- run 句柄不是会话 id：事故回归 ---------------------------------------------
+#
+# 实机事故：界面把 attempt-1 的 `run-d81efbc8-…` 当成“历史会话”列出来，用户点
+# 继续后它被原样当成 resume_session_id 发给宿主：
+#   DSH 执行失败: session "run-d81efbc8-…" not found
+# 桥接还会把这个 run 句柄原样回显成 sessionId，runner 再把它写进索引；之后每次
+# 续跑都优先拿到这条脏记录，错误就固化了。
+
+LEGACY_RUN_HANDLE = "run-d81efbc8-2345-442f-b6cd-1ec77ff59ad6"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("session-727cd4b9-3ead-4778-bb2b-5a430dae0684", True),
+        ("session-from-bridge", True),
+        ("  session-a  ", True),
+        (LEGACY_RUN_HANDLE, False),
+        ("run-1", False),
+        ("session-", False),
+        ("session-bad id", False),
+        ("session-" + "a" * 200, False),
+        ("", False),
+        (None, False),
+        (123, False),
+    ],
+)
+def test_only_real_session_ids_are_resumable(value, expected):
+    assert session_index.is_dsh_session_id(value) is expected
+
+
+def test_a_run_handle_is_never_written_to_the_index(tmp_path):
+    """runner 拿到的如果是 run-…，不能落进索引冒充会话。"""
+    path = session_index.index_path(tmp_path)
+    session_index.record(path, task_id="ho-1", attempt=1, session_id="session-real", run_id="run-1")
+    session_index.record(path, task_id="ho-1", attempt=2, session_id=LEGACY_RUN_HANDLE, run_id="run-2")
+
+    found = session_index.last_session(path, "ho-1")
+    assert found["session_id"] == "session-real"
+    assert found["attempt"] == 1
+    assert [row["session_id"] for row in session_index.task_sessions(path, "ho-1")] == ["session-real"]
+    assert LEGACY_RUN_HANDLE not in path.read_text(encoding="utf-8")
+
+
+def test_legacy_poisoned_rows_are_ignored_and_the_latest_real_session_wins(tmp_path):
+    """修复前已写下的坏行不能让任务永远续不上：读取时过滤，回退到最近的真会话。"""
+    path = session_index.index_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"task_id": "ho-1", "attempt": 1, "executor": "dsh", "session_id": "session-real-old",
+         "run_id": "run-1", "cwd": "D:/ws", "started_at": "2026-12-21T09:04:24Z", "status": "completed"},
+        {"task_id": "ho-1", "attempt": 2, "executor": "dsh", "session_id": "session-real-new",
+         "run_id": "run-2", "cwd": "D:/ws", "started_at": "2026-12-21T09:32:32Z", "status": "invalid_output"},
+        # 旧代码把 run 句柄当会话写下的脏记录（run_id 为空与带 run_id 两种都出现过）
+        {"task_id": "ho-1", "attempt": 4, "executor": "dsh", "session_id": LEGACY_RUN_HANDLE,
+         "run_id": None, "cwd": "D:/ws", "started_at": "2026-12-21T09:36:23Z"},
+        {"task_id": "ho-1", "attempt": 4, "executor": "dsh", "session_id": LEGACY_RUN_HANDLE,
+         "run_id": "run-c5edf958", "cwd": "D:/ws", "started_at": "2026-12-21T09:36:24Z", "status": "failed"},
+        {"task_id": "ho-1", "attempt": 5, "executor": "dsh", "session_id": LEGACY_RUN_HANDLE,
+         "run_id": "run-d828cbe4", "cwd": "D:/ws", "started_at": "2026-12-21T09:41:45Z", "status": "failed"},
+    ]
+    with open(path, "a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+    found = session_index.last_session(path, "ho-1")
+    assert found["session_id"] == "session-real-new"
+    assert found["attempt"] == 2
+    assert [row["session_id"] for row in session_index.task_sessions(path, "ho-1")] == [
+        "session-real-new",
+        "session-real-old",
+    ]
+
+
+def test_runner_drops_a_run_handle_and_opens_a_fresh_session(tmp_path):
+    """就算上游还递来 run-…，runner 也不能把它发给宿主或写进索引。"""
+    bridge = FakeBridge({"phase": "finished", "text": COMPLETED})
+    index = session_index.index_path(tmp_path)
+    runner = _runner(bridge, index)
+    events: list[str] = []
+    runner.on_event = events.append
+    seen_resume: list[str | None] = []
+    original_start = bridge.start
+
+    def start(*args, **kwargs):
+        # 真实 _start 读的就是这个属性；必须已经被清成 None 才不会再发给宿主。
+        seen_resume.append(runner.resume_session)
+        return original_start(*args, **kwargs)
+
+    runner._start = start  # noqa: SLF001
+    runner.resume_session = LEGACY_RUN_HANDLE
+
+    outcome = runner.run(tmp_path, "keep going", task_id="ho-fresh", attempt=2)
+
+    assert outcome.status == "completed"
+    assert seen_resume == [None]
+    assert runner.resume_session is None
+    assert any("忽略无效的续跑会话 id" in line and LEGACY_RUN_HANDLE in line for line in events)
+    found = session_index.last_session(index, "ho-fresh")
+    assert found is not None
+    assert found["session_id"] == "session-from-bridge"
+    assert not found["session_id"].startswith("run-")
+
+
+def test_an_invalid_session_id_echoed_by_the_bridge_is_not_persisted(tmp_path):
+    """桥接若把 run 句柄原样回显成 sessionId，同样不能记成会话。"""
+
+    class EchoingRunHandleBridge(FakeBridge):
+        def start(self, worktree, prompt, *, task_id, attempt, request_id, target=None, reuse_session=True):
+            self.starts.append({"reuse_session": reuse_session})
+            return {"runId": "run-new", "sessionId": LEGACY_RUN_HANDLE}
+
+    bridge = EchoingRunHandleBridge(
+        {"phase": "finished", "text": COMPLETED, "sessionId": LEGACY_RUN_HANDLE, "logs": ["▶ 干完了"]}
+    )
+    index = session_index.index_path(tmp_path)
+    runner = _runner(bridge, index)
+    runner.log_dir = tmp_path / "logs"
+
+    outcome = runner.run(tmp_path, "do it", task_id="ho-echo", attempt=1)
+
+    assert outcome.status == "completed"
+    assert outcome.thread_id == ""
+    assert session_index.last_session(index, "ho-echo") is None
+    first = json.loads(Path(outcome.log_path).read_text(encoding="utf-8").splitlines()[0])
+    assert first["type"] == "log"
+
+
+def test_continue_session_skips_legacy_run_handle_rows(store_root, monkeypatch):
+    """service 的「继续上次会话」不能返回历史脏行里的 run 句柄。"""
+    service = _service(store_root, monkeypatch)
+    path = session_index.index_path(store_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        for row in (
+            {"task_id": "ho-1", "attempt": 1, "executor": "dsh", "session_id": "session-727cd4b9",
+             "run_id": "run-1", "cwd": str(store_root), "started_at": "2026-12-21T09:04:24Z"},
+            {"task_id": "ho-1", "attempt": 5, "executor": "dsh", "session_id": LEGACY_RUN_HANDLE,
+             "run_id": "run-2", "cwd": str(store_root), "started_at": "2026-12-21T09:41:45Z", "status": "failed"},
+        ):
+            fh.write(json.dumps(row) + "\n")
+
+    found = service._last_session_for("ho-1", "dsh")  # noqa: SLF001 - 要测的就是这条解析
+
+    assert found == ("session-727cd4b9", 1)
+
+
+def test_session_history_does_not_offer_run_handles_as_resumable_sessions(store_root, monkeypatch):
+    """界面历史里不能把 codex.completed 的 run_id 当成 dsh 的会话列出来。"""
+    service = _service(store_root, monkeypatch)
+    index = session_index.index_path(store_root)
+    session_index.record(index, task_id="ho-1", attempt=1, session_id="session-real-old", cwd="D:/ws")
+    session_index.record(index, task_id="ho-1", attempt=2, session_id="session-real-new", cwd="D:/ws")
+    task = {
+        "id": "ho-1",
+        "attempt": 9,
+        "result": {"executor": "dsh", "executor_session_id": "session-real-new", "worktree": "D:/ws"},
+    }
+    events = [
+        {"type": "codex.completed", "attempt": 1, "metadata": {"run_id": LEGACY_RUN_HANDLE, "executor": "dsh"}},
+        {"type": "codex.completed", "attempt": 9, "metadata": {"run_id": "run-c8ae2deb", "executor": "dsh"}},
+    ]
+    monkeypatch.setattr(service, "get_task", lambda task_id: {"task": task, "events": events})
+
+    listed = service.sessions("dsh", task_id="ho-1")
+    ids = [item["id"] for item in listed]
+
+    assert ids == ["session-real-new", "session-real-old"]
+    assert all(session_index.is_dsh_session_id(item_id) for item_id in ids)
+    assert not any(item_id.startswith("run-") for item_id in ids)
+
+
+def test_run_task_rejects_a_run_handle_as_resume_session_id(store_root, monkeypatch):
+    """显式传 run-… 续跑：在本地就给出可读错误，不再让宿主报 session not found。"""
+    from handoff.errors import SchemaError
+
+    service = _service(store_root, monkeypatch)
+    called: list[dict] = []
+    monkeypatch.setattr(
+        "handoff.panel.service.PanelService.run_task",
+        lambda self, task_id, **kwargs: called.append(kwargs) or {"task_id": task_id},
+    )
+
+    with pytest.raises(SchemaError) as exc:
+        service.run_task("ho-1", executor="dsh", resume_session_id=LEGACY_RUN_HANDLE)
+
+    message = str(exc.value)
+    assert "不是 DSH 会话 id" in message
+    assert "run-…" in message
+    assert LEGACY_RUN_HANDLE in message
+    assert called == []

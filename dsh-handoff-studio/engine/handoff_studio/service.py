@@ -57,6 +57,19 @@ from .secrets_bridge import SecretStatus, discover_docs_key, discover_notify_sec
 EXECUTORS = ("dsh", "codex", "zcode")
 
 
+def session_display_title(task_id: str | None, attempt: object) -> str:
+    """任务会话的显示名：任务号后 8 位 + 第几次 attempt。
+
+    与宿主侧新建会话时写进 `session/title` 的名字保持一致，方便在会话列表、
+    面板和 DSH 侧边栏里一眼对上「这是哪一单的第几次」。
+    """
+    tail = str(task_id or "").strip()[-8:]
+    number = str(attempt or "?")
+    if not tail:
+        return f"attempt-{number}"
+    return f"{tail}-attempt-{number}"
+
+
 def _is_shared_directory(work_dir: str | None, root: str | Path) -> bool:
     """这条 `work_dir` 是「多单共用的目录」，还是「这一单自己的隔离 worktree」？
 
@@ -369,7 +382,13 @@ class StudioService(PanelService):
         # studio 默认走隔离 worktree + 分支 + PR，要目录模式必须在 studio 自己的
         # 状态里显式选一次。
         auto["work_dir"] = None
-        auto["auto_commit"] = False
+        # 目录模式默认自动提交并推送（只提交任务改动清单里的文件，提交信息由 AI 写）。
+        # 2026-12-23 之前默认 False，曾把整单改动留在工作区不提交：交付缺 head_sha，
+        # 「恢复推进」报「任务缺少 head_sha（改动尚未提交）」，只能人工提交后
+        # record-result 补录。隔离 worktree 模式下自动提交是安全的（只碰本任务
+        # 自己的 worktree），所以默认改回 True；真要人先 review 再提交，在
+        # 执行配置里显式取消勾选即可。
+        auto["auto_commit"] = True
         # 并行任务数：只在隔离 worktree 模式下生效（见 _max_concurrent_runs）。
         # 默认 1，与旧行为一致——并行要人显式打开，因为它会同时占用多份模型额度。
         auto["max_parallel"] = 1
@@ -1076,7 +1095,7 @@ class StudioService(PanelService):
             try:
                 outcome = self._auto_evidence_one(task)
                 record.update(outcome)
-                if outcome.get("action") in ("evidence", "accept"):
+                if outcome.get("action") in ("evidence", "accept", "evidence_agent"):
                     fired.append(dict(record))
             except ConflictError as exc:
                 # 验收锁被占：本轮到此为止，别把后面的单也一起拖住。
@@ -1122,6 +1141,14 @@ class StudioService(PanelService):
         )
         action = decision["action"]
         if action == "idle":
+            # 声明了 evidence_scenarios 的任务不能用通用只读探测补齐（decide 仍必须
+            # 返回 idle）。改为派「自动补证据执行器」：一个 DSH Agent 在 dev 上逐场景
+            # 实测、写脱敏报告、submit-evidence、deliver。运行/次数由本类管理，防止
+            # 无限派单；是否真的测到由执行器如实决定，不伪造。
+            if _auto_evidence.scenario_evidence_needed(task):
+                agent = self._auto_start_evidence_agent(task)
+                if agent is not None:
+                    return agent
             return {"action": "idle", "reason": decision["reason"]}
 
         if action == "accept":
@@ -1160,6 +1187,163 @@ class StudioService(PanelService):
             "deliver": (delivered or {}).get("result"),
             "warnings": draft.get("warnings") or [],
         }
+
+    # -- 自动补证据执行器（场景型 evidence_scenarios） --------------------------
+    #: 每个 (task_id, attempt) 最多启动几次补证据 Agent。次数达上限仍 awaiting 时
+    #: 退回 idle 并写明原因，交人工处理，避免无限派单烧模型额度。
+    EVIDENCE_AGENT_MAX_RUNS = 2
+
+    def _evidence_agent_slots(self):
+        """取（惰性初始化）补证据执行器的运行表/计数/锁。
+
+        不放在 `__init__` 里：测试里的 FakeService 绕过 __init__，这里惰性建。
+        """
+        runs = getattr(self, "_evidence_agent_runs", None)
+        if runs is None:
+            runs = {}
+            self._evidence_agent_runs = runs
+        counts = getattr(self, "_evidence_agent_counts", None)
+        if counts is None:
+            counts = {}
+            self._evidence_agent_counts = counts
+        lock = getattr(self, "_evidence_agent_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._evidence_agent_lock = lock
+        return runs, counts, lock
+
+    def _handoffctl_hint(self) -> str:
+        """给补证据执行器的 handoffctl 路径提示（找不到就回退命令名）。"""
+        import shutil
+
+        found = shutil.which("handoffctl")
+        if found:
+            return found
+        try:
+            candidate = Path(self.root).resolve().parent / "engine" / ".venv-win" / "Scripts" / "handoffctl.exe"
+            if candidate.is_file():
+                return str(candidate)
+        except Exception:  # noqa: BLE001
+            pass
+        return "handoffctl"
+
+    def _evidence_agent_summary(self) -> list[dict]:
+        """给面板看的补证据执行器状态（去掉 thread 等不可序列化字段）。"""
+        runs = getattr(self, "_evidence_agent_runs", None) or {}
+        out: list[dict] = []
+        for record in runs.values():
+            item = {k: v for k, v in record.items() if k != "thread"}
+            thread = record.get("thread")
+            if thread is not None and hasattr(thread, "is_alive"):
+                item["alive"] = bool(thread.is_alive())
+            out.append(item)
+        return out
+
+    def _auto_start_evidence_agent(self, task: dict) -> dict | None:
+        """为待补证的场景型任务启动一次自动补证据执行器（DSH Agent）。
+
+        返回要写进 `_auto_evidence_history` 的记录；无法启动时返回 idle 记录。
+        """
+        task_id = str(task.get("id") or "")
+        if not task_id:
+            return None
+        attempt = int(task.get("attempt") or 0)
+        runs, counts, lock = self._evidence_agent_slots()
+        with lock:
+            current = runs.get(task_id) or {}
+            if current.get("attempt") == attempt and current.get("status") == "running":
+                return {"action": "idle", "reason": "自动补证据执行器运行中，等待其完成"}
+            key = f"{task_id}:{attempt}"
+            used = int(counts.get(key, 0))
+            limit = max(1, int(getattr(self, "EVIDENCE_AGENT_MAX_RUNS", _auto_evidence.AGENT_MAX_RUNS_PER_ATTEMPT)))
+            if used >= limit:
+                return {
+                    "action": "idle",
+                    "reason": f"自动补证据执行器已运行 {used} 次仍未通过，需人工补证（evidence_gap 见任务）",
+                }
+            workdir = Path(self.root) / ".handoff-run" / "evidence-runs" / task_id / f"attempt-{attempt}"
+            try:
+                workdir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return {"action": "idle", "reason": f"创建补证据工作目录失败：{exc}"}
+            prompt = _auto_evidence.build_agent_prompt(
+                task, root=str(self.root), workdir=str(workdir), handoffctl=self._handoffctl_hint()
+            )
+            try:
+                (workdir / "prompt.md").write_text(prompt, encoding="utf-8")
+            except OSError as exc:
+                return {"action": "idle", "reason": f"写入补证据提示词失败：{exc}"}
+            record = {
+                "task_id": task_id,
+                "attempt": attempt,
+                "run": used + 1,
+                "status": "running",
+                "started_at": iso(),
+                "finished_at": None,
+                "workdir": str(workdir),
+                "result": None,
+                "error": None,
+            }
+            thread = threading.Thread(
+                target=self._evidence_agent_main,
+                args=(task_id, attempt, str(workdir), prompt),
+                name=f"studio-evidence-agent-{task_id}",
+                daemon=True,
+            )
+            record["thread"] = thread
+            runs[task_id] = record
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001
+                record["status"] = "failed"
+                record["finished_at"] = iso()
+                record["error"] = f"线程启动失败：{exc}"
+                return {"action": "idle", "reason": record["error"]}
+            counts[key] = used + 1
+        return {
+            "action": "evidence_agent",
+            "reason": "已启动自动补证据执行器（DSH Agent）：逐场景实测、写脱敏报告、提交证据并重跑验收",
+            "workdir": str(workdir),
+        }
+
+    def _evidence_agent_main(self, task_id: str, attempt: int, workdir: str, prompt: str) -> None:
+        """补证据执行器线程：跑 DSH Agent，记录结果；不直接改任务状态。"""
+        outcome = None
+        error = None
+        try:
+            runner = self._build_runner("dsh")
+            # 用合成 task_id 跑，避免覆盖该任务「继续上次会话」的会话索引。
+            outcome = runner.run(
+                workdir, prompt, task_id=f"{task_id}#evidence", attempt=attempt
+            )
+        except Exception as exc:  # noqa: BLE001 - 线程不能崩
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            ok = bool(getattr(outcome, "ok", False)) if outcome is not None else False
+            runs, _counts, lock = self._evidence_agent_slots()
+            with lock:
+                record = runs.get(task_id)
+                if record is not None and record.get("attempt") == attempt:
+                    record["status"] = "completed" if ok else "failed"
+                    record["finished_at"] = iso()
+                    record["error"] = error or (None if ok else str(getattr(outcome, "message", "") or "执行器未成功"))
+                    try:
+                        record["result"] = {
+                            "status": getattr(outcome, "status", None),
+                            "message": str(getattr(outcome, "message", "") or "")[:600],
+                        }
+                    except Exception:  # noqa: BLE001
+                        record["result"] = None
+            self._auto_evidence_history.append(
+                {
+                    "task_id": task_id,
+                    "at": iso(),
+                    "action": "evidence_agent_done",
+                    "reason": "自动补证据执行器已完成" if ok else "自动补证据执行器未成功，见 error",
+                    "error": error or (None if ok else str(getattr(outcome, "message", "") or "")[:300]),
+                }
+            )
+            del self._auto_evidence_history[:-10]
 
     def _auto_probe(self, task: dict) -> dict:
         """只读探测；异常一律折成带原因的结果，让上层按「拿不到」处理。"""
@@ -1411,6 +1595,8 @@ class StudioService(PanelService):
             ),
             "interval_seconds": self.AUTO_EVIDENCE_INTERVAL_SECONDS,
             "history": list(self._auto_evidence_history[-5:]),
+            # 场景型证据的自动补录执行器运行记录（面板可据此显示「补证据执行中」）。
+            "agent_runs": self._evidence_agent_summary(),
         }
         # 让面板顶栏也能读到这两个开关：它们只存在于 studio 的状态文件里，
         # 父类那份 state["auto"] 里没有。
@@ -1520,6 +1706,20 @@ class StudioService(PanelService):
     # -- 执行 ----------------------------------------------------------------
     def run_task(self, task_id: str, *, executor: str = "dsh", **kwargs) -> dict:
         executor = self._ensure_executor(executor)
+        if executor == "dsh":
+            # 续跑只接受宿主签发的会话 id。界面历史里混进过 `run-…` 执行句柄，
+            # 直接转发给宿主只会得到 `session "run-…" not found`，还会被当成
+            # sessionId 回显并写进索引；在这里明确拒绝，别让它污染索引。
+            resume = kwargs.get("resume_session_id")
+            if resume:
+                cleaned_resume = str(resume).strip()
+                if cleaned_resume != "last" and not session_index.is_dsh_session_id(cleaned_resume):
+                    raise SchemaError(
+                        f"无法续跑：{cleaned_resume!r} 不是 DSH 会话 id（应形如 session-…）；"
+                        "run-… 只是单次执行句柄，不是会话。请从历史会话里选择 session-…，"
+                        "或留空以新会话执行。"
+                    )
+                kwargs["resume_session_id"] = cleaned_resume
         provider = kwargs.pop("provider", None)
         # 记住「上一次真正提交的执行选项」：执行弹窗再次打开时按这份还原，
         # 而不是每次都退回面板的模型选择 + 硬编码默认值。放在校验之前，
@@ -1635,10 +1835,21 @@ class StudioService(PanelService):
         """
         if executor == "dsh":
             found = session_index.last_session(session_index.index_path(self.root), task_id)
-            if found:
+            if found and session_index.is_dsh_session_id(found.get("session_id")):
                 return str(found["session_id"]), int(found.get("attempt") or 0)
             return None
         return super()._last_session_for(task_id, executor)
+
+    def _auto_resume_session(self, task_id: str, auto_cfg: dict) -> str | None:
+        """自动续跑同样只认真正的 DSH 会话 id；旧结果里的 run 句柄当没有。"""
+        session_id = super()._auto_resume_session(task_id, auto_cfg)
+        if (
+            auto_cfg.get("executor") == "dsh"
+            and session_id
+            and not session_index.is_dsh_session_id(str(session_id))
+        ):
+            return None
+        return session_id
 
     def sessions(self, executor: str, *, task_id: str | None = None, limit: int = 50):
         if executor not in EXECUTORS:
@@ -1655,7 +1866,15 @@ class StudioService(PanelService):
         except HandoffError:
             return []
         rows = session_mod.task_sessions(data["task"], data.get("events") or [], root=self.root)
-        listed = [row.as_dict() for row in rows if row.executor == "dsh"]
+        # 父类把 `codex.completed` 的 metadata.run_id 当成会话 id 展示。对 dsh
+        # 那只是单次 run 句柄：混进列表会让用户点「继续」时拿 run-… 去 resume，
+        # 必然 `session "run-…" not found`。只保留真正 session-… 形状的条目；
+        # DSH 自己的索引（下面合并）才有完整的会话历史。
+        listed = [
+            row.as_dict()
+            for row in rows
+            if row.executor == "dsh" and session_index.is_dsh_session_id(str(row.id or ""))
+        ]
         # 索引里的记录更全（含被宿主打断、没来得及写 result 的那轮），
         # 按 id 去重后补在后面。
         seen = {str(item.get("id") or "") for item in listed}
@@ -1668,7 +1887,7 @@ class StudioService(PanelService):
                 {
                     "executor": "dsh",
                     "id": sid,
-                    "title": f"attempt-{row.get('attempt') or '?'}",
+                    "title": session_display_title(task_id, row.get("attempt")),
                     "cwd": row.get("cwd"),
                     "updated_at": row.get("started_at"),
                     "source": "index",
@@ -1695,10 +1914,10 @@ class StudioService(PanelService):
         session_id = str((payload or {}).get("session_id") or "").strip()
         if not session_id:
             raise SchemaError("session_id 不能为空")
-        if not session_id.startswith("session-"):
+        if not session_index.is_dsh_session_id(session_id):
             # DSH 的会话 id 一定是 session-<uuid>；别的形状多半是把 run 句柄
             # （run-…）当成会话 id 填进来了，那种 id resume 一定失败。
-            raise SchemaError(f"看起来不是 DSH 会话 id: {session_id!r}（应形如 session-<uuid>）")
+            raise SchemaError(f"看起来不是 DSH 会话 id: {session_id!r}（应形如 session-…）")
         attempt = (payload or {}).get("attempt")
         try:
             attempt = int(attempt or 1)
