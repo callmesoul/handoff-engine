@@ -416,7 +416,17 @@ class DshAgentRunner:
             if outcome.status == "timed_out" or (cancel_event is not None and cancel_event.is_set()):
                 break
             if not can_fall_back(failure):
-                break
+                # 宿主没有报告任何模型级失败、但最终消息里连 JSON 都没有：
+                # 通常是 provider 通路问题（切模型后立刻空回复），换下一个
+                # 候选模型同样有意义，不让候选链在这里断掉。
+                if (
+                    failure is None
+                    and outcome.status == "invalid_output"
+                    and "没有结构化 JSON 结果" in (outcome.message or "")
+                ):
+                    failure = {"code": "UNKNOWN", "message": "模型最终消息为空或非 JSON，宿主未报告失败原因"}
+                else:
+                    break
             reasons.append(f"{self._label(target)} → {describe_failure(failure)}")
             if index < len(chain):
                 line = f"⚠ {self._label(target)} 不可用（{describe_failure(failure)}），继续试下一个"
@@ -739,6 +749,31 @@ class DshAgentRunner:
         # 插件回传 Agent 的最终文本；结构化契约与 codex/zcode 共用同一个 schema
         final_text = str(payload.get("text") or "")
         parsed = _extract_json(final_text)
+        if parsed is not None and isinstance(parsed, dict):
+            # 模型偶尔把测试状态写成近义词（pass/fail/skip/skiped/success...），
+            # 其余字段完全合规。在进 schema 校验前把这些近义词归一到枚举值，
+            # 避免整轮成果因一个单词被误判为 invalid_output。
+            _TEST_STATUS_ALIASES = {
+                "pass": "passed",
+                "passed": "passed",
+                "ok": "passed",
+                "success": "passed",
+                "succeeded": "passed",
+                "fail": "failed",
+                "failed": "failed",
+                "failure": "failed",
+                "error": "failed",
+                "skip": "skipped",
+                "skipped": "skipped",
+                "skiped": "skipped",
+            }
+            tests = parsed.get("tests")
+            if isinstance(tests, list):
+                for item in tests:
+                    if isinstance(item, dict):
+                        raw = str(item.get("status") or "").strip().lower()
+                        if raw in _TEST_STATUS_ALIASES:
+                            item["status"] = _TEST_STATUS_ALIASES[raw]
         if parsed is None:
             # 排除已经看到的模型级失败：额度用尽的那一轮根本没有最终文本，
             # 只报「没有结构化结果」会让人以为 agent 没干活。
