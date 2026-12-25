@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import socket
 import time
 from collections.abc import Callable
@@ -51,7 +52,13 @@ class HttpClient:
         self.timeout = timeout
         self.allow_private = allow_private
         self._deny = [ipaddress.ip_network(c, strict=False) for c in deny_cidrs]
-        handlers = [_NoRedirect] if use_proxy else [_NoRedirect, ProxyHandler({})]
+        # HANDOFF_HTTP_NO_PROXY=1 时强制直连：Windows 下 urllib 的系统（注册表）
+        # 代理会无视 no_proxy 环境变量，本机代理对部分站点握手超时，需要能整体关闭。
+        force_direct = os.environ.get("HANDOFF_HTTP_NO_PROXY", "").strip().lower() in ("1", "true", "yes")
+        if use_proxy and not force_direct:
+            handlers = [_NoRedirect]
+        else:
+            handlers = [_NoRedirect, ProxyHandler({})]
         self._opener = build_opener(*handlers)
         # 连接类错误（SSL 握手超时、DNS、连接拒绝）是瞬时抖动，重试几次再判失败；
         # HTTP 4xx/5xx 是确定的业务响应，不重试。retries=额外尝试次数。
