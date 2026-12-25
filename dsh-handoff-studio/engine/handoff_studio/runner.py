@@ -159,6 +159,22 @@ _FALLBACK_MESSAGE_MARKERS = (
 #: 这几个 HTTP 状态码说明「这条路当前不通」，换候选模型比原地重试更有意义。
 _FALLBACK_STATUSES = frozenset({401, 402, 403, 429})
 
+#: 追加到每一轮 prompt 末尾的 git/gh 网络类失败重试策略。引擎不执行 gh/git，
+#: 这些命令都是执行会话里的 agent 在跑，唯一的机制化落点就是把策略写进
+#: 每一轮的指令里——模型自己判断「确定性失败」是不可靠的，必须白纸黑字。
+GIT_RETRY_POLICY = """
+
+【引擎级硬性要求：gh / git push 网络类失败必须重试】
+执行 `gh`（pr create/merge/view 等）或 `git push` 遇到下列网络类失败时，必须指数退避重试
+（间隔约 5s → 15s → 45s，至少 3 次，gh 的二次限流响应头 Retry-After 优先）：
+- 网络超时 / connection reset / EOF / TLS 错误
+- GitHub API 5xx、502/503、"secondary rate limit"、403 且带 retry-after
+- push 因远端偶发拒绝（RPC failed、HTTP 500）失败
+重试全部失败才允许把该步骤标记为失败并回报。以下属于确定性失败，不要重试，
+直接如实上报：鉴权/权限拒绝（401、permission denied）、分支保护拦截、
+非 fast-forward 冲突、PR 冲突、凭据不存在。
+"""
+
 #: 各失败码翻成中文短句，用于日志与最终失败原因（不用 provider 的英文原文
 #: 当主语，否则面板上只看到一行看不懂的英文）。
 _FAILURE_LABELS = {
@@ -350,6 +366,9 @@ class DshAgentRunner:
         worktree = Path(worktree)
         started = time.monotonic()
         deadline = started + float(self.timeout_seconds)
+        # 每一轮（含候选模型接续）都带同一份 gh/git 重试策略：追加在 prompt 末尾，
+        # 不改任务正文，避免污染面板展示的任务描述。
+        prompt = prompt.rstrip() + GIT_RETRY_POLICY
         chain = self.model_chain() or [{"provider": None, "model": None, "effort": None}]
         history: list[str] = []
         reasons: list[str] = []
