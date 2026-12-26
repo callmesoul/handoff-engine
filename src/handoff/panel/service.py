@@ -2119,7 +2119,7 @@ class PanelService:
 
         task = {
             "schema_version": 1,
-            "id": ids.task_id(),
+            "id": self._shared_store.new_task_id(),
             "revision": 1,
             "attempt": 0,
             "title": title[:200],
@@ -2169,7 +2169,10 @@ class PanelService:
         if "require_business_evidence" in payload:
             task["require_business_evidence"] = payload["require_business_evidence"]
         return self._shared_store.create(
-            task, summary=f"面板创建任务：{title[:60]}", actor=self.PANEL_ACTOR
+            task,
+            summary=f"面板创建任务：{title[:60]}",
+            actor=self.PANEL_ACTOR,
+            regenerate_id=self._shared_store.new_task_id,
         )
 
     def _reclaim_stale_leases(self) -> None:

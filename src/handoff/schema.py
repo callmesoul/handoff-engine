@@ -109,7 +109,9 @@ def _glob_is_valid(pattern: str) -> bool:
         return False
 
 
-def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
+def semantic_errors(
+    task: dict, config, root: Path | None = None, *, check_files: bool = True
+) -> list[str]:
     """返回不满足业务约束的原因列表。空列表表示通过。"""
     errs: list[str] = []
     root = Path(root) if root else Path(config.root)
@@ -136,7 +138,7 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
         expected_prefix = f"contracts/{task.get('id')}/"
         if not str(contract.get("path", "")).startswith(expected_prefix):
             errs.append(f"contract.path: 必须以 {expected_prefix} 开头")
-        else:
+        elif check_files:
             file_path = root / contract["path"]
             if not file_path.is_file():
                 errs.append(f"contract.path: 文件不存在 {contract['path']}")
@@ -151,9 +153,9 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
             rel = att.get("ref") or ""
             if rel.startswith("/") or ".." in Path(rel).parts:
                 errs.append(f"{where}.ref: 必须是交接仓内相对路径")
-            elif not (root / rel).exists():
+            elif check_files and not (root / rel).exists():
                 errs.append(f"{where}.ref: 文件不存在 {rel}")
-            elif att.get("sha256") and sha256_file(root / rel) != att["sha256"]:
+            elif check_files and att.get("sha256") and sha256_file(root / rel) != att["sha256"]:
                 errs.append(f"{where}.sha256: 与文件实际摘要不一致")
         elif kind == "url":
             if not str(att.get("ref", "")).startswith("https://"):
@@ -220,7 +222,7 @@ def semantic_errors(task: dict, config, root: Path | None = None) -> list[str]:
                 errs.append(f"{where}: 仍含 <id> 占位，必须替换为实际任务 id 路径")
             elif rel.startswith("/") or ".." in Path(rel).parts:
                 errs.append(f"{where}: 必须是交接仓内相对路径")
-            elif not (root / rel).is_file():
+            elif check_files and not (root / rel).is_file():
                 errs.append(f"{where}: 文件不存在 {rel}")
 
     # 新版任务把公开 requirement 固化，防止任务单漏报、篡改或与 registered check 漂移。

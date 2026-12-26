@@ -136,7 +136,7 @@
   "$defs": {
     "task_id": {
       "type": "string",
-      "pattern": "^ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}$"
+      "pattern": "^ho-[0-9]{8}-(?:[0-9A-HJKMNP-TV-Z]{8}|[0-9A-HJKMNP-TV-Z]{26})$"
     },
     "timestamp": {
       "type": "string",

@@ -18,7 +18,7 @@ import shutil
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -41,6 +41,7 @@ from .sanitize import clean, redact_obj
 from .timeutil import iso, now, parse
 
 logger = logging.getLogger(__name__)
+_TASK_ID_MAX_ATTEMPTS = 16
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,10 @@ def _load_json_text(text: str | None) -> dict | None:
     except (json.JSONDecodeError, TypeError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+class _CreateIDCollision(ConflictError):
+    """Another clone published a different creation under our candidate ID."""
 
 
 class _FatalConflict(ConflictError):
@@ -257,6 +262,14 @@ class TaskStore:
     def task_path(self, task_id: str) -> Path:
         return self.tasks_dir / f"{task_id}.json"
 
+    def new_task_id(self) -> str:
+        """挑一个本地未占用的候选 ID；最终冲突检查由 create 负责。"""
+        for _ in range(_TASK_ID_MAX_ATTEMPTS):
+            candidate = ids.task_id()
+            if not self.task_path(candidate).exists():
+                return candidate
+        raise ConflictError(f"生成任务 ID 连续撞号，已重试 {_TASK_ID_MAX_ATTEMPTS} 次")
+
     def event_dir(self, task_id: str) -> Path:
         return self.events_dir / task_id
 
@@ -334,7 +347,7 @@ class TaskStore:
             detail=last_conflict.message if last_conflict else "",
         )
 
-    def _sync_once(self, *, push: bool = True) -> None:
+    def _sync_once(self, *, push: bool = True, creating: tuple[str, str] | None = None) -> None:
         """sync 的单轮实现：fetch → 判定本地与远端的关系 → 对齐或推送。
 
         `push=False` 只做对齐、不推送：`_push()` 的重试路径用它把本地提交挪到
@@ -381,6 +394,17 @@ class TaskStore:
         latest = git(self.root, "rev-parse", target).stdout.strip()
         if head and head == latest:
             return
+
+        # 新建同 ID 不是旧 revision，也不是重复事件。先于普通 rebase/去重判断，
+        # 否则远端一旦推进到 r2，就可能被误判为本次创建已发布。
+        if creating is not None:
+            task_id, event_rel = creating
+            task_rel = self.task_path(task_id).relative_to(self.root).as_posix()
+            remote_event = self._blob_sha(target, event_rel)
+            if self._blob_sha(target, task_rel) and (
+                remote_event is None or remote_event != self._blob_sha("HEAD", event_rel)
+            ):
+                raise _CreateIDCollision(f"任务已存在: {task_id}", task_id=task_id)
 
         # 本地领先（远端是本地 HEAD 的祖先）：必须先推送保住提交，绝不能 reset。
         if head and latest and _is_ancestor(self.root, latest, head):
@@ -542,7 +566,7 @@ class TaskStore:
                 return Path(name).name
         return None
 
-    def _duplicate_reason(self, target: str, rel: str) -> str | None:
+    def _duplicate_reason(self, target: str, base: str, rel: str) -> str | None:
         """`rel` 的本地独有改动是不是"远端已有的事实"?是就返回原因,否则 None。
 
         一律从 git 对象读内容(不读工作区),判定与工作区是否干净无关。
@@ -568,6 +592,10 @@ class TaskStore:
             # 远端根本没有这个文件:这是本地新增(新任务单/新材料),reset 会丢掉真实信息。
             return None
         if rel.startswith(tasks_prefix):
+            # 共祖上没有该任务：两边都是创建，不能用 revision 判断同一个任务的新旧。
+            # 覆盖 --no-push 或进程中断后由常规 sync 重推的场景。
+            if not self._blob_sha(base, rel):
+                return None
             local_doc = _load_json_text(self._blob_text("HEAD", rel))
             remote_doc = _load_json_text(remote_text)
             if local_doc is None or remote_doc is None:
@@ -589,7 +617,8 @@ class TaskStore:
         merge_base = git(self.root, "merge-base", "HEAD", target)
         if not merge_base.ok:
             return False, ["无法确定与远端的共同祖先"]
-        diff = git(self.root, "diff", "--name-only", merge_base.stdout.strip(), "HEAD")
+        base = merge_base.stdout.strip()
+        diff = git(self.root, "diff", "--name-only", base, "HEAD")
         if not diff.ok:
             return False, ["无法列出本地独有改动"]
         changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
@@ -597,7 +626,7 @@ class TaskStore:
             return True, ["本地独有提交不含任何文件变化(空提交)"]
         reasons: list[str] = []
         for rel in changed:
-            reason = self._duplicate_reason(target, rel)
+            reason = self._duplicate_reason(target, base, rel)
             if reason is None:
                 return False, [f"{rel}: 含远端没有的信息,必须人工处理"]
             reasons.append(reason)
@@ -631,7 +660,7 @@ class TaskStore:
                 return sha
         return ""
 
-    def _commit(self, message: str) -> str | None:
+    def _commit(self, message: str, *, paths: list[Path] | None = None) -> str | None:
         dirs = [
             self.config.store.tasks_dir,
             self.config.store.events_dir,
@@ -639,22 +668,27 @@ class TaskStore:
             self.config.store.artifacts_dir,
         ]
         add_args = ["add", "-A", "--"]
-        add_args.extend(d for d in dirs if (self.root / d).exists())
+        pathspecs = [f":(literal){path.relative_to(self.root).as_posix()}" for path in paths or []]
+        if paths is None:
+            add_args.extend(d for d in dirs if (self.root / d).exists())
+        else:
+            add_args.extend(pathspecs)
         # _atomic_write 的 .tmp-*.json 可能正躺在这些目录里，-A 会把它们一并加进版本库。
         # 曾因此把某任务的 failed 旧快照提交进 tasks/，列表里凭空多出一条同 id 任务。
         add_args.append(":(exclude)**/.tmp-*")
         added = git(self.root, *add_args)
         if not added.ok:
             raise GitError("git add 失败", stderr=clean(added.stderr))
-        staged = git(self.root, "diff", "--cached", "--name-only")
+        staged = git(self.root, "diff", "--cached", "--name-only", "--", *pathspecs)
         if not staged.stdout.strip():
             return None
-        commit = git(self.root, "commit", "-m", message)
+        commit_args = ["--only", "--", *pathspecs] if paths is not None else []
+        commit = git(self.root, "commit", "-m", message, *commit_args)
         if not commit.ok:
             raise GitError("git commit 失败", stderr=clean(commit.stderr))
         return git_out(self.root, "rev-parse", "HEAD")
 
-    def _push(self) -> None:
+    def _push(self, *, creating: tuple[str, str] | None = None) -> None:
         """把本地提交推上远端主分支。
 
         非快进**不是**终局：本地提交已经落地且内容有效，只是远端在 fetch 之后又被
@@ -674,7 +708,7 @@ class TaskStore:
             if not push_rejected(res):
                 raise StoreSyncError("git push 失败", stderr=clean(res.stderr), returncode=res.returncode)
             last = res
-            if attempt >= self.max_retries:
+            if attempt >= self.max_retries and creating is None:
                 break
             logger.warning(
                 "任务仓 push 被拒（非快进，第 %d/%d 次），重新读取远端后重试: %s",
@@ -684,7 +718,10 @@ class TaskStore:
             )
             # 把本地提交挪到新远端之上；_sync_once 内部已含 fetch 与分叉判定，
             # 真正的冲突（本地独有内容撞车）会在那里抛 GitError 停下等人处理。
-            self._sync_once(push=False)
+            if creating is None:
+                self._sync_once(push=False)
+            else:
+                self._sync_once(push=False, creating=creating)
         raise ConflictError(
             f"任务仓 push 连续 {self.max_retries} 次被拒（非快进），请人工处理该 clone",
             stderr=clean(last.stderr if last else "", 1000),
@@ -821,6 +858,33 @@ class TaskStore:
             raise SchemaError(f"{task.get('id', '<no id>')}: 任务单校验失败（{len(errs)} 处）", errors=errs)
 
     # -- 写入 --------------------------------------------------------------
+    def _rollback_create_commit(self, event_rel: str) -> None:
+        """只撤回当前 HEAD 上、已确认未获远端接受的这一次创建。"""
+        # _push 可能已因其他非快进做过 rebase。用创建事件而非旧 SHA 辨认 HEAD。
+        if not self._blob_sha("HEAD", event_rel) or self._blob_sha("HEAD^", event_rel):
+            raise GitError("无法确认当前提交是本次创建，未自动回滚")
+        reset = git(self.root, "reset", "--keep", "HEAD^")
+        if not reset.ok:
+            raise GitError("撞号后回滚创建提交失败", stderr=clean(reset.stderr))
+
+    def _validate_create_materials(self, task: dict, materials: list[Path]) -> None:
+        """不提交整个目录后，引用的仓内材料必须已提交或在本次写入清单里。"""
+        paths = {path.relative_to(self.root).as_posix() for path in materials}
+        refs = []
+        if task.get("contract"):
+            refs.append(task["contract"]["path"])
+        refs.extend(
+            item["ref"] for item in (task.get("repro") or {}).get("attachments", [])
+            if item["kind"] == "store_path"
+        )
+        refs.extend(
+            check["expected_path"] for check in task["acceptance"]["checks"]
+            if check["type"] == "openapi_diff"
+        )
+        missing = [ref for ref in sorted(set(refs) - paths) if not self._blob_sha("HEAD", ref)]
+        if missing:
+            raise SchemaError("任务引用了未提交的材料；请先提交，或使用 --contract / --attachment", errors=missing)
+
     @_serialized
     def create(
         self,
@@ -828,54 +892,88 @@ class TaskStore:
         *,
         summary: str | None = None,
         actor: Actor | None = None,
-        before_write: Callable[[dict], None] | None = None,
+        before_write: Callable[[dict], Callable[[], None] | None] | None = None,
+        regenerate_id: Callable[[], str] | None = None,
+        prepare: Callable[[dict, ExitStack], list[Path]] | None = None,
     ) -> dict:
+        """创建任务。prepare 可按候选 ID 准备附件，并登记失败时的清理动作。"""
         actor = actor or self.actor
-        task = json.loads(json.dumps(task))  # 深拷贝，别改调用方的对象
-        task.setdefault("schema_version", 1)
-        task["revision"] = 1
+        candidate = task["id"]
+        if not ids.is_task_id(candidate):
+            raise SchemaError(f"任务 ID 格式非法: {candidate!r}")
         stamp = iso()
-        task.setdefault("created_at", stamp)
-        task["updated_at"] = stamp
-        if self.task_path(task["id"]).exists():
-            raise ConflictError(f"任务已存在: {task['id']}", task_id=task["id"])
-        self._validate(task)
-
-        # 同 _write：任务单 + 事件已经落到本地提交之后，重试只补推送，不能重写。
-        # 否则第二次进入循环会撞上自己刚写的文件，报一句误导人的「任务已存在」。
-        written = False
-        for attempt in range(1, self.max_retries + 1):
+        for attempt in range(_TASK_ID_MAX_ATTEMPTS + 1):
             try:
-                if written:
-                    self._push()
-                    return task
                 self.sync()
-                if self.task_path(task["id"]).exists():
-                    raise ConflictError(f"任务已存在: {task['id']}", task_id=task["id"])
-                if before_write is not None:
-                    before_write(task)
-                self._atomic_write(self.task_path(task["id"]), task)
-                event = self._build_event(
-                    task,
-                    event_type="task.created",
-                    actor=actor,
-                    summary=summary or f"创建任务：{task['title']}",
-                    from_status=None,
-                    to_status=task["status"],
-                    metadata={"target_repo": task["target"]["repo"]},
-                )
-                self._write_event(event)
-                sha = self._commit(f"handoff({task['id']}): 创建任务单 r1")
-                written = True
-                if sha:
-                    task["_commit"] = sha
-                self._push()
-                return task
-            except ConflictError:
-                if attempt >= self.max_retries:
-                    raise
-                continue
-        raise ConflictError(f"{task['id']}: 创建失败（重试 {self.max_retries} 次）")
+                if self.task_path(candidate).exists():
+                    raise _CreateIDCollision(f"任务已存在: {candidate}", task_id=candidate)
+                prepared = json.loads(json.dumps(task))  # 换号从原始模板重建，不沿用已展开的路径
+                prepared["id"] = candidate
+                prepared.setdefault("schema_version", 1)
+                prepared["revision"] = 1
+                prepared.setdefault("created_at", stamp)
+                prepared["updated_at"] = stamp
+
+                with ExitStack() as undo:
+                    materials = prepare(prepared, undo) if prepare else []
+                    self._validate(prepared)
+                    self._validate_create_materials(prepared, materials)
+                    event = self._build_event(
+                        prepared,
+                        event_type="task.created",
+                        actor=actor,
+                        summary=summary or f"创建任务：{prepared['title']}",
+                        from_status=None,
+                        to_status=prepared["status"],
+                        metadata={"target_repo": prepared["target"]["repo"]},
+                    )
+                    if before_write is not None:
+                        cleanup = before_write(prepared)
+                        if cleanup is not None:
+                            undo.callback(cleanup)
+
+                    task_path = self.task_path(candidate)
+                    event_path = self.event_dir(candidate) / f"{event['event_id']}.json"
+                    event_rel = event_path.relative_to(self.root).as_posix()
+                    self._atomic_write(task_path, prepared)
+                    undo.callback(task_path.unlink, missing_ok=True)
+                    self._write_event(event)
+                    undo.callback(event_path.unlink, missing_ok=True)
+                    paths = [task_path, event_path, *materials]
+                    try:
+                        sha = self._commit(f"handoff({candidate}): 创建任务单 r1", paths=paths)
+                    except GitError:
+                        # 只还原本次 add 的索引项，ExitStack 再清理实际写入的文件。
+                        git(self.root, "reset", "-q", "HEAD", "--", *(
+                            f":(literal){p.relative_to(self.root).as_posix()}" for p in paths
+                        ))
+                        raise
+                    try:
+                        self._push(creating=(candidate, event_rel))
+                    except _CreateIDCollision:
+                        try:
+                            self._rollback_create_commit(event_rel)
+                        except GitError:
+                            undo.pop_all()  # 未撤回提交，保留与之配套的本地记录
+                            raise
+                        raise
+                    except BaseException:
+                        # 普通网络故障不代表远端拒绝；保留提交和会话，后续 sync 可补推。
+                        undo.pop_all()
+                        raise
+                    undo.pop_all()
+                    if sha:
+                        prepared["_commit"] = git_out(self.root, "log", "-1", "--format=%H", "--", event_rel)
+                    return prepared
+            except _CreateIDCollision as exc:
+                if regenerate_id is None:
+                    raise ConflictError(exc.message, task_id=candidate) from exc
+                if attempt >= _TASK_ID_MAX_ATTEMPTS:
+                    raise ConflictError(f"生成新任务 ID 连续撞号，已重试 {_TASK_ID_MAX_ATTEMPTS} 次") from exc
+                candidate = regenerate_id()
+                if not ids.is_task_id(candidate):
+                    raise SchemaError(f"任务 ID 格式非法: {candidate!r}")
+        raise AssertionError("unreachable")
 
     def _build_event(
         self,

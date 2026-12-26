@@ -39,7 +39,6 @@ DEPLOYMENT_CHECK_RESULT_PATH = "/v1/handoff/deployment-check/result"
 MAX_BODY_BYTES = 16 * 1024
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-_TASK_RE = re.compile(r"^ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}$")
 _SCENARIO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 FRONTEND_EVIDENCE_EVENT = "task.frontend_evidence_requested"
 
@@ -176,7 +175,7 @@ def _validate_payload(payload: dict) -> None:
         raise SchemaError("通知 schema_version 必须为 1")
     if not ids.is_ulid(payload.get("event_id")):
         raise SchemaError("通知 event_id 不是合法 ULID")
-    if not _TASK_RE.fullmatch(str(payload.get("task_id", ""))):
+    if not ids.is_task_id(payload.get("task_id")):
         raise SchemaError("通知 task_id 格式非法")
     revision = payload.get("revision")
     if type(revision) is not int or revision < 1:

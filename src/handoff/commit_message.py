@@ -34,8 +34,11 @@ MAX_BODY_CHARS = 900
 #: subject 太短基本是残句（「验证」「新增通道」），不够当标题。
 MIN_SUBJECT = 8
 
-#: 任务 ID：ho-YYYYMMDD-<26 位 Crockford Base32>，与 ids.task_id 同形。
-_TASK_ID = re.compile(r"\bho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}\b", re.I)
+#: 任务 ID：新版为 ho-YYYYMMDD-<8 位随机段>，同时识别存量 26 位 ULID 格式。
+_TASK_ID = re.compile(
+    r"\bho-[0-9]{8}-(?:[0-9A-HJKMNP-TV-Z]{26}|[0-9A-HJKMNP-TV-Z]{8})\b",
+    re.I,
+)
 
 #: 引擎自己往提交信息里塞的元数据行：task: xxx / attempt: 2 / codex-run: run-xxx
 _META_LINE = re.compile(

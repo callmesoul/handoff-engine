@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 from . import executil
 from .config import NotificationConfig
 from .dsh_bridge import DshBridge, discover_bridge, request_id_for
-from .errors import ConfigError, ExecutionError, HandoffError, SchemaError
+from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from .gitcmd import Result, run
 from .sanitize import clean
 from .timeutil import iso
@@ -202,7 +203,8 @@ class FrontendSessions:
         executor: str = EXECUTOR_CODEX,
         queue_remote: str | None = None,
         queue_remote_auth_token_env: str | None = None,
-    ) -> None:
+        create_only: bool = False,
+    ) -> str:
         thread_id = thread_id.strip()
         if not thread_id or len(thread_id) > 200 or "\n" in thread_id or "\r" in thread_id:
             raise SchemaError("前端 thread id 非法")
@@ -223,14 +225,8 @@ class FrontendSessions:
             # DSH 的会话 id 形如 session-<uuid>；远程 app-server 那套参数对它没有意义。
             queue_remote = None
             queue_remote_auth_token_env = None
-        stamp = iso()
-        with _connect(self.path) as conn:
-            conn.execute(
-                """
-                INSERT INTO sessions(
-                    task_id, thread_id, workspace, executor, queue_remote,
-                    queue_remote_auth_token_env, registered_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z") if create_only else iso()
+        conflict_clause = "ON CONFLICT(task_id) DO NOTHING" if create_only else """
                 ON CONFLICT(task_id) DO UPDATE SET
                     thread_id=excluded.thread_id,
                     workspace=excluded.workspace,
@@ -238,6 +234,15 @@ class FrontendSessions:
                     queue_remote=excluded.queue_remote,
                     queue_remote_auth_token_env=excluded.queue_remote_auth_token_env,
                     updated_at=excluded.updated_at
+        """
+        with _connect(self.path) as conn:
+            inserted = conn.execute(
+                f"""
+                INSERT INTO sessions(
+                    task_id, thread_id, workspace, executor, queue_remote,
+                    queue_remote_auth_token_env, registered_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                {conflict_clause}
                 """,
                 (
                     task_id,
@@ -250,6 +255,11 @@ class FrontendSessions:
                     stamp,
                 ),
             )
+            if create_only:
+                if not inserted.rowcount:
+                    raise ConflictError(f"任务已绑定前端会话: {task_id}", task_id=task_id)
+                # 候选 ID 还未推送成功，不应唤醒该 ID 的旧通知。
+                return stamp
             # 证据请求可能在会话补登记前到达并被跳过。登记成功后恢复这些
             # 未派发的证据请求；task.completed 的既有跳过策略保持不变。
             skipped = conn.execute(
@@ -270,6 +280,16 @@ class FrontendSessions:
                     "next_attempt_at=? WHERE event_id=? AND skipped_at IS NOT NULL",
                     (now, row["event_id"]),
                 )
+
+        return stamp
+
+    def rollback_registration(self, task_id: str, stamp: str) -> None:
+        """只回收本次新建且未被其他操作改动的绑定，不删除通知队列。"""
+        with _connect(self.path) as conn:
+            conn.execute(
+                "DELETE FROM sessions WHERE task_id=? AND registered_at=? AND updated_at=?",
+                (task_id, stamp, stamp),
+            )
 
     def session(self, task_id: str) -> sqlite3.Row | None:
         with _connect(self.path) as conn:
@@ -566,14 +586,16 @@ class FrontendDispatcher:
         thread_id: str,
         workspace: str | Path,
         executor: str = EXECUTOR_CODEX,
-    ) -> None:
-        self.sessions.register(
+        create_only: bool = False,
+    ) -> str:
+        return self.sessions.register(
             task_id,
             thread_id=thread_id,
             workspace=workspace,
             executor=executor,
             queue_remote=self.config.queue_remote,
             queue_remote_auth_token_env=self.config.queue_remote_auth_token_env,
+            create_only=create_only,
         )
 
     def enqueue(self, payload: dict) -> bool:

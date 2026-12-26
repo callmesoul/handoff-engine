@@ -15,8 +15,11 @@ import subprocess
 import threading
 import time
 import sys
-from urllib.parse import urlsplit
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
+from typing import Callable
+from urllib.parse import urlsplit
 
 from . import acceptance_report, doctor, draft_preflight, executil, ids, notification, schema, state
 from . import secrets as _secret_files
@@ -213,19 +216,23 @@ def head_sha(repo_path: str | Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _copy_repo_file(src: Path, dest: Path) -> None:
-    """复制文件进交接仓。文本文件统一转 LF 再落盘。
+def _repo_file_bytes(src: Path) -> bytes:
+    """读入要存进交接仓的内容。文本文件统一转 LF。
 
     交接仓 .gitattributes 对 *.md/*.json/*.yaml 强制 eol=lf；若按原始字节复制，
     CRLF 文件记录的 sha256 在 git 提交规范化后会与仓库实际文件不一致。"""
-    dest.parent.mkdir(parents=True, exist_ok=True)
     data = src.read_bytes()
     if b"\x00" not in data:
         try:
             data = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
         except UnicodeDecodeError:
             pass
-    dest.write_bytes(data)
+    return data
+
+
+def _copy_repo_file(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(_repo_file_bytes(src))
 
 
 def cmd_create(args, config: Config) -> dict:
@@ -252,9 +259,9 @@ def cmd_create(args, config: Config) -> dict:
     with open(draft_path, "r", encoding="utf-8") as fh:
         draft = json.load(fh)
 
-    task_id = draft.get("id") or ids.task_id()
-    if not task_id.startswith("ho-"):
-        raise SchemaError(f"任务 id 必须以 ho- 开头: {task_id}")
+    explicit_id = draft.get("id")
+    if explicit_id and not ids.is_task_id(explicit_id):
+        raise SchemaError(f"任务 ID 格式非法: {explicit_id!r}")
 
     # 先把本地输入一次查完，别让人改一处跑一次
     problems: list[str] = []
@@ -285,8 +292,14 @@ def cmd_create(args, config: Config) -> dict:
         if not source_dir.is_dir():
             problems.append(f"--source-path 不是目录: {source_dir}")
 
+    if len({src.name for src in attachment_srcs}) != len(attachment_srcs):
+        problems.append("附件文件名重复，请重命名后再创建")
+
     if problems:
         raise SchemaError(f"创建前的输入检查未通过（{len(problems)} 处）", errors=problems)
+
+    if not Path(workspace).expanduser().is_dir():
+        raise SchemaError(f"前端工作区不存在: {workspace}")
 
     # 显式 flag > 从 --source-path 自动识别 > 草稿
     if args.target:
@@ -326,7 +339,6 @@ def cmd_create(args, config: Config) -> dict:
         out_of_scope=draft_scope.get("out_of_scope") or [],
     )
 
-    draft["id"] = task_id
     draft.setdefault("repro", None)
     draft["acceptance"] = acceptance_report.for_new_task(draft.get("acceptance"), draft["source"], target)
     # 证据场景的 expected 必须是实测值能等值比对的标量；叙述句在这里就拦下，
@@ -341,81 +353,98 @@ def cmd_create(args, config: Config) -> dict:
             "发单预检未通过：可脚本化场景被误配为人工证据门禁（详见 errors）",
             errors=preflight_errors,
         )
-    # 草稿里的 contracts/<id>/ 是占位（含 openapi_diff 的 expected_path），落库前换真实路径
-    resolve_id_placeholders(task_id, draft)
+    contract_bytes = _repo_file_bytes(contract_src) if contract_src is not None else None
+    attachments = [(src.name, _repo_file_bytes(src)) for src in attachment_srcs]
 
-    # 密钥是硬前置：使用与 verifier 相同的 resolver 检查本机，再向后端 listener
-    # 发起有签名响应的一次性 challenge。失败时尚未复制附件、登记会话或写任务。
-    required_secrets = _secret_files.collect_requirements(draft, config)
-    if required_secrets:
-        draft["required_secrets"] = required_secrets
-    else:
-        draft.pop("required_secrets", None)
-    # 先拒绝所有无需文件系统即可发现的结构错误，再访问远端 presence/proof。
-    schema.validate_task(new_task(draft))
-    # 前端可选：把本机密钥值经已签名通道加密推给后端，让后端自动写入本机文件。
-    # 只在显式打开 secrets.provision_push 时进行；失败时任务尚未写入。
+    def describe(candidate: str, *, preflight: bool) -> tuple[dict, dict[Path, bytes]]:
+        # 保留未展开的模板：每次换号都从原始 <id> 生成路径和摘要。
+        body = copy.deepcopy(draft)
+        body["id"] = candidate
+        resolve_id_placeholders(candidate, body)
+        materials: dict[Path, bytes] = {}
+        if contract_src is not None and contract_bytes is not None:
+            dest = store.contract_dir(candidate) / contract_src.name
+            materials[dest] = contract_bytes
+            body["contract"] = {
+                "kind": args.contract_kind,
+                "path": dest.relative_to(root).as_posix(),
+                "sha256": sha256(contract_bytes).hexdigest(),
+            }
+        elif (contract := body.get("contract")) and contract.get("path") and not contract.get("sha256"):
+            if preflight:
+                contract["sha256"] = "0" * 64  # 先校验形状，实际摘要在同步后读取
+            elif (path := root / contract["path"]).is_file():
+                contract["sha256"] = schema.sha256_file(path)
+        if attachments:
+            repro = body.get("repro") or {"error": "", "logs": "", "attachments": []}
+            for name, data in attachments:
+                dest = store.artifact_dir(candidate) / name
+                materials[dest] = data
+                repro.setdefault("attachments", []).append({
+                    "kind": "store_path", "ref": dest.relative_to(root).as_posix(),
+                    "sha256": sha256(data).hexdigest(), "repo": None,
+                    "commit_sha": None, "path": None,
+                })
+            body["repro"] = repro
+        required = _secret_files.collect_requirements(body, config)
+        if required:
+            body["required_secrets"] = required
+        else:
+            body.pop("required_secrets", None)
+        return new_task(body), materials
+
+    task_id = explicit_id or store.new_task_id()
+    task, _ = describe(task_id, preflight=True)
+    schema.validate_task(task)
+    local_errors = schema.semantic_errors(task, config, check_files=False)
+    if local_errors:
+        raise SchemaError("创建前的任务校验未通过", errors=local_errors)
+
     secret_provision = {"status": "disabled"}
-    if required_secrets and (getattr(args, "provision_secrets", False) or getattr(config.secrets, "provision_push", False)):
-        secret_provision = notification.provision_secrets(
-            root, config.notifications, required_secrets, task_id=task_id
-        )
-    secret_preflight = notification.preflight_secrets(
-        root, config.notifications, required_secrets, task_id=task_id
-    )
+    secret_preflight = {"status": "not_required", "checked": []}
 
-    # 契约附件：复制进交接仓，记录相对路径与摘要
-    if contract_src is not None:
-        src = contract_src
-        dest_dir = store.contract_dir(task_id)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / src.name
-        _copy_repo_file(src, dest)
-        draft["contract"] = {
-            "kind": args.contract_kind,
-            "path": str(dest.relative_to(root)).replace(os.sep, "/"),
-            "sha256": schema.sha256_file(dest),
-        }
-    elif draft.get("contract"):
-        contract = draft["contract"]
-        if contract.get("path") and (root / contract["path"]).is_file() and not contract.get("sha256"):
-            contract["sha256"] = schema.sha256_file(root / contract["path"])
+    def prepare_create(prepared: dict, undo: ExitStack) -> list[Path]:
+        # 此回调在 store 锁中且撞号检查之后运行；仅写本次提交会暂存的文件。
+        described, materials = describe(prepared["id"], preflight=False)
+        described["created_at"] = prepared["created_at"]
+        described["updated_at"] = prepared["updated_at"]
+        prepared.update(described)
+        schema.validate_task(prepared)
+        for path, data in materials.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("xb") as stream:
+                    undo.callback(path.unlink, missing_ok=True)
+                    stream.write(data)
+            except FileExistsError as exc:
+                raise ConflictError(f"创建任务不会覆盖已有文件: {path.relative_to(root)}") from exc
+        return list(materials)
 
-    if attachment_srcs:
-        repro = draft.get("repro") or {"error": "", "logs": "", "attachments": []}
-        for src in attachment_srcs:
-            dest_dir = store.artifact_dir(task_id)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / src.name
-            _copy_repo_file(src, dest)
-            repro.setdefault("attachments", []).append(
-                {
-                    "kind": "store_path",
-                    "ref": str(dest.relative_to(root)).replace(os.sep, "/"),
-                    "sha256": schema.sha256_file(dest),
-                    "repo": None,
-                    "commit_sha": None,
-                    "path": None,
-                }
-            )
-        draft["repro"] = repro
-
-    task = new_task(draft)
     dispatcher = FrontendDispatcher(root, config.notifications, codex_binary=config.codex.binary)
 
-    def register_frontend_session(created_task: dict) -> None:
-        dispatcher.register(
-            created_task["id"],
-            thread_id=thread_id,
-            workspace=workspace,
-            executor=executor,
+    def before_write(prepared: dict) -> Callable[[], None]:
+        nonlocal secret_preflight, secret_provision
+        candidate = prepared["id"]
+        required = prepared.get("required_secrets", [])
+        if required and (getattr(args, "provision_secrets", False) or config.secrets.provision_push):
+            secret_provision = notification.provision_secrets(
+                root, config.notifications, required, task_id=candidate
+            )
+        secret_preflight = notification.preflight_secrets(
+            root, config.notifications, required, task_id=candidate
         )
+        stamp = dispatcher.register(
+            candidate, thread_id=thread_id, workspace=workspace,
+            executor=executor, create_only=True,
+        )
+        return lambda: dispatcher.sessions.rollback_registration(candidate, stamp)
 
-    # 会话登记是任务创建的硬前置条件。登记失败时 store 还没有写任务快照、事件或 commit。
     created = store.create(
         task,
         summary=f"创建任务：{task['title']}",
-        before_write=register_frontend_session,
+        prepare=prepare_create,
+        before_write=before_write,
+        regenerate_id=None if explicit_id else store.new_task_id,
     )
     session_result = {
         "status": "registered",

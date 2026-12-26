@@ -1,6 +1,6 @@
-"""ULID：48 位毫秒时间戳 + 80 位随机数，Crockford Base32，字典序即时间序。
+"""事件 ID 使用 ULID；任务 ID 使用可读 UTC 日期 + 40 位随机段。
 
-任务 ID 与事件 ID 都用它。不做目录序号扫描，避免多写者撞号。
+两者的随机段都用 Crockford Base32 编码。不做目录序号扫描，避免多写者撞号。
 """
 
 from __future__ import annotations
@@ -14,10 +14,13 @@ _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _DECODE = {c: i for i, c in enumerate(_ALPHABET)}
 _ENCODE_TIME_LEN = 10
 _ENCODE_RANDOM_LEN = 16
+_TASK_ID_RANDOM_BYTES = 5
+_TASK_ID_RANDOM_LEN = 8
 _lock = threading.Lock()
 _last_ms = -1
 _last_random = 0
-_TASK_ID_RE = re.compile(r"^ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{26}$")
+# 短格式用于新任务；26 位随机段仅用于兼容存量任务。
+_TASK_ID_RE = re.compile(r"^ho-[0-9]{8}-(?:[0-9A-HJKMNP-TV-Z]{8}|[0-9A-HJKMNP-TV-Z]{26})$")
 
 
 def _encode(value: int, length: int) -> str:
@@ -61,12 +64,13 @@ def ulid_time(value: str) -> int:
 
 
 def task_id(when_ms: int | None = None) -> str:
-    """ho-YYYYMMDD-<ULID>。日期段只用于可读性，唯一性由 ULID 保证。"""
+    """ho-YYYYMMDD-<8 位随机段>。日期为 UTC，只用于可读性；唯一性由 40 位随机段保证。"""
     ms = int(time.time() * 1000) if when_ms is None else int(when_ms)
     day = time.strftime("%Y%m%d", time.gmtime(ms / 1000))
-    return f"ho-{day}-{ulid(ms)}"
+    random_value = int.from_bytes(os.urandom(_TASK_ID_RANDOM_BYTES), "big")
+    return f"ho-{day}-{_encode(random_value, _TASK_ID_RANDOM_LEN)}"
 
 
 def is_task_id(value: str) -> bool:
-    """任务 ID 必须是固定格式，避免用户输入被当成文件路径。"""
+    """校验新旧任务 ID 格式，避免用户输入被当成文件路径。"""
     return isinstance(value, str) and _TASK_ID_RE.fullmatch(value) is not None

@@ -510,3 +510,149 @@ def test_resolve_id_placeholders_normalizes_bare_openapi_url():
     before = repr(task)
     resolve_id_placeholders(task_id, task)
     assert repr(task) == before
+
+def test_create_auto_id_retries_after_short_id_collision(tmp_path, monkeypatch):
+    work, _config, api, clone_a, _clone_b = build(tmp_path)
+    store = TaskStore(work, Config.load(work))
+    existing_id = "ho-20261226-00000001"
+    fresh_id = "ho-20261226-00000002"
+    store.create(
+        make_task(existing_id, base_sha=git(api, "rev-parse", "dev"), source_repo="org/web-a", requirement="已有任务")
+    )
+
+    task = make_task("placeholder", base_sha=git(api, "rev-parse", "dev"), source_repo="org/web-a")
+    task.pop("id")
+    draft = tmp_path / "draft-auto-id.json"
+    write_draft(draft, task)
+    candidates = iter([existing_id, fresh_id])
+    calls = []
+
+    def fake_task_id():
+        value = next(candidates)
+        calls.append(value)
+        return value
+
+    monkeypatch.setattr(ids, "task_id", fake_task_id)
+    code = cli_main(["--root", str(work), "--json", "create", "--from-file", str(draft), "--source-path", str(clone_a)])
+
+    assert code == 0
+    assert calls == [existing_id, fresh_id]
+    saved = TaskStore(work, Config.load(work)).get(fresh_id)
+    assert saved["id"] == fresh_id
+    assert len(fresh_id) == 20
+    assert saved["requirement"] == task["requirement"]
+    assert store.peek(existing_id)["requirement"] == "已有任务"
+    assert schema.errors_for("task", saved) == []
+
+
+def test_create_auto_id_retries_remote_collision_before_writing(tmp_path, monkeypatch):
+    work, config, api, clone_a, _clone_b = build(tmp_path)
+    other = tmp_path / "other-handoff"
+    git(tmp_path, "clone", str(tmp_path / "handoff-remote.git"), str(other))
+    existing_id = "ho-20261226-00000003"
+    fresh_id = "ho-20261226-00000004"
+    TaskStore(other, config).create(
+        make_task(existing_id, base_sha=git(api, "rev-parse", "dev"), source_repo="org/web-a", requirement="远端已有任务")
+    )
+    store = TaskStore(work, config)
+    assert not store.task_path(existing_id).exists()  # 本地产出 ID 时还没看到远端这笔提交
+
+    task = make_task("placeholder", base_sha=git(api, "rev-parse", "dev"), source_repo="org/web-a")
+    task.pop("id")
+    draft = tmp_path / "draft-remote-auto-id.json"
+    write_draft(draft, task)
+    candidates = iter([existing_id, fresh_id])
+    calls = []
+
+    def fake_task_id():
+        value = next(candidates)
+        calls.append(value)
+        return value
+
+    monkeypatch.setattr(ids, "task_id", fake_task_id)
+    code = cli_main(["--root", str(work), "--json", "create", "--from-file", str(draft), "--source-path", str(clone_a)])
+
+    assert code == 0
+    assert calls == [existing_id, fresh_id]
+    assert store.get(fresh_id)["id"] == fresh_id
+    assert store.get(existing_id)["requirement"] == "远端已有任务"
+
+
+@pytest.mark.parametrize("collision_at_push", [False, True])
+def test_create_retries_with_assets_and_session_bound_to_final_id(
+    tmp_path, monkeypatch, capsys, collision_at_push
+):
+    work, config, api, clone_a, _ = build(tmp_path)
+    bare = tmp_path / "handoff-remote.git"
+    peer_path = tmp_path / "peer"
+    git(tmp_path, "clone", str(bare), str(peer_path))
+    peer = TaskStore(peer_path, config)
+    sha = git(api, "rev-parse", "dev")
+    taken, fresh = "ho-20261226-00000001", "ho-20261226-00000002"
+    task = make_task(taken, base_sha=sha, source_repo="org/web-a")
+    task.pop("id")
+    draft = tmp_path / "draft.json"
+    write_draft(draft, task)
+    attachment = tmp_path / "logs.txt"
+    attachment.write_bytes(b"local attachment\r\n")
+    contract = tmp_path / "api.yaml"
+    contract.write_text("openapi: 3.0.0\n", encoding="utf-8")
+    candidates = iter([taken, fresh])
+    monkeypatch.setattr(ids, "task_id", lambda: next(candidates))
+
+    def create_peer():
+        peer.create(make_task(taken, base_sha=sha, source_repo="org/web-a", requirement="peer task"))
+
+    if collision_at_push:
+        original_commit = TaskStore._commit
+
+        def commit_then_peer_pushes(self, message, **kwargs):
+            commit = original_commit(self, message, **kwargs)
+            if self.root == work and f"({taken})" in message:
+                create_peer()
+            return commit
+
+        monkeypatch.setattr(TaskStore, "_commit", commit_then_peer_pushes)
+    else:
+        create_peer()  # 另一 clone 提交，当前 clone 尚未同步
+
+    code = cli_main([
+        "--root", str(work), "--json", "create", "--from-file", str(draft),
+        "--source-path", str(clone_a), "--attachment", str(attachment), "--contract", str(contract),
+    ])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["id"] == fresh
+    saved = peer.get(fresh)
+    assert saved["contract"]["path"] == f"contracts/{fresh}/api.yaml"
+    assert saved["repro"]["attachments"][0]["ref"] == f"artifacts/{fresh}/logs.txt"
+    assert (peer_path / f"artifacts/{fresh}/logs.txt").read_bytes() == b"local attachment\n"
+    assert peer.get(taken)["requirement"] == "peer task"
+    for root in (work, peer_path):
+        assert not (root / f"contracts/{taken}/api.yaml").exists()
+        assert not (root / f"artifacts/{taken}/logs.txt").exists()
+    sessions = FrontendSessions(config.notifications.session_path(work))
+    assert sessions.session(taken) is None
+    assert sessions.session(fresh)["thread_id"] == "frontend-origin-thread"
+
+
+def test_invalid_create_does_not_push_pending_commits(tmp_path, capsys):
+    work, config, api, clone_a, _ = build(tmp_path)
+    bare = tmp_path / "handoff-remote.git"
+    task = make_task(ids.task_id(), base_sha=git(api, "rev-parse", "dev"), source_repo="org/web-a")
+    before = git(bare, "rev-parse", "main")
+    TaskStore(work, config, push=False).create(task)
+    assert git(work, "rev-parse", "HEAD") != before
+    task.pop("id")
+    draft = tmp_path / "draft.json"
+    for invalid, expected in [
+        (["--attachment", str(tmp_path / "missing.txt")], "附件不存在"),
+        ([], "创建前的任务校验未通过"),
+    ]:
+        write_draft(draft, {**task, **({"target": {**task["target"], "base_ref": "invalid"}} if not invalid else {})})
+        code = cli_main([
+            "--root", str(work), "--json", "create", "--from-file", str(draft),
+            "--source-path", str(clone_a), *invalid,
+        ])
+        assert code != 0
+        assert expected in capsys.readouterr().out
+        assert git(bare, "rev-parse", "main") == before

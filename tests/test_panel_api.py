@@ -2635,3 +2635,36 @@ def test_auto_advance_sweep_uses_advance_and_records_history(env):
     # fixture 里只有一个 open 任务：本轮不应有任何可推进对象，也不该留下报错记录
     assert fired == []
     assert all(record.get("error") is None for record in service._sweep_history)
+
+
+def test_create_task_from_panel_retries_after_short_id_collision(env, monkeypatch):
+    existing_id = env.task["id"]
+    fresh_id = "ho-20261226-0000000A"
+    assert re.fullmatch(r"ho-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{8}", existing_id)
+    candidates = iter([existing_id, fresh_id])
+    calls = []
+
+    def fake_task_id():
+        value = next(candidates)
+        calls.append(value)
+        return value
+
+    monkeypatch.setattr(ids, "task_id", fake_task_id)
+    status, body = _post(
+        f"{env.base_url}/api/tasks",
+        {
+            "title": "新增健康检查",
+            "repo": "org/api",
+            "base_ref": "dev",
+            "requirement": "新增 /healthz 返回 200",
+        },
+    )
+
+    assert status == 200, body
+    assert body["id"] == fresh_id
+    assert calls == [existing_id, fresh_id]
+    created = env.store.peek(fresh_id)
+    assert created["status"] == "open"
+    assert created["requirement"] == "新增 /healthz 返回 200"
+    assert env.store.peek(existing_id)["title"] == env.task["title"]
+    assert len(list(env.store.event_dir(fresh_id).glob("*.json"))) == 1
