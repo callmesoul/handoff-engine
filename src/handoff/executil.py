@@ -75,6 +75,57 @@ def _nearby_versioned_candidates(path: Path) -> list[Path]:
     return found
 
 
+def _windows_git_from_registry(name: str) -> list[Path]:
+    """Git for Windows 安装器会把安装路径写进注册表（HKLM 全局装 / HKCU 用户装）。
+
+    PATH 被清空或污染的环境里，硬编码的 C:\\Program Files 兜底不够用——git 可能
+    装在任意盘符（本机就在 D:\\Program Files\\Git）。注册表是官方安装器的权威记录，
+    查不到时再退回硬编码路径。git 取 cmd/ 下的规范入口；bash、ssh 等随附工具
+    在 bin/ 与 usr/bin/ 下。
+    """
+    out: list[Path] = []
+    try:
+        import winreg
+    except ImportError:  # 非 Windows 平台
+        return out
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\GitForWindows") as key:
+                install, _type = winreg.QueryValueEx(key, "InstallPath")
+        except OSError:
+            continue
+        base = Path(install)
+        if name == "git":
+            subdirs = ("cmd", "bin", os.path.join("mingw64", "bin"))
+        else:
+            subdirs = ("bin", os.path.join("usr", "bin"), os.path.join("mingw64", "bin"))
+        out.extend(base / sub / f"{name}.exe" for sub in subdirs)
+    return out
+
+
+def resolve_git_bundled(name: str) -> str | None:
+    """优先找 Git for Windows 自带工具（bash、ssh…），避免 WSL 的同名程序抢占。
+
+    Windows 的 PATH 里 bash 往往是 System32 的 WSL 启动器，路径语义完全不同；
+    repo_scripts 要的永远是 Git Bash。先查注册表安装路径与硬编码 Git 目录，
+    都没有再退回 PATH。非 Windows 一律走 PATH。
+    """
+    if not sys.platform.startswith("win"):
+        return shutil.which(name)
+    hardcoded = [
+        Path(r"C:\Program Files\Git\bin") / f"{name}.exe",
+        Path(r"C:\Program Files\Git\usr\bin") / f"{name}.exe",
+        Path(r"C:\Program Files\Git\mingw64\bin") / f"{name}.exe",
+    ]
+    for candidate in [*_windows_git_from_registry(name), *hardcoded]:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return shutil.which(name)
+
+
 def _candidates(name: str) -> list[Path]:
     out: list[Path] = []
     for directory in _EXTRA_DIRS:
@@ -82,6 +133,7 @@ def _candidates(name: str) -> list[Path]:
         for suffix in ("", ".exe"):
             out.append(base / f"{name}{suffix}")
     if sys.platform.startswith("win"):
+        out.extend(_windows_git_from_registry(name))
         out.extend(
             [
                 Path(r"C:\Program Files\Git\cmd") / f"{name}.exe",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 from dataclasses import replace
 
@@ -54,9 +55,24 @@ def completed():
     )
 
 
+def fake_codex(tmp_path, monkeypatch) -> str:
+    """平台中立的假 codex 可执行文件（必须真实存在）。
+
+    executil.resolve 只在 HANDOFF_CODEX 指向真实存在的文件时才采纳 override；
+    字面量 /bin/true 在 Windows 不存在，会静默回退解析到机器上的真 codex.exe，
+    让测试拉起真实 CLI。
+    """
+    path = tmp_path / ("codex-fake.exe" if sys.platform.startswith("win") else "codex-fake")
+    path.write_bytes(b"")
+    if not sys.platform.startswith("win"):
+        path.chmod(0o755)
+    monkeypatch.setenv("HANDOFF_CODEX", str(path))
+    return str(path)
+
+
 def test_completion_round_trip_queues_original_thread_once(tmp_path, monkeypatch):
     monkeypatch.setenv("HANDOFF_FRONTEND_SESSION_SECRET", SECRET)
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    codex = fake_codex(tmp_path, monkeypatch)
     calls = []
 
     def runner(argv, **kwargs):
@@ -101,7 +117,7 @@ def test_completion_round_trip_queues_original_thread_once(tmp_path, monkeypatch
         assert history["records"][0]["dispatched_at"] is not None
 
         argv, kwargs = calls[0]
-        assert argv[:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+        assert argv[:4] == [codex, "queue", "--thread", "thread-original"]
         assert "--model" not in argv
         assert "handoffctl show" in argv[5]
         assert TASK_ID in argv[5]
@@ -176,7 +192,7 @@ def test_completion_without_session_is_marked_skipped_once(tmp_path, monkeypatch
 
 def test_evidence_request_recovers_after_session_registration(tmp_path, monkeypatch):
     """证据请求先被暂存跳过，补登记原会话后仍可派发，且不重复入队。"""
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    codex = fake_codex(tmp_path, monkeypatch)
     calls = []
 
     def runner(argv, **kwargs):
@@ -213,7 +229,7 @@ def test_evidence_request_recovers_after_session_registration(tmp_path, monkeypa
     second = dispatcher.send_due()
     assert second == {"sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
     assert len(calls) == 1
-    assert calls[0][:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+    assert calls[0][:4] == [codex, "queue", "--thread", "thread-original"]
 
     # 重复登记不会把已派发的请求重新放回队列。
     dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
@@ -223,9 +239,14 @@ def test_evidence_request_recovers_after_session_registration(tmp_path, monkeypa
 
 def test_stale_skip_cannot_overtake_session_registration(tmp_path, monkeypatch):
     """模拟 send_due 已读到任务无会话、但 register 先提交的交错。"""
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    fake_codex(tmp_path, monkeypatch)
     cfg = config(tmp_path)
-    dispatcher = FrontendDispatcher(tmp_path, cfg, codex_env_resolver=dict)
+    dispatcher = FrontendDispatcher(
+        tmp_path,
+        cfg,
+        runner=lambda argv, **kwargs: Result(argv, 0, "", ""),
+        codex_env_resolver=dict,
+    )
     request = evidence_requested()
     dispatcher.enqueue(request)
     [due] = dispatcher.sessions.due()
@@ -422,7 +443,7 @@ def evidence_requested():
 
 def test_evidence_request_round_trip_routes_once_to_same_thread_with_safe_prompt(tmp_path, monkeypatch):
     monkeypatch.setenv("HANDOFF_FRONTEND_SESSION_SECRET", SECRET)
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    codex = fake_codex(tmp_path, monkeypatch)
     calls = []
 
     def runner(argv, **kwargs):
@@ -456,7 +477,7 @@ def test_evidence_request_round_trip_routes_once_to_same_thread_with_safe_prompt
         assert record["scenario_ids"] == ["checkout.cancel", "checkout.open"]
 
         argv, kwargs = calls[0]
-        assert argv[:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+        assert argv[:4] == [codex, "queue", "--thread", "thread-original"]
         prompt = argv[argv.index("--message") + 1]
         assert kwargs["cwd"] == str(tmp_path)
         assert f"handoffctl show {TASK_ID} --json" in prompt

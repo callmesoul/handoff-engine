@@ -398,12 +398,15 @@ def test_sync_once_maps_fetch_failure_to_store_sync_error(tmp_path, monkeypatch)
 
     import handoff.store as store_module
 
+    original_git = store_module.git  # monkeypatch 前先留真身：替身的 pass-through 若
+    # 再调 store_module.git 会撞上已被替换的自己，无限递归。
+
     def failing_git(root, *args, **kwargs):
         if args[:2] == ("fetch", "--prune"):
             from handoff.gitcmd import Result
 
             return Result(argv=["git", *args], returncode=128, stdout="", stderr="ssh: connect failed")
-        return store_module.git(root, *args, **kwargs)
+        return original_git(root, *args, **kwargs)
 
     monkeypatch.setattr(store_module, "git", failing_git)
     with pytest.raises(StoreSyncError):

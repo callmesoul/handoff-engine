@@ -36,6 +36,9 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """浏览器刷新/切页会掐断在途轮询，这类断连是常态，不该刷一大片栈。"""
 
     daemon_threads = True
+    # socketserver 默认 backlog=5：负载高时已完成握手但来不及 accept 的连接会被
+    # Windows 内核直接 RST，客户端表现为 10053 连接中断。加大监听队列兜底。
+    request_queue_size = 128
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001
         exc = sys.exc_info()[1]

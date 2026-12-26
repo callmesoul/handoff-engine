@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from .config import Config, SuiteSpec
+from . import executil
 from . import secrets as secret_files
 from .errors import ExecutionError, SchemaError, TransportError
 from .gitcmd import run
@@ -525,7 +526,13 @@ def _display_url(text: str, base_url: str) -> str:
 def _interpreter_for(path: Path) -> list[str]:
     suffix = path.suffix.lower()
     if suffix == ".sh":
-        return ["bash"]
+        bash = executil.resolve_git_bundled("bash")
+        if bash is None:
+            raise ExecutionError(
+                "找不到 bash：运行 .sh 检查脚本需要 Git Bash（Windows 上随 Git for Windows 附带）"
+                "或 PATH 里的 bash"
+            )
+        return [bash]
     if suffix == ".py":
         return [sys.executable or "python3"]
     if suffix in (".js", ".mjs", ".cjs"):

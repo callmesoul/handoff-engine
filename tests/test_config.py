@@ -44,7 +44,10 @@ def test_local_yaml_overrides_machine_paths(tmp_path):
     assert config.env("dev").url == "http://127.0.0.1:9999"
     assert config.codex.binary == "/opt/codex/bin/codex"
     assert config.codex.timeout_seconds == 120
-    assert config.repo("org/api").cache_path(work).as_posix() == "/tmp/cache/api"
+    # 比较路径分量而不是整体或 as_posix()：Windows 会把 "/tmp/cache/api"
+    # 锚定到 work 所在盘符（"C:/tmp/cache/api"），字面量 Path 则没有盘符。
+    # 断言语义 = 「原样透传用户配置的路径」，按分量比即可跨平台且不放过错路径。
+    assert config.repo("org/api").cache_path(work).parts[-3:] == Path("/tmp/cache/api").parts[-3:]
 
 
 def test_local_yaml_rejects_typos(tmp_path):

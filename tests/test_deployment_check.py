@@ -159,7 +159,9 @@ def _live_backend(tmp_path, monkeypatch):
     host, port = server.start()
     object.__setattr__(frontend_config.notifications, "url", f"http://{host}:{port}{notification.WAKE_PATH}")
     object.__setattr__(frontend_config.notifications, "secret_env", SECRET_ENV)
-    object.__setattr__(frontend_config.notifications, "deployment_check_timeout_seconds", 2)
+    # 并行跑全套件时机器可能被占满，2 秒会让「等后端证明」的来回偶然超时；
+    # 本测试考察的是拒绝/正面证明逻辑而非超时行为，放宽到默认 30 秒。
+    object.__setattr__(frontend_config.notifications, "deployment_check_timeout_seconds", 30)
     live_sha = [deployed]
     probes = []
 

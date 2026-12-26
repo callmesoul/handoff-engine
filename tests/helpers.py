@@ -68,6 +68,20 @@ def make_store_repo(tmp_path: Path, name: str = "handoff") -> tuple[Path, Path]:
     # 提交，随后每次 sync 都因为「锁文件被改动」报工作区脏，测试就会撞上现实中
     # 不存在的故障。
     (work / ".gitignore").write_text(".handoff-run/\n", encoding="utf-8")
+    # 与真实交接仓一致的行尾规则：artifacts 按 LF 检出（工作区字节与创建时记录的
+    # sha256 一致），contracts 按字节存取。缺了这条，Windows（core.autocrlf=true）
+    # 检出的附件是 CRLF，和 LF blob 对不上。
+    (work / ".gitattributes").write_text(
+        "* text=auto\n"
+        "*.json text eol=lf\n"
+        "*.yaml text eol=lf\n"
+        "*.yml text eol=lf\n"
+        "*.md text eol=lf\n"
+        "\n"
+        "contracts/** -text\n"
+        "artifacts/** text=auto eol=lf\n",
+        encoding="utf-8",
+    )
     for rel in ("tasks/.gitkeep", "events/.gitkeep", "contracts/.gitkeep", "artifacts/.gitkeep"):
         path = work / rel
         path.parent.mkdir(parents=True, exist_ok=True)

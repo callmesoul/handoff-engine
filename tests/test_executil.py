@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -46,13 +47,15 @@ def test_missing_binary_message_is_actionable(monkeypatch):
     assert "HANDOFF_XYZ" in message
 
 
-def test_with_binary_dir_prepends(monkeypatch):
-    env = {"PATH": "/a:/b"}
-    executil.with_binary_dir(env, "/usr/bin/git")
-    assert env["PATH"].split(":")[0] == "/usr/bin"
+def test_with_binary_dir_prepends(tmp_path):
+    binary = tmp_path / ("git.exe" if os.name == "nt" else "git")
+    env = {"PATH": os.pathsep.join([str(tmp_path / "a"), str(tmp_path / "b")])}
+    directory = str(binary.resolve().parent)
+    executil.with_binary_dir(env, str(binary))
+    assert env["PATH"].split(os.pathsep)[0] == directory
     # 不重复插入
-    executil.with_binary_dir(env, "/usr/bin/git")
-    assert env["PATH"].split(":").count("/usr/bin") == 1
+    executil.with_binary_dir(env, str(binary))
+    assert env["PATH"].split(os.pathsep).count(directory) == 1
 
 
 def test_git_env_differs_on_windows():

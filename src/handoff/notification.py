@@ -515,9 +515,30 @@ def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+    # 先设 busy_timeout 再转 WAL：journal_mode 转换本身要拿写锁，16 个进程同时
+    # 首次打开（面板 + notifier + CLI 并发）时必须能排队等待。PRAGMA 会返回结果行，
+    # 游标不消费语句就不复位，会一直握着锁——Windows 上实测表现为 database is locked。
+    conn.execute("PRAGMA busy_timeout=30000").fetchall()
+    _enable_wal(conn)
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """尽力把日志模式切到 WAL；切换失败不致命，保持原模式照样能正确工作。
+
+    rollback-journal → WAL 的转换要求独占访问，而 SQLite 在这条路径上与他人
+    争用时直接抛 SQLITE_BUSY，根本不进 busy_timeout 重试（Windows 实测）。
+    因此这里自旋退避：赢家完成转换后，输家的下一次尝试看到已是 WAL，
+    PRAGMA 变成无锁读，必然成功。WAL 只是性能优化，下个进程还会再试。
+    """
+    for delay in (0.0, 0.05, 0.15, 0.3):
+        if delay:
+            time.sleep(delay)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchall()
+            return
+        except sqlite3.OperationalError:
+            continue
 
 
 class Outbox:
@@ -1077,6 +1098,14 @@ class Inbox:
         return str(row["reply_url"]) if row else None
 
 
+class _WakeThreadingHTTPServer(ThreadingHTTPServer):
+    """socketserver 默认 backlog=5，高负载下握手完成但未 accept 的连接会被
+    Windows 直接 RST（客户端报 10053），加大监听队列兜底。"""
+
+    daemon_threads = True
+    request_queue_size = 128
+
+
 @dataclass
 class WakeServer:
     root: Path
@@ -1213,7 +1242,7 @@ class WakeServer:
             def log_message(self, _format, *_args):
                 return
 
-        self._server = ThreadingHTTPServer((host, port), Handler)
+        self._server = _WakeThreadingHTTPServer((host, port), Handler)
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, name="handoff-wake-listener", daemon=True)
         self._thread.start()
