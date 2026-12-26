@@ -267,7 +267,15 @@ def semantic_errors(
     if status in ("delivered", "awaiting_merge") and not (result.get("branch") and result.get("head_sha")):
         # 直接目录模式：改动留在用户自己的项目里，没有分支；靠 worktree + notes 表达
         direct = bool(result.get("worktree") and result.get("notes"))
-        if not direct:
+        review_without_changes = (
+            status == "delivered" and task.get("conversation_origin")
+            and result.get("changed_paths") == [] and bool(result.get("notes"))
+            and not any(result.get(key) for key in (
+                "branch", "head_sha", "pr_url", "pr_number", "merge_sha", "worktree",
+            ))
+            and deployment.get("target_sha") is None
+        )
+        if not (direct or review_without_changes):
             errs.append(f"result: 状态 {status} 必须有 branch 与 head_sha")
     if status in ("merged", "deployed", "verifying", "verified", "frontend_accepted") and not result.get("merge_sha"):
         # 目录模式（无 PR）没有合并提交，目标对齐用 head_sha；

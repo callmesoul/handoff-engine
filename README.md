@@ -116,6 +116,26 @@ handoffctl --root "$HANDOFF_ROOT" admin index
 - [`doc/AUTO-UPDATE.md`](doc/AUTO-UPDATE.md)
 - [`doc/SCOPE-TEMPLATES-UPGRADE.md`](doc/SCOPE-TEMPLATES-UPGRADE.md)
 
+## 交付后继续协作
+
+前端在原任务详情的「协作对话」里可以继续追问，后端 Studio 会在**同一个 DSH 执行会话**用已有上下文作答（不调用工具）。成功或失败后的任务都能用。问答和处理状态保存在私有交接仓里，两个面板都能查看；启用原会话回推时，前端原会话也会收到带消息编号的提示。推送不影响已经保存的历史。
+
+```bash
+handoffctl conversation <task-id>
+handoffctl conversation <task-id> --message <message-id>
+handoffctl conversation <task-id> --from-file question.txt --request-id <stable-id>
+```
+
+CLI 发送需从已登记的原前端会话发起；发送不明确时请用同一个请求 ID、类型和正文重试。消息排队但未回复时，请在**拥有原会话**的后端启动 Studio。旧单没有索引时，可在 Studio 为对应执行轮次补登记此前的 DSH 会话；找不到原会话时不会换一个新的。这里只适用于 DSH 后端执行单，不会把 Codex 或 Zcode 的历史冒充为 DSH 会话。
+
+后端 DSH 若启用了 Session Auto Resume，须停用该插件，或把它的 `policy` 和 `unsettledPolicy` 均设为 `off`。否则 Studio 会拒绝这两类续聊，防止宿主重启时绕过本轮隔离。启用协作前请确认 Studio 的 `/health` 返回 `capabilities.question: true`；追加代码还需要 `capabilities.strictResume: true`。
+
+### 请求追加代码（默认关闭）
+
+前、后端有效配置都需包含 `panel.conversation_changes: true`（YAML 布尔值），并升级到支持隔离续聊的 Studio 宿主。前端可选「追加代码」，或给发送命令加 `--kind change`。后端须在原任务中明确审批；如原任务范围、验收或隔离条件不满足，应另开交接单。排到队首的追加请求在审批或退回前会挡住本任务后续消息。
+
+获批后仍在原 DSH 会话执行，但使用基于当前目标分支的新隔离工作树，形成独立交付单和待审 PR；原任务的状态、验收和交付不改写。不运行迁移、不操作真实业务数据、不自动合并、部署或验收；执行结果不确定时不会自动重跑。不要把密钥、凭据、私密日志或原始业务数据写入对话。
+
 ## 本地验证
 
 ```bash

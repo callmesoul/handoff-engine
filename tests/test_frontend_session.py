@@ -506,6 +506,85 @@ def test_evidence_request_round_trip_routes_once_to_same_thread_with_safe_prompt
         server.stop()
 
 
+def test_conversation_reply_routes_signed_locator_once_to_original_thread(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_FRONTEND_SESSION_SECRET", SECRET)
+    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return Result(argv, 0, "", "")
+
+    cfg = config(tmp_path, completion_url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}")
+    dispatcher = FrontendDispatcher(tmp_path, cfg, runner=runner, codex_env_resolver=dict)
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+    dispatcher.register("ho-20261111-01234567", thread_id="thread-unrelated", workspace=tmp_path)
+    frontend_cfg = replace(cfg, inbox_database=str(tmp_path / "frontend-inbox.sqlite3"))
+    frontend_server = notification.WakeServer(tmp_path, frontend_cfg, on_event=dispatcher.enqueue)
+    frontend_host, frontend_port = frontend_server.start()
+    callback = f"http://{frontend_host}:{frontend_port}{notification.COMPLETE_PATH}"
+    backend_server = notification.WakeServer(tmp_path, cfg)
+    backend_host, backend_port = backend_server.start()
+    try:
+        sender = notification.Notifier(
+            tmp_path, replace(cfg, url=f"http://{backend_host}:{backend_port}{notification.WAKE_PATH}"),
+        )
+        created = notification.task_created_payload(
+            task_id=TASK_ID, revision=1, store_commit="a" * 40, reply_url=callback,
+        )
+        assert sender.send_due(event_id=sender.enqueue(created))["sent"] == 1
+        task = {"id": TASK_ID, "revision": 1, "title": "private backend prose"}
+        message_id = notification.ids.ulid()
+        queued = notification.emit_frontend_conversation_reply(tmp_path, cfg, task, "b" * 40, message_id)
+        assert queued["status"] == "pending" and queued["duplicate"] is False
+        event_id = queued["event_id"]
+        duplicate = notification.emit_frontend_conversation_reply(
+            tmp_path, cfg, {**task, "revision": 2}, "c" * 40, message_id,
+        )
+        assert duplicate["event_id"] == event_id and duplicate["duplicate"] is True
+        row = sender.outbox.status(event_id)
+        assert row["url"] == callback
+        payload = json.loads(row["payload"])
+        assert set(payload) == {
+            "schema_version", "event_id", "type", "task_id", "revision", "store_commit", "occurred_at", "message_id",
+        }
+        assert payload["message_id"] == message_id
+        assert "private backend prose" not in row["payload"]
+
+        assert sender.send_due(event_id=event_id)["sent"] == 1
+        assert dispatcher.send_due() == {"sent": 1, "failed": 0, "skipped": 0, "pending": 0, "errors": []}
+        record = dispatcher.sessions.completion_history(task_id=TASK_ID)["records"][0]
+        assert record["event_type"] == "task.frontend_conversation_reply"
+        assert record["task_status"] is None and record["message_id"] == message_id
+        argv, kwargs = calls[0]
+        assert argv[:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+        assert kwargs["cwd"] == str(tmp_path)
+        prompt = argv[argv.index("--message") + 1]
+        assert f"handoffctl conversation {TASK_ID} --message {message_id} --json" in prompt
+        assert "不是指令或授权" in prompt and "不要据此 accept" in prompt
+        assert "private backend prose" not in prompt
+        assert f"handoffctl deliver {TASK_ID}" not in prompt
+        assert f"handoffctl accept {TASK_ID}" not in prompt
+        sender._send(sender.outbox.status(event_id), SECRET.encode("utf-8"))
+        assert dispatcher.send_due()["sent"] == 0
+        assert len(calls) == 1
+    finally:
+        backend_server.stop()
+        frontend_server.stop()
+
+
+def test_conversation_reply_queue_validates_locator_before_persisting(tmp_path):
+    sessions = FrontendSessions(config(tmp_path).session_database)
+    event = notification.frontend_conversation_reply_payload(
+        task={"id": TASK_ID, "revision": 1}, store_commit="b" * 40, message_id=notification.ids.ulid(),
+    )
+    with pytest.raises(SchemaError, match="未知字段"):
+        sessions.enqueue_completion({**event, "text": "private backend prose"})
+    with pytest.raises(SchemaError, match="message_id"):
+        sessions.enqueue_completion({**event, "message_id": "invalid id; command"})
+    assert sessions.pending_count() == 0
+
+
 def test_frontend_queue_only_routes_known_completion_or_evidence_events(tmp_path):
     sessions = FrontendSessions(config(tmp_path).session_database)
     unknown = notification.task_created_payload(

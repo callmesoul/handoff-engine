@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -22,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeVar
 
 from . import ids, schema, state
 from .config import Config
@@ -35,13 +34,14 @@ from .errors import (
     StoreSyncError,
     TaskNotFound,
 )
-from .gitcmd import git, git_out, push_rejected
+from .gitcmd import git, git_binary, git_out, push_rejected, run
 from .scope import resolve_scope
 from .sanitize import clean, redact_obj
 from .timeutil import iso, now, parse
 
 logger = logging.getLogger(__name__)
 _TASK_ID_MAX_ATTEMPTS = 16
+_TreeResult = TypeVar("_TreeResult")
 
 
 @dataclass(frozen=True)
@@ -275,6 +275,9 @@ class TaskStore:
 
     def lease_path(self, task_id: str) -> Path:
         return self.runtime_dir / "leases" / f"{task_id}.json"
+
+    def _conversation_path(self, task_id: str) -> str:
+        return f"conversations/{task_id}.json"
 
     # -- Git ---------------------------------------------------------------
     def has_remote(self) -> bool:
@@ -535,6 +538,90 @@ class TaskStore:
         if not res.ok:
             return []
         return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+    def _tree_paths(self, rev: str, *paths: str) -> list[str]:
+        listing = git(
+            self.root, "ls-tree", "-r", "-z", "--name-only", rev, "--",
+            *(f":(literal){path}" for path in paths), check=True,
+        )
+        return [path for path in listing.stdout.split("\0") if path]
+
+    def _build_tree_commit(self, base: str, changes: dict[str, str | None], message: str) -> str:
+        """Build a candidate without changing HEAD, the checkout or its real index."""
+        with tempfile.TemporaryDirectory(prefix="handoff-index-") as temp:
+            env = {"GIT_INDEX_FILE": str(Path(temp, "index"))}
+
+            def index_git(*args: str, input_text: str | None = None) -> str:
+                result = run([git_binary(), *args], cwd=self.root, env=env, input_text=input_text)
+                if not result.ok:
+                    raise GitError(
+                        f"git {args[0]} 失败", stderr=clean(result.stderr), returncode=result.returncode,
+                    )
+                return result.stdout.strip()
+
+            index_git("read-tree", base)
+            index_entries = []
+            for path, body in changes.items():
+                if body is None:
+                    index_entries.append(f"0 {'0' * len(base)}\t{path}\0")
+                else:
+                    blob = index_git("hash-object", "-w", "--stdin", input_text=body)
+                    index_entries.append(f"100644 {blob}\t{path}\0")
+            index_git("update-index", "-z", "--index-info", input_text="".join(index_entries))
+            return index_git("commit-tree", index_git("write-tree"), "-p", base, "-m", message)
+
+    def _tree_head(self) -> str:
+        remote = self.config.store.remote
+        ref = f"refs/remotes/{remote}/{self.branch}" if self.push_enabled and self.has_remote() else "HEAD"
+        return git_out(self.root, "rev-parse", "--verify", ref)
+
+    @_serialized
+    def _tree_transaction(
+        self,
+        prepare: Callable[[str], tuple[dict[str, str | None], _TreeResult, str]],
+    ) -> tuple[_TreeResult, str | None]:
+        """Publish a mutation prepared against one head of the fast-forward-only branch.
+
+        A losing candidate is never left on a checked-out branch for sync to
+        rebase. Retrying calls ``prepare`` again on the winner's Git tree, so
+        concurrent claims and deletions are decided again, not text-merged.
+        A process interrupted after a successful push can reread the remote.
+        """
+        use_remote = self.push_enabled and self.has_remote()
+        remote = self.config.store.remote
+        for _ in range(max(1, self.max_retries)):
+            self.sync()
+            base = self._tree_head()
+            changes, result, message = prepare(base)
+            if not changes:
+                return result, None
+            sha = self._build_tree_commit(base, changes, message)
+            if use_remote:
+                pushed = git(self.root, "push", "--porcelain", remote, f"{sha}:refs/heads/{self.branch}")
+                if not pushed.ok:
+                    output = pushed.stdout + pushed.stderr
+                    if any(mark in output for mark in ("(fetch first)", "(non-fast-forward)", "(failed to update ref)")):
+                        continue
+                    raise StoreSyncError(
+                        "git push 失败", stderr=clean(output), returncode=pushed.returncode,
+                    )
+                # The push is the commit point. Refresh a clean checkout without
+                # undoing or reporting failure for the already-published write.
+                try:
+                    if git_out(self.root, "rev-parse", "HEAD") == base and not git_out(
+                        self.root, "status", "--porcelain", "-uno",
+                    ):
+                        git(self.root, "reset", "--keep", sha, check=True)
+                except GitError as exc:
+                    logger.warning("交接仓已提交，更新工作区失败: %s", clean(exc.stderr or exc.message, 300))
+            else:
+                if git_out(self.root, "status", "--porcelain", "-uno"):
+                    raise GitError("工作区有未提交改动，拒绝更新本地交接仓事务")
+                if git_out(self.root, "rev-parse", "HEAD") != base:
+                    continue
+                git(self.root, "merge", "--ff-only", sha, check=True)
+            return result, sha
+        raise ConflictError(f"交接仓并发更新冲突，已重试 {self.max_retries} 次")
 
     def _event_twin(self, target: str, rel: str, local_event: dict) -> str | None:
         """同一任务的事件目录里,远端有没有表达同一事实的另一个 event_id。"""
@@ -807,48 +894,37 @@ class TaskStore:
         if invalid:
             raise SchemaError("任务 ID 格式非法", errors=invalid)
 
-        last_error: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                self.sync()
-                existing = {task["id"] for task in self.list_tasks(sync=False)}
-                targets = sorted(existing) if delete_all else requested
-                missing = [task_id for task_id in targets if task_id not in existing]
-                if missing:
-                    raise TaskNotFound(
-                        f"任务单不存在: {', '.join(missing)}",
-                        task_ids=missing,
+        def prepare(base: str) -> tuple[dict[str, str | None], list[str], str]:
+            tasks_prefix = self.tasks_dir.relative_to(self.root).as_posix()
+            existing = {
+                path.stem for name in self._tree_paths(base, tasks_prefix)
+                if (path := Path(name)).parent.as_posix() == tasks_prefix
+                and path.suffix == ".json" and ids.is_task_id(path.stem)
+            }
+            targets = sorted(existing) if delete_all else requested
+            missing = [task_id for task_id in targets if task_id not in existing]
+            if missing:
+                raise TaskNotFound(f"任务单不存在: {', '.join(missing)}", task_ids=missing)
+            paths = []
+            for task_id in targets:
+                paths.extend(
+                    path.relative_to(self.root).as_posix()
+                    for path in (
+                        self.task_path(task_id), self.event_dir(task_id),
+                        self.contract_dir(task_id), self.artifact_dir(task_id),
                     )
-
-                for task_id in targets:
-                    self.task_path(task_id).unlink()
-                    for path in (self.event_dir(task_id), self.contract_dir(task_id), self.artifact_dir(task_id)):
-                        if path.is_symlink():
-                            path.unlink()
-                        elif path.is_dir():
-                            shutil.rmtree(path)
-                    lease = self.lease_path(task_id)
-                    if lease.is_file() or lease.is_symlink():
-                        lease.unlink()
-
-                if not targets:
-                    return {"deleted": [], "count": 0, "store_commit": None}
-                message = (
-                    f"handoff: 删除全部 {len(targets)} 个任务"
-                    if delete_all
-                    else f"handoff: 删除 {len(targets)} 个任务"
                 )
-                sha = self._commit(message)
-                self._push()
-                return {"deleted": targets, "count": len(targets), "store_commit": sha}
-            except ConflictError as exc:
-                last_error = exc
-                if attempt >= self.max_retries:
-                    break
-        raise ConflictError(
-            f"删除任务时发生并发冲突，已重试 {self.max_retries} 次",
-            detail=str(last_error) if last_error else "",
-        )
+                paths.append(self._conversation_path(task_id))
+            removals = {path: None for path in self._tree_paths(base, *paths)} if paths else {}
+            message = f"handoff: 删除{'全部 ' if delete_all else ''}{len(targets)} 个任务"
+            return removals, targets, message
+
+        targets, sha = self._tree_transaction(prepare)
+        for task_id in targets:
+            lease = self.lease_path(task_id)
+            if lease.is_file() or lease.is_symlink():
+                lease.unlink()
+        return {"deleted": targets, "count": len(targets), "store_commit": sha}
 
     # -- 校验 --------------------------------------------------------------
     def _validate(self, task: dict) -> None:
@@ -1191,6 +1267,58 @@ class TaskStore:
             detail=str(last_error) if last_error else "",
         )
 
+    @_serialized
+    def _restart_write(
+        self, task_id: str, mutate: Callable[[dict], None], *, expected_revision: int,
+        event_type: str, summary: str, actor: Actor | None = None,
+        metadata: dict | None = None, links: dict | None = None,
+    ) -> dict:
+        """Race ordinary restarts against change approval on the same branch CAS."""
+        from .conversation import ConversationStore
+
+        conversations = ConversationStore(self)
+
+        def prepare(base: str):
+            task = conversations._task_at(task_id, base)
+            if task["revision"] != expected_revision:
+                raise ConflictError(
+                    f"{task_id}: revision 冲突（本地期望 {expected_revision}，仓库实际 {task['revision']}）",
+                    task_id=task_id, expected=expected_revision, actual=task["revision"],
+                )
+            if task.get("conversation_origin"):
+                raise LeaseError("会话变更派生的交付任务禁止重新执行", task_id=task_id)
+            conversations._guard_task_restart(task, base)
+            if not self.push_enabled and self.has_remote():
+                # No-push callers edit a local ref; honor reservations visible on
+                # the most recently fetched shared ref as well as local state.
+                remote_ref = f"refs/remotes/{self.config.store.remote}/{self.branch}"
+                remote_base = git_out(self.root, "rev-parse", "--verify", remote_ref)
+                if remote_base != base:
+                    conversations._guard_task_restart(task, remote_base)
+            old_status = task["status"]
+            mutate(task)
+            task["revision"] += 1
+            task["updated_at"] = iso()
+            self._validate(task)
+            changed = task["status"] != old_status
+            event = self._build_event(
+                task, event_type=event_type, actor=actor or self.actor, summary=summary,
+                from_status=old_status if changed else None, to_status=task["status"] if changed else None,
+                metadata=metadata, links=links,
+            )
+            task_path = self.task_path(task_id)
+            event_path = self.event_dir(task_id) / f"{event['event_id']}.json"
+            updates = {
+                path.relative_to(self.root).as_posix(): json.dumps(row, ensure_ascii=False, indent=2) + "\n"
+                for path, row in ((task_path, task), (event_path, event))
+            }
+            return updates, (task, changed), f"handoff({task_id}): {summary} (r{task['revision']})"
+
+        (task, changed), sha = self._tree_transaction(prepare)
+        if sha:
+            task["_commit"] = sha
+        return self._after_write(task, sha=sha, changed=changed)
+
     def _after_write(self, task: dict, *, sha: str | None, changed: bool) -> dict:
         """写入落盘之后统一收尾：终态通知。
 
@@ -1239,7 +1367,8 @@ class TaskStore:
             if mutate:
                 mutate(task)
 
-        return self._write(
+        writer = self._restart_write if to_status == "open" else self._write
+        return writer(
             task_id,
             apply,
             event_type=event_type,
@@ -1376,8 +1505,18 @@ class TaskStore:
         lease_seconds: int = 3600,
         actor: Actor | None = None,
         base_sha: str | None = None,
+        conversation_claim_id: str | None = None,
     ) -> dict:
         task = self.get(task_id)
+        if task.get("conversation_origin") or conversation_claim_id is not None:
+            if not task.get("conversation_origin") or conversation_claim_id is None:
+                raise LeaseError("变更交付任务只能由原会话授权认领", task_id=task_id)
+            from .conversation import ConversationStore
+
+            return ConversationStore(self).claim_delivery_task(
+                task_id, worker_id=worker_id, claim_id=conversation_claim_id,
+                base_sha=base_sha, lease_seconds=lease_seconds, actor=actor,
+            )
         if task["claim"] and not self._lease_expired(task):
             raise LeaseError(
                 f"{task_id}: 已被 {task['claim']['worker_id']} 持有，租约未过期",
@@ -1431,7 +1570,8 @@ class TaskStore:
             metadata["scope_refreshed_removed"] = clean(", ".join(removed), 1500)
             summary += f"；scope 按模板刷新（+{len(added)}/-{len(removed)} 条 glob）"
 
-        return self._write(
+        writer = self._restart_write if task["status"] == "failed" else self._write
+        return writer(
             task_id,
             apply,
             event_type="claim.acquired",

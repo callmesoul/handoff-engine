@@ -2,6 +2,7 @@
 
 通知只携带任务定位信息，任务内容仍以 Git 交接仓为准。task.created 唤醒
 后端 worker；task.completed 由前端恢复原 Codex 会话并拉取交接仓。
+协作回复另用非终态的 task.frontend_conversation_reply，只通知原会话查看正文。
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from . import ids
 from .config import NotificationConfig
 from .errors import ConfigError, ExecutionError, SchemaError
 from . import secrets as secret_files
-from .timeutil import iso
+from .timeutil import iso, parse
 
 WAKE_PATH = "/v1/handoff/wake"
 COMPLETE_PATH = "/v1/handoff/completed"
@@ -41,6 +42,7 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SCENARIO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 FRONTEND_EVIDENCE_EVENT = "task.frontend_evidence_requested"
+FRONTEND_CONVERSATION_REPLY_EVENT = "task.frontend_conversation_reply"
 
 
 def task_created_payload(
@@ -122,6 +124,20 @@ def frontend_evidence_dedup_key(
     ).decode("utf-8")
 
 
+def frontend_conversation_reply_payload(*, task: dict, store_commit: str, message_id: str) -> dict:
+    """Locate a durable collaboration reply without copying any of its contents."""
+    return {
+        "schema_version": 1,
+        "event_id": ids.ulid(),
+        "type": FRONTEND_CONVERSATION_REPLY_EVENT,
+        "task_id": task["id"],
+        "revision": task["revision"],
+        "store_commit": store_commit,
+        "occurred_at": iso(),
+        "message_id": message_id,
+    }
+
+
 def _json_bytes(payload: dict) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -164,9 +180,12 @@ def _validate_payload(payload: dict) -> None:
         expected = base | {"status", "observed_sha", "source_repo"}
     elif event_type == FRONTEND_EVIDENCE_EVENT:
         expected = base | {"observed_sha", "attempt", "scenario_ids"}
+    elif event_type == FRONTEND_CONVERSATION_REPLY_EVENT:
+        expected = base | {"message_id"}
     else:
         raise SchemaError(
-            "通知 type 只允许 task.created/task.completed/task.frontend_evidence_requested"
+            "通知 type 只允许 task.created/task.completed/"
+            f"{FRONTEND_EVIDENCE_EVENT}/{FRONTEND_CONVERSATION_REPLY_EVENT}"
         )
     unknown = set(payload) - expected
     if unknown:
@@ -209,6 +228,16 @@ def _validate_payload(payload: dict) -> None:
             raise SchemaError("frontend evidence scenario_ids 必须已排序且不重复")
         if len(scenario_ids) > 30:
             raise SchemaError("frontend evidence scenario_ids 最多 30 项")
+    if event_type == FRONTEND_CONVERSATION_REPLY_EVENT:
+        if not ids.is_ulid(payload.get("message_id")):
+            raise SchemaError("frontend conversation reply message_id 必须是合法 ULID")
+        occurred_at = payload["occurred_at"]
+        try:
+            valid_time = occurred_at == iso(parse(occurred_at))
+        except (ValueError, OverflowError):
+            valid_time = False
+        if not valid_time:
+            raise SchemaError("frontend conversation reply occurred_at 必须是 RFC 3339 UTC 时间")
 
 
 def _validate_secret_preflight(payload: dict) -> None:
@@ -1712,6 +1741,43 @@ def emit_frontend_evidence_requested(
             result["delivery"] = "background_notifier"
             result["event_id"] = persisted["event_id"]
         return result
+
+
+def emit_frontend_conversation_reply(
+    root: str | Path,
+    config: NotificationConfig,
+    task: dict,
+    store_commit: str,
+    message_id: str,
+) -> dict:
+    """Queue a locator only after the reply is durable; safe to call on reconciliation."""
+    event_id: str | None = None
+    try:
+        payload = frontend_conversation_reply_payload(
+            task=task, store_commit=store_commit, message_id=message_id,
+        )
+        _validate_payload(payload)
+        # Prefer the specific task owner's listener over a machine-wide fallback.
+        task_url = Inbox(config.inbox_path(Path(root))).completion_url(payload["task_id"])
+        target = task_url or config.completion_url
+        if not target:
+            return {"status": "disabled", "reason": "no_completion_url"}
+        notifier = Notifier(root, config)
+        dedup_key = f"{FRONTEND_CONVERSATION_REPLY_EVENT}:{payload['task_id']}:{message_id}"
+        event_id, inserted = notifier.enqueue_once(payload, url=target, dedup_key=dedup_key)
+        row = notifier.outbox.status(event_id)
+        if row is None:
+            raise ExecutionError("协作回复通知入队未持久化")
+        return {
+            "status": "sent" if row["delivered_at"] else "pending",
+            "delivery": "background_notifier",
+            "event_id": event_id,
+            "duplicate": not inserted,
+        }
+    except (ConfigError, ExecutionError, SchemaError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
+        # Outbox failures cannot negate the already committed reply. No reply text
+        # is supplied to this function; callers can retry with the same locator.
+        return {"status": "error", "event_id": event_id, "error": getattr(exc, "message", str(exc))}
 
 
 def replay_task_completed(

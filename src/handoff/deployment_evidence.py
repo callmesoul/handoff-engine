@@ -74,6 +74,8 @@ def refresh_deployment_evidence(
     """
     tasks_by_environment = defaultdict(list)
     for task in store.list_tasks(status=list(EVIDENCE_STATES), sync=False):
+        if task.get("conversation_origin"):
+            continue
         try:
             _, _, repo_id, env_name, target = delivery_identity(task)
             repo = config.repositories.get(repo_id)
@@ -164,6 +166,8 @@ def check_deployment_evidence(
         task = store.peek(task_id)
     except HandoffError as exc:
         return result("task_not_found", reason=f"后端交接仓没有该任务：{clean(exc.message, 300)}")
+    if task.get("conversation_origin"):
+        return result("not_applicable", reason="续聊交付只创建待审 PR，不推进部署")
     try:
         if task.get("status") not in EVIDENCE_STATES or unmerged_pr(task):
             return result("task_not_ready", reason=f"任务当前状态 {task.get('status')} 尚无部署目标")

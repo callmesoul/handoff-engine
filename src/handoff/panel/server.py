@@ -126,6 +126,11 @@ class PanelServer:
                             "query": search,
                         })
                         return
+                    if path.startswith("/api/tasks/") and path.endswith("/conversation"):
+                        self._require_loopback()
+                        task_id = _task_id_from(path, suffix="/conversation")
+                        self._send_json(owner.service.task_conversation(task_id))
+                        return
                     if path.startswith("/api/tasks/") and path.endswith("/sessions"):
                         if owner.role == "frontend":
                             self._send_json(_role_forbidden(path), status=HTTPStatus.FORBIDDEN)
@@ -181,6 +186,13 @@ class PanelServer:
                         return
                     if path == "/api/tasks":
                         self._send_json({"ok": True, **owner.service.create_task(payload)})
+                        return
+                    if path.startswith("/api/tasks/") and path.endswith("/conversation"):
+                        if owner.role != "frontend":
+                            self._send_json(_role_forbidden(path, owner.role), status=HTTPStatus.FORBIDDEN)
+                            return
+                        task_id = _task_id_from(path, suffix="/conversation")
+                        self._send_json({"ok": True, **owner.service.submit_conversation(task_id, payload)})
                         return
                     if path == "/api/mode":
                         self._send_json({"ok": True, **owner.service.set_mode(payload)})
@@ -348,7 +360,9 @@ def _post_allowed(role: str, path: str) -> bool:
         return True
     if path in _FRONTEND_POST_ROUTES:
         return True
-    return path.startswith("/api/tasks/") and path.endswith(("/accept", "/cancel", "/secrets"))
+    return path.startswith("/api/tasks/") and path.endswith(
+        ("/accept", "/cancel", "/secrets", "/conversation")
+    )
 
 
 def _role_forbidden(path: str, role: str | None = None) -> dict:

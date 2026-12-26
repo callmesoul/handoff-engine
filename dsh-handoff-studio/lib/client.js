@@ -153,6 +153,15 @@ window.__ModuleLoader__.load({
       "border-radius:8px;padding:10px 12px;white-space:pre-wrap;word-break:break-word;",
       "font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;",
       "max-height:280px;overflow:auto;}",
+      ".hs-conversation-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}",
+      ".hs-conversation-head h3{margin:0;}",
+      ".hs-conversation-list{list-style:none;padding:0;margin:8px 0 0;display:grid;gap:8px;}",
+      ".hs-conversation-item{padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);",
+      "border-radius:8px;background:var(--dsw-alias-bg-base);}",
+      ".hs-conversation-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:4px;}",
+      ".hs-conversation-text{white-space:pre-wrap;overflow-wrap:anywhere;}",
+      ".hs-conversation-reply{border-left:2px solid var(--dsw-alias-border-l1);padding-left:8px;margin-top:8px;}",
+      ".hs-conversation-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}",
       ".hs-timeline{border-left:2px solid var(--dsw-alias-border-l1);margin-left:6px;padding-left:14px;}",
       ".hs-timeline .ev{position:relative;padding-bottom:9px;}",
       ".hs-timeline .ev::before{content:'';position:absolute;left:-19px;top:6px;width:7px;height:7px;",
@@ -2916,6 +2925,267 @@ window.__ModuleLoader__.load({
       );
     }
 
+    var CONVERSATION_STATUSES = new Map([
+      ["queued", ["已排队", "st-open"]],
+      ["running", ["后端处理中", "st-in_progress"]],
+      ["replied", ["已回复", "st-verified"]],
+      ["failed", ["处理失败", "st-failed"]],
+      ["blocked", ["处理受阻", "st-in_progress"]],
+    ]);
+
+    function conversationTime(label, value) {
+      return typeof value === "string" && value
+        ? h("time", { className: "hs-muted", dateTime: value }, label + " " + fmtTime(value))
+        : null;
+    }
+
+    var CONVERSATION_DECISIONS = {
+      approve: {
+        label: "在原会话执行 · 创建独立待审 PR",
+        verb: "批准",
+        confirm: "批准在原会话执行这条代码变更请求，并创建独立待审 PR？不会合并、部署或访问线上数据，原任务的验收状态不变。",
+        success: "已批准，请查看留言的处理状态和交付。",
+      },
+      reject: {
+        label: "不执行此追加",
+        verb: "拒绝",
+        confirm: "确认不执行这条代码变更请求？这条留言将关闭，不启动执行，也不改变原任务的验收状态。",
+        success: "已标记为不执行，留言保留在历史中。",
+      },
+    };
+
+    function canDecideConversation(decision, capability, message) {
+      if (message?.kind !== "change" || message.status !== "queued" || message.delivery?.task_id) return false;
+      return decision === "approve" ? capability === true && message.approve_change === true
+        : decision === "reject" && message.reject_change === true;
+    }
+
+    function conversationPrUrl(value) {
+      if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return null;
+      try {
+        var url = new URL(value);
+        return url.hostname && !url.username && !url.password ? url.href : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function conversationDelivery(delivery) {
+      var id = typeof delivery?.task_id === "string" ? delivery.task_id.trim() : "";
+      var pr = conversationPrUrl(delivery?.pr_url);
+      if (!id && !pr) return null;
+      return h("div", { className: "hs-conversation-reply hs-conversation-text" },
+        h("div", { className: "hs-muted" }, "独立变更交付"),
+        id ? h("div", null, "交付任务：", h("code", null, id)) : null,
+        pr ? h("a", { href: pr, target: "_blank", rel: "noopener noreferrer" }, "查看待审 PR") : null,
+      );
+    }
+
+    function ConversationHistory(props) {
+      var messages = props.messages;
+      if (!messages) return props.error ? null : h("div", { className: "hs-hint", role: "status" }, "正在读取留言…");
+      if (!messages.length) return h("div", { className: "hs-hint" }, "暂无协作留言。");
+      return h("ol", { className: "hs-conversation-list", "aria-label": "留言历史", role: "list" },
+        messages.map(function (message) {
+          var status = CONVERSATION_STATUSES.get(message.status) || ["状态未知", ""];
+          var attempt = message.attempt == null ? message.submitted_attempt : message.attempt;
+          return h("li", { className: "hs-conversation-item", key: message.id },
+            h("div", { className: "hs-conversation-meta" },
+              h("strong", null, message.kind === "change" ? "代码变更请求" : "只读提问"),
+              h("span", { className: "hs-chip " + status[1] }, status[0]),
+              Number.isInteger(attempt) && attempt > 0 ? h("span", { className: "hs-muted" }, "第 " + attempt + " 轮") : null,
+              conversationTime("提交", message.submitted_at),
+              conversationTime("结束", message.finished_at),
+            ),
+            h("div", { className: "hs-conversation-text" }, typeof message.text === "string" ? message.text : ""),
+            typeof message.reply === "string" && message.reply.trim()
+              ? h("div", { className: "hs-conversation-reply" },
+                  h("div", { className: "hs-muted" }, "后端回复"),
+                  h("div", { className: "hs-conversation-text" }, message.reply),
+                )
+              : null,
+            conversationDelivery(message.delivery),
+            conversationActions(props, message),
+          );
+        }),
+      );
+    }
+
+    function conversationActions(props, message) {
+      if (typeof props.onDecision !== "function" || props.error) return null;
+      var buttons = ["approve", "reject"].filter(function (decision) {
+        return canDecideConversation(decision, props.canApprove, message);
+      }).map(function (decision) {
+        var action = CONVERSATION_DECISIONS[decision];
+        var inProgress = props.acting?.id === message.id && props.acting.decision === decision;
+        return h("button", {
+          key: decision, className: "hs-btn sm", type: "button", disabled: props.loading || Boolean(props.acting),
+          onClick: function () { props.onDecision(decision, message.id); },
+        }, inProgress ? action.verb + "中…" : action.label);
+      });
+      return buttons.length ? h("div", { className: "hs-conversation-actions" }, buttons) : null;
+    }
+
+    function initialConversationView() {
+      return { messages: null, loading: true, error: "", canApprove: false, acting: null, decisionNote: "", decisionError: "" };
+    }
+
+    function closedConversationDecision(message) {
+      return Object.assign({}, message, { approve_change: false, reject_change: false });
+    }
+
+    function watchTaskConversation(taskId, onUpdate) {
+      var path = "/api/tasks/" + q(taskId) + "/conversation";
+      var view = initialConversationView();
+      var closed = false;
+      var inFlight = null;
+      var timer;
+      var unconfirmed = null;
+      var decided = new Map();
+
+      function publish(patch) {
+        if (!closed) {
+          view = Object.assign({}, view, patch);
+          onUpdate(view);
+        }
+      }
+
+      // Start the next poll only after the previous operation settles, and read only in a visible detail.
+      function schedule() {
+        if (!closed) timer = setTimeout(function () {
+          if (document.hidden) schedule();
+          else refresh(false);
+        }, 10000);
+      }
+
+      function refresh(explicit) {
+        if (inFlight) return inFlight;
+        clearTimeout(timer);
+        if (explicit) publish({ loading: true });
+        inFlight = apiGet(path).then(function (body) {
+          if (!Array.isArray(body.messages)) throw new Error("返回的留言记录无效");
+          var messages = body.messages.filter(function (message) {
+            return message && typeof message.id === "string";
+          }).map(function (message) {
+            if (!decided.has(message.id)) return message;
+            return message.status === "queued" ? decided.get(message.id) : closedConversationDecision(message);
+          });
+          var canApprove = body.capabilities?.approve_change === true;
+          var patch = { messages: messages, loading: false, error: "", canApprove: canApprove };
+          if (unconfirmed) {
+            var candidate = messages.find(function (message) { return message.id === unconfirmed.id; });
+            if (unconfirmed.decision === "approve" && typeof candidate?.delivery?.task_id === "string" && candidate.delivery.task_id) {
+              decided.set(candidate.id, closedConversationDecision(candidate));
+              patch.decisionNote = "留言已批准，请查看当前处理状态和独立交付。";
+              patch.decisionError = "";
+            } else if (canDecideConversation(unconfirmed.decision, canApprove, candidate)) {
+              patch.decisionNote = "操作仍未确认；已刷新留言，如仍允许可手动重试。";
+            } else {
+              if (candidate && candidate.status !== "queued") decided.set(candidate.id, closedConversationDecision(candidate));
+              patch.decisionNote = "已刷新留言，请查看当前处理状态；不会自动重试。";
+              patch.decisionError = "";
+            }
+            unconfirmed = null;
+          }
+          publish(patch);
+        }).catch(function (error) {
+          // A failed read may hide revocation or a decision whose response was lost.
+          publish({ loading: false, error: error.message, canApprove: false });
+        }).finally(function () {
+          inFlight = null;
+          if (!view.acting) schedule();
+        });
+        return inFlight;
+      }
+
+      function eligible(decision, id) {
+        return !view.loading && !view.error && canDecideConversation(decision, view.canApprove,
+          (view.messages || []).find(function (message) { return message.id === id; }));
+      }
+
+      async function decide(decision, id) {
+        if (closed || view.acting || !eligible(decision, id)) return;
+        var action = CONVERSATION_DECISIONS[decision];
+        if (!window.confirm(action.confirm)) return;
+        clearTimeout(timer);
+        publish({ acting: { id: id, decision: decision }, decisionNote: "正在" + action.verb + "…", decisionError: "" });
+        var sent = false;
+        try {
+          // Let an outstanding read finish; if it discovers revoked eligibility, do not POST.
+          if (inFlight) await inFlight;
+          if (closed) return;
+          if (!eligible(decision, id)) {
+            publish({ decisionNote: "该留言已不可" + action.verb + "，请查看当前处理状态。" });
+            return;
+          }
+          sent = true;
+          var receipt = await apiPost(path + "/" + decision, { message_id: id });
+          if (!receipt?.message || receipt.message.id !== id || !CONVERSATION_STATUSES.has(receipt.message.status)
+            || receipt.message.status === "queued" || (decision === "approve" && !receipt.message.delivery?.task_id)) {
+            throw new Error("未收到" + action.verb + "回执");
+          }
+          decided.set(id, closedConversationDecision(receipt.message));
+          publish({
+            messages: view.messages.map(function (message) {
+              return message.id === id ? decided.get(id) : message;
+            }),
+            decisionNote: action.success,
+          });
+        } catch (error) {
+          unconfirmed = { id: id, decision: decision };
+          publish({ decisionNote: action.verb + "未确认，正在刷新留言，不会自动重试。", decisionError: error.message, canApprove: false });
+        } finally {
+          if (!closed) {
+            if (sent) await refresh(false);
+            publish({ acting: null });
+            schedule();
+          }
+        }
+      }
+
+      refresh(false);
+      return {
+        refresh: function () { if (!closed && !view.acting) return refresh(true); },
+        decide: decide,
+        close: function () { closed = true; clearTimeout(timer); },
+      };
+    }
+
+    function TaskConversation(props) {
+      var state = useState(initialConversationView);
+      var view = state[0];
+      var setView = state[1];
+      var controller = useRef(null);
+      useEffect(function () {
+        var subscription = watchTaskConversation(props.taskId, setView);
+        controller.current = subscription;
+        return function () {
+          subscription.close();
+          controller.current = null;
+        };
+      }, [props.taskId]);
+
+      return h("section", { className: "hs-sec", "aria-label": "任务协作留言" },
+        h("div", { className: "hs-conversation-head" },
+          h("h3", null, "任务协作留言"),
+          h("button", {
+            type: "button", className: "hs-btn sm", disabled: view.loading || Boolean(view.acting),
+            onClick: function () { if (controller.current) controller.current.refresh(); },
+          }, view.loading ? "读取中…" : "刷新留言"),
+        ),
+        h("div", { className: "hs-hint" }, "查看前端发起的留言及处理结果；不会改变任务的验收状态。"),
+        view.error ? h("div", { className: "hs-err hs-conversation-text", role: "status" }, "读取留言失败：" + view.error) : null,
+        view.decisionNote ? h("div", { className: "hs-conversation-text " + (view.decisionError ? "hs-err" : "hs-hint"), role: "status" },
+          view.decisionNote, view.decisionError ? "\n" + view.decisionError : null,
+        ) : null,
+        h(ConversationHistory, {
+          messages: view.messages, error: view.error, loading: view.loading, canApprove: view.canApprove,
+          acting: view.acting,
+          onDecision: function (decision, id) { if (controller.current) controller.current.decide(decision, id); },
+        }),
+      );
+    }
+
     // -- 抽屉 ----------------------------------------------------------------
     function Drawer(props) {
       var detail = props.detail;
@@ -2923,6 +3193,7 @@ window.__ModuleLoader__.load({
       var liveRef = useRef(null);
       if (!detail) return null;
       var task = detail.task || {};
+      var isConversationDelivery = Boolean(task.conversation_origin);
       var events = detail.events || [];
       var result = task.result || {};
       var pendingEvidence = awaitingBusinessEvidence(task.status, result.verification_outcome);
@@ -3007,8 +3278,9 @@ window.__ModuleLoader__.load({
       var checks = acceptance.checks || [];
       var report = currentSharedReport(task);
       var requiresEvidence = task.require_business_evidence === true;
-      var canEditReport = requiresEvidence && task.status === "deployed" && task.attempt > 0;
+      var canEditReport = !isConversationDelivery && requiresEvidence && task.status === "deployed" && task.attempt > 0;
       var notifyInfo = props.notifyInfo;
+      var prUrl = isConversationDelivery ? conversationPrUrl(result.pr_url) : result.pr_url;
 
       return h(
         "div",
@@ -3126,8 +3398,8 @@ window.__ModuleLoader__.load({
               ),
               kv(
                 "PR",
-                result.pr_url
-                  ? h("a", { href: result.pr_url, target: "_blank", rel: "noreferrer" }, result.pr_url)
+                prUrl
+                  ? h("a", { href: prUrl, target: "_blank", rel: "noopener noreferrer" }, prUrl)
                   : null,
               ),
               kv("合并 SHA", result.merge_sha),
@@ -3138,6 +3410,8 @@ window.__ModuleLoader__.load({
               kv("更新时间", fmtTime(task.updated_at)),
             ),
           ),
+
+          task.id && !isConversationDelivery ? h(TaskConversation, { key: task.id, taskId: task.id }) : null,
 
           h(
             "div",
@@ -3167,7 +3441,10 @@ window.__ModuleLoader__.load({
                 : null,
           ),
 
-          h(
+          isConversationDelivery ? h("div", { className: "hs-sec" },
+            h("h3", null, "独立待审 PR"),
+            h("div", { className: "hs-hint" }, "协作留言产生的独立交付；不能从常规任务流程启动、重试、合并或验收。"),
+          ) : h(
             "div",
             { className: "hs-sec" },
             h("h3", null, "操作"),
@@ -4632,13 +4909,15 @@ window.__ModuleLoader__.load({
     exports.inject = ["slots"];
     exports.name = "dsh-handoff-studio-client";
     // 仅供测试的出口：弹窗平时要靠人点开才挂载，测试没法从 Panel 里摸到它们。
-    // 导出的都是纯组件，不改变宿主侧的加载行为。
+    // 导出组件及可单测的留言订阅，不改变宿主侧的加载行为。
     exports.__test = {
       AutoConfigModal: AutoConfigModal,
       RunModal: RunModal,
       EvidenceModal: EvidenceModal,
       NewTaskModal: NewTaskModal,
       Drawer: Drawer,
+      ConversationHistory: ConversationHistory,
+      watchTaskConversation: watchTaskConversation,
       TaskIdCell: TaskIdCell,
       ActionButton: ActionButton,
       latestDshSession: latestDshSession,

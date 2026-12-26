@@ -31,8 +31,8 @@ from .deployment_evidence import (
     require_snapshot, set_aligned_deployment, unmerged_pr,
 )
 from .dsh_bridge import DshBridge
-from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError, TransitionError
-from .frontend_session import FrontendDispatcher, FrontendSessions
+from .errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError, TaskNotFound, TransitionError
+from .frontend_session import FrontendDispatcher, FrontendSessions, session_executor
 from .gitcmd import git, resolve_remote_ref, run
 from .sanitize import clean, redact_obj
 from .scope import resolve_scope
@@ -513,6 +513,65 @@ def cmd_report(args, config: Config) -> dict:
     if report is None:
         raise ConflictError(f"{task['id']}: 当前 attempt 尚无共享验收报告")
     return {"id": task["id"], **report}
+
+
+def submit_frontend_conversation(
+    store: TaskStore, task_id: str, *, request_id: str, kind: str, text: str,
+) -> dict:
+    """Shared CLI/panel entry; change requires explicit configuration and backend approval."""
+    from .conversation import ConversationStore
+
+    if kind == "change" and getattr(store.config.panel, "conversation_changes", False) is not True:
+        raise SchemaError("尚未启用 change；只支持 question，除非配置 panel.conversation_changes: true")
+    return ConversationStore(store).submit(task_id, request_id=request_id, kind=kind, text=text)
+
+
+def cmd_conversation(args, config: Config) -> dict:
+    from .conversation import MAX_TEXT_BYTES, ConversationStore, public_message
+
+    task_id = args.task_id
+    if not ids.is_task_id(task_id):
+        raise SchemaError("任务 ID 格式非法")
+    if args.from_file is None:
+        if args.request_id is not None or args.kind is not None:
+            raise SchemaError("--request-id 和 --kind 只能与 --from-file 一起使用")
+        if args.message is not None and not ids.is_ulid(args.message):
+            raise SchemaError("--message 必须是消息 ULID")
+        store = TaskStore(config.root, config, push=False)
+        records = ConversationStore(store).list(task_id)
+        if args.message is not None:
+            for record in records:
+                if record["id"] == args.message:
+                    return {"task_id": task_id, "message": public_message(record)}
+            raise TaskNotFound("该交接任务没有此协作消息", task_id=task_id, message_id=args.message)
+        return {"task_id": task_id, "count": len(records), "messages": [public_message(r) for r in records]}
+
+    if not args.request_id:
+        raise SchemaError("发送协作消息必须提供 --request-id；重试需复用同一 ID")
+    store = TaskStore(config.root, config)
+    task = ConversationStore(store).task_snapshot(task_id, sync=True)
+    source_repo = task["source"]["repo"]
+    repo = config.repositories.get(source_repo)
+    if repo is None or repo.role != "frontend" or detect_source_repo(config, Path.cwd()) != source_repo:
+        raise SchemaError("请在任务的原前端来源仓库中发送协作消息")
+    binding = FrontendSessions(config.notifications.session_path(config.root)).session(task_id)
+    if binding is None:
+        raise SchemaError("本机尚未登记该任务的原前端会话，不能发送协作消息")
+    executor, thread_id = current_agent_session()
+    if thread_id and (binding["thread_id"] != thread_id or session_executor(binding) != executor):
+        raise SchemaError("仅该任务登记的原前端会话可以发送协作消息")
+    try:
+        with Path(args.from_file).expanduser().open("rb") as fh:
+            raw = fh.read(MAX_TEXT_BYTES + 1)
+        if len(raw) > MAX_TEXT_BYTES:
+            raise SchemaError(f"协作消息不得超过 {MAX_TEXT_BYTES} 字节")
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise SchemaError("无法读取协作消息文件，请提供 UTF-8 文本") from exc
+    record = submit_frontend_conversation(
+        store, task_id, request_id=args.request_id, kind=args.kind or "question", text=text,
+    )
+    return {"task_id": task_id, "message": public_message(record)}
 
 
 def cmd_submit_evidence(args, config: Config) -> dict:
@@ -1893,7 +1952,7 @@ def cmd_register_session(args, config: Config) -> dict:
 
 
 def cmd_frontend_listener(args, config: Config) -> dict:
-    """接收完成事件并把后续工作排回创建任务的原前端会话。"""
+    """接收完成事件及非终态提示，派发回登记的原前端会话。"""
     dispatcher = FrontendDispatcher(
         config.root,
         config.notifications,
@@ -1926,7 +1985,7 @@ def cmd_frontend_listener(args, config: Config) -> dict:
 
 
 def cmd_frontend_completions(args, config: Config) -> dict:
-    """查询 task.completed 的本地接收与派发历史。"""
+    """查询完成事件及非终态提示的本地接收与派发历史。"""
     sessions = FrontendSessions(config.notifications.session_path(config.root))
     return sessions.completion_history(
         task_id=args.task_id,
@@ -2256,6 +2315,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = _sub("report", help="读取交接仓中当前 attempt 的共享验收报告")
     p.add_argument("task_id")
     p.set_defaults(func=cmd_report)
+
+    p = _sub("conversation", help="查看任务协作消息，或从原前端会话发送协作请求")
+    p.add_argument("task_id")
+    action = p.add_mutually_exclusive_group()
+    action.add_argument("--message", help="按消息 ULID 读取一条协作消息")
+    action.add_argument("--from-file", help="发送 UTF-8 文本文件中的协作请求")
+    p.add_argument("--request-id", help="发送时必填；重试必须复用的请求 ID")
+    p.add_argument(
+        "--kind", choices=["question", "change"],
+        help="默认 question；change 需配置 panel.conversation_changes: true 且由后端人工审批，不会自动合并或部署",
+    )
+    p.set_defaults(func=cmd_conversation)
 
     p = _sub("submit-evidence", help="为已部署任务补交本轮脱敏业务证据")
     p.add_argument("task_id")

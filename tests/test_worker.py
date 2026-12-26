@@ -165,6 +165,92 @@ def test_worker_initializes_saved_local_worktree_config(tmp_path, scenario):
         assert bool(codex.calls) == (scenario == "force-added")
 
 
+@pytest.mark.parametrize("scenario", ["edited", "no_change", "protected_file"])
+def test_approved_conversation_creates_only_a_review_delivery(tmp_path, scenario):
+    from pathlib import Path
+
+    from handoff.conversation import ConversationStore
+    from handoff.errors import ConflictError
+
+    work, _, backend, store, task = build(tmp_path)
+    parent_id = task["id"]
+    original_sha = task["target"]["base_sha"]
+    store.claim(parent_id, worker_id="w1", base_sha=original_sha)
+    store.fail(parent_id, stage="codex", message="original failure")
+    parent = ConversationStore(store).task_snapshot(parent_id)
+
+    # Advance the remote base, so using the parent's original base clearly fails.
+    seed = tmp_path / "new-base"
+    git(tmp_path, "clone", "--branch", "dev", str(backend), str(seed))
+    git(seed, "config", "user.name", "Test")
+    git(seed, "config", "user.email", "test@example.com")
+    (seed / ".gitignore").write_text("/.env\n", encoding="utf-8")
+    git(seed, "add", ".gitignore")
+    git(seed, "commit", "-m", "fresh baseline")
+    git(seed, "push", "origin", "dev")
+    baseline = git(backend, "rev-parse", "dev")
+    assert baseline != original_sha
+
+    config_dir = tmp_path / "worktree-secrets"
+    config_dir.mkdir()
+    (config_dir / ".env").write_text("TEST_ONLY_VALUE=not_for_agent\n", encoding="utf-8")
+    (work / "config" / "local.yaml").write_text(
+        f"worktree_configs:\n  org/api:\n    source_dir: '{config_dir.as_posix()}'\n    files: [.env]\n",
+        encoding="utf-8",
+    )
+    config = Config.load(work)
+    store = TaskStore(work, config, actor=Actor("worker", "w1"))
+    conv = ConversationStore(store)
+    msg = conv.submit(parent_id, request_id="change-1", kind="change", text="Private frontend request")
+    reservation = conv.approve_change(parent_id, message_id=msg["id"], worker_id="w1",
+                                       session_id="session-original", parent_attempt=1)
+    assert reservation is not None
+    child_id = reservation["delivery"]["task_id"]
+    settings = {"edited": {"src/orders/Status.java": "class Status {}\n"}, "no_change": {},
+                "protected_file": {"src/orders/migrations/V2.java": "class Migration {}\n"}}
+
+    class StrictDsh(FakeCodex):
+        name = "dsh"
+        strict_resume = True
+
+        def run(self, worktree, prompt, **kwargs):
+            assert Path(worktree) == work / ".handoff-run" / "worktrees" / child_id / "attempt-1"
+            assert git(Path(worktree), "rev-parse", "HEAD") == baseline
+            assert not (Path(worktree) / ".env").exists()
+            assert "Private frontend request" in prompt
+            return super().run(worktree, prompt, **kwargs)
+
+    runner = StrictDsh(settings[scenario], message="Private model response")
+    host = FakeHost(remotes={"org/api": backend})
+    ordinary = make_worker(work, config, store, backend)
+    assert ordinary.run_once() is None
+    with pytest.raises(ConflictError):
+        ordinary.claim_and_process(child_id)
+    worker = make_worker(work, config, store, backend, codex=runner, host=host)
+    worker.options.auto_retry = False
+    worker.claim_and_process(child_id, conversation_claim_id=reservation["claim_id"])
+    child = conv.task_snapshot(child_id)
+    assert len(runner.calls) == 1
+    assert conv.task_snapshot(parent_id) == parent
+    assert child["target"]["base_sha"] == baseline
+    assert not host.auto_merge_calls
+    if scenario == "edited":
+        assert child["status"] == "awaiting_merge"
+        assert child["result"]["executor_session_id"] is None
+        pr = next(iter(host.prs.values()))
+        assert pr["base"] == "dev"
+        assert parent_id in pr["body"]
+        assert "Private" not in pr["body"]
+    else:
+        assert not host.prs
+        if scenario == "no_change":
+            assert child["status"] == "delivered", child["failure"]
+            assert child["deployment"]["target_sha"] is None
+        else:
+            assert child["status"] == "failed"
+            assert child["failure"]["stage"] == "gate"
+
+
 def test_worker_delivers_branch_and_pr(tmp_path):
     work, config, backend, store, task = build(tmp_path)
     codex = FakeCodex({"src/orders/Status.java": "enum Status { OPEN }\n"})

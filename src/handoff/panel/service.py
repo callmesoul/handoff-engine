@@ -39,6 +39,7 @@ from ..codex_runner import (
     validate_sandbox,
 )
 from ..config import Config
+from ..conversation import ConversationStore, public_message
 from ..deployment_evidence import check_deployment_evidence, refresh_deployment_evidence
 from ..errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
 from ..frontend_session import FrontendSessions
@@ -734,6 +735,23 @@ class PanelService:
         if self.role == "frontend":
             detail["frontend_accepted_at"] = self.frontend_accepted_at(task, events=events)
         return detail
+
+    def task_conversation(self, task_id: str) -> dict:
+        # The drawer can fetch replies even when no original session was registered.
+        rows = ConversationStore(self._store()).list(task_id, sync=self.role == "frontend")
+        return {
+            "messages": [public_message(row) for row in rows],
+            "capabilities": {"change": self.config.panel.conversation_changes},
+        }
+
+    def submit_conversation(self, task_id: str, payload: dict) -> dict:
+        self._require_frontend("发送协作消息")
+        if not isinstance(payload, dict) or set(payload) != {"request_id", "kind", "text"}:
+            raise SchemaError("协作消息必须包含 request_id、kind 和 text，不接受其他字段")
+        from ..cli import submit_frontend_conversation
+
+        message = submit_frontend_conversation(self._store(), task_id, **payload)
+        return {"message": public_message(message)}
 
     def update_task_secrets(self, task_id: str, payload: dict) -> dict:
         """更新任务声明的前端本机密钥，并同步写入后端后做同值确认。
@@ -1810,6 +1828,8 @@ class PanelService:
             return reopened
         current = now()
         for task in candidates:
+            if task.get("conversation_origin"):
+                continue
             failure = task.get("failure") or {}
             if not failure.get("retryable"):
                 continue
@@ -1954,6 +1974,8 @@ class PanelService:
             return None
         candidates = []
         for task in tasks:
+            if task.get("conversation_origin"):
+                continue
             repo = self.config.repositories.get(task.get("target", {}).get("repo"))
             if repo is not None and repo.role == "backend":
                 candidates.append(task)
@@ -2225,6 +2247,8 @@ class PanelService:
         cooldown = self._sweep_cooldown
         picked: list[str] = []
         for task in tasks:
+            if task.get("conversation_origin"):
+                continue
             tid = task.get("id")
             status = task.get("status")
             if status not in ("delivered", "awaiting_merge", "merged", "deployed", "verifying"):
@@ -2534,6 +2558,8 @@ class PanelService:
             current = self._store(push=True).peek(task_id)
         except (HandoffError, AttributeError):
             current = None
+        if isinstance(current, dict) and current.get("conversation_origin"):
+            raise ConflictError("续聊交付只创建待审 PR，请在代码平台人工审核，不自动合并或部署")
         if isinstance(current, dict) and current.get("status") not in _ADVANCE_STATES:
             raise ConflictError(
                 f"当前状态 {current.get('status')} 不需要恢复推进"

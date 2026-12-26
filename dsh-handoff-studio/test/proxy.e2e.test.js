@@ -10,7 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -145,6 +145,46 @@ test("the panel proxy reaches a real studio engine", async (t) => {
   assert.equal(tasks.status, 200);
   const list = await tasks.json();
   assert.ok(Array.isArray(list.tasks));
+});
+
+test("approval proxy rejects cross-origin/simple requests before forwarding", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "studio-approve-"));
+  const writes = [];
+  const engine = createServer((req, res) => {
+    if (req.method === "POST") writes.push({ path: req.url, proof: req.headers["x-handoff-studio-approval"] });
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ok: true, default_executor: "dsh", executors_order: ["dsh"] }));
+  });
+  await new Promise((resolve) => engine.listen(0, "127.0.0.1", resolve));
+  const { port, dispose } = await bootPlugin(dir, engine.address().port);
+  t.after(async () => {
+    await dispose();
+    await new Promise((resolve) => engine.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  const taskPath = "/api/tasks/ho-20261226-01ARZ3NDEKTSV4RRFFQ69G5FAV/conversation/approve";
+  const submit = (headers) => fetch(`${origin}${ROUTE}/panel${taskPath}`, {
+    method: "POST", headers, body: JSON.stringify({ message_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+  });
+  assert.equal((await submit({ origin: "https://untrusted.invalid", "content-type": "text/plain" })).status, 403);
+  assert.equal((await submit({ origin: "https://untrusted.invalid", "content-type": "application/json" })).status, 403);
+  assert.equal((await submit({ origin, "sec-fetch-site": "cross-site", "content-type": "application/json" })).status, 403);
+  const wrongHost = await new Promise((resolve, reject) => {
+    const raw = request(`${origin}${ROUTE}/panel${taskPath}`, {
+      method: "POST", headers: { origin, host: "wrong.invalid", "content-type": "application/json" },
+    }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    raw.on("error", reject);
+    raw.end("{}");
+  });
+  assert.equal(wrongHost, 403);
+  assert.deepEqual(writes, []);
+  assert.equal((await submit({ origin, "sec-fetch-site": "same-origin", "content-type": "application/json" })).status, 200);
+  assert.deepEqual(writes, [{ path: taskPath, proof: "1" }]);
 });
 
 test("a stale process holding the engine port is cleared before spawn", async (t) => {

@@ -46,6 +46,7 @@ Agent 的最终回复是一段自然语言 + JSON。这里复用 `codex_runner._
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Callable
@@ -262,6 +263,7 @@ class DshAgentRunner:
         on_event: Callable[[str], None] | None = None,
         fallbacks: list[dict] | None = None,
         session_index: str | Path | None = None,
+        strict_resume: bool = False,
     ):
         self.bridge_url = bridge_url.rstrip("/")
         self.token = token
@@ -286,7 +288,8 @@ class DshAgentRunner:
         self.session_index = session_index
         self.on_event = on_event
         self._version: str | None = None
-        self._client = HttpClient(timeout=30, allow_private=True, retries=1)
+        self.strict_resume = strict_resume
+        self._client = HttpClient(timeout=30, allow_private=True, retries=0, use_proxy=False) if strict_resume else HttpClient(timeout=30, allow_private=True, retries=1)
 
     # -- 候选模型链 ----------------------------------------------------------
     def model_chain(self) -> list[dict]:
@@ -366,6 +369,17 @@ class DshAgentRunner:
         worktree = Path(worktree)
         started = time.monotonic()
         deadline = started + float(self.timeout_seconds)
+        if self.strict_resume:
+            # Strict approvals authorize exactly one dispatch, with no fallback,
+            # no model change, and no permission-mode override.
+            sid = str(self.resume_session or "")
+            if not session_index.is_dsh_session_id(sid) or self.sandbox != "workspace-write":
+                raise ExecutionError("续聊追加缺少原会话或工作区隔离")
+            outcome, _, logs = self._run_once(
+                worktree, prompt, task_id=task_id, attempt=attempt, cancel_event=cancel_event,
+                target={}, deadline=deadline, allow_resume=True, resume_session=sid,
+            )
+            return self._finish(outcome, task_id=task_id, attempt=attempt, logs=logs)
         # 每一轮（含候选模型接续）都带同一份 gh/git 重试策略：追加在 prompt 末尾，
         # 不改任务正文，避免污染面板展示的任务描述。
         prompt = prompt.rstrip() + GIT_RETRY_POLICY
@@ -638,6 +652,11 @@ class DshAgentRunner:
             self.resume_session = saved_resume
 
         agent_run = str(handle.get("runId") or "")
+        if self.strict_resume and not (
+            handle.get("strictResume") is True and handle.get("sessionId") == target_resume
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,160}", agent_run)
+        ):
+            raise ExecutionError("宿主未能证明使用原会话执行，停止交付")
         reported_session = str(handle.get("sessionId") or "").strip()
         session_id = reported_session if session_index.is_dsh_session_id(reported_session) else ""
         if not session_id and allow_resume and target_resume:
@@ -696,6 +715,10 @@ class DshAgentRunner:
                     time.sleep(_POLL_INTERVAL)
                     continue
                 missed_polls = 0
+                if self.strict_resume and not (
+                    payload.get("strictResume") is True and payload.get("sessionId") == target_resume
+                ):
+                    raise ExecutionError("执行回执无法验证原会话或隔离模式，停止交付")
                 reported = str(payload.get("sessionId") or "").strip()
                 if session_index.is_dsh_session_id(reported) and reported != session_id:
                     session_id = reported
@@ -873,15 +896,23 @@ class DshAgentRunner:
             "sandbox": self.sandbox or None,
             "resumeSessionId": resume or None,
         }
+        if self.strict_resume:
+            if not self.supports_strict_resume():
+                raise ExecutionError("当前 DSH 宿主未确认支持隔离续聊；未派发")
+            body.update(strictResume=True, provider=None, model=None, effort=None)
         response = self._client.request(
             "POST",
             f"{self.bridge_url}/agent/run",
             headers=self._headers(),
             body=json.dumps(body, ensure_ascii=False),
+            **({"max_redirects": 0} if self.strict_resume else {}),
         )
-        if response.status == 202:
+        if response.status == 202 or (self.strict_resume and response.status == 200):
             try:
-                return json.loads(response.body or "{}")
+                reply = json.loads(response.body or "{}")
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid run receipt")
+                return reply
             except ValueError:
                 raise ExecutionError("DSH 插件返回了无法解析的 run 句柄", stderr=clean(response.body, 400)) from None
         raise ExecutionError(
@@ -889,11 +920,23 @@ class DshAgentRunner:
             stderr=clean(response.body, 400),
         )
 
+    def supports_strict_resume(self) -> bool:
+        try:
+            response = self._client.request("GET", f"{self.bridge_url}/health", max_redirects=0)
+            if response.status != 200:
+                return False
+            value = response.json()
+            caps = value.get("capabilities") if isinstance(value, dict) else None
+            return isinstance(caps, dict) and caps.get("strictResume") is True
+        except (HandoffError, OSError, ValueError):
+            return False
+
     def _poll(self, run: str, *, after: int) -> dict:
         response = self._client.request(
             "GET",
             f"{self.bridge_url}/agent/run/{run}?after={after}",
             headers=self._headers(),
+            **({"max_redirects": 0} if self.strict_resume else {}),
         )
         if response.status != 200:
             raise ExecutionError(
@@ -901,7 +944,10 @@ class DshAgentRunner:
                 stderr=clean(response.body, 400),
             )
         try:
-            return json.loads(response.body or "{}")
+            value = json.loads(response.body or "{}")
+            if not isinstance(value, dict):
+                raise ValueError("invalid run receipt")
+            return value
         except ValueError:
             raise ExecutionError("DSH 插件返回的 run 状态不是合法 JSON") from None
 
@@ -912,6 +958,7 @@ class DshAgentRunner:
                 f"{self.bridge_url}/agent/run/{run}/cancel",
                 headers=self._headers(),
                 body="{}",
+                **({"max_redirects": 0} if self.strict_resume else {}),
             )
         except HandoffError:
             # 取消是尽力而为：插件可能已经收尾，不能因此把失败原因盖掉

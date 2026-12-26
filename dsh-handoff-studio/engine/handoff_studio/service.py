@@ -37,6 +37,8 @@ from urllib.parse import urlsplit
 
 from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
+from handoff.conversation import public_message
+from handoff.worker import Worker, WorkerOptions
 from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
 from handoff.timeutil import iso, now, parse
 from handoff.panel import service as panel_service
@@ -48,6 +50,7 @@ from . import evidence_draft as _evidence
 from . import evidence_interview as _interview
 from . import dev_probe as _dev_probe
 from . import auto_evidence as _auto_evidence
+from .conversation import ConversationPump
 from .notifier import NotificationPump
 from . import session_index
 from .runner import DEFAULT_ROUTE, DEFAULT_RUN_TIMEOUT_SECONDS, DshAgentRunner
@@ -259,6 +262,8 @@ class StudioService(PanelService):
         # 在同一线程里连续调用，但几个任务各自在自己的线程里跑；用实例属性后一个
         # 任务的 provider 会被另一个覆盖，于是模型被派到错的 provider（UNKNOWN_MODEL）。
         self._pending = threading.local()
+        self._conversation_tasks: set[str] = set()
+        self._conversation_pump: ConversationPump | None = None
         self._catalog_synced_at = 0.0
         self._catalog_error: str | None = None
         # 自动补证据的冷却表与最近动作（供 /api/state 展示「刚才做了什么 / 为什么没动」）。
@@ -296,6 +301,59 @@ class StudioService(PanelService):
         self._auto_evidence_stop = threading.Event()
         self._auto_evidence_thread: threading.Thread | None = None
         self._ensure_auto_evidence_loop()
+
+    def start_conversations(self) -> None:
+        if self._conversation_pump is None:
+            self._conversation_pump = ConversationPump(self, studio_token)
+        self._conversation_pump.start()
+
+    def task_conversation(self, task_id: str) -> dict:
+        pump = self._conversation_pump or ConversationPump(self, studio_token)
+        return pump.history(task_id)
+
+    def act_on_conversation(self, task_id: str, payload: dict, *, approve: bool) -> dict:
+        self._require_backend("审批协作消息")
+        if set(payload) != {"message_id"} or not isinstance(payload["message_id"], str):
+            raise SchemaError("审批请求只允许 message_id")
+        if self._conversation_pump is None:
+            raise ConfigError("Studio 协作服务未启动")
+        row = self._conversation_pump.act(task_id, payload["message_id"], approve=approve)
+        return {"message": public_message(row)}
+
+    def _strict_conversation_runner(self, session_id: str) -> DshAgentRunner:
+        return DshAgentRunner(
+            bridge_url=self._require_route(), token=studio_token(),
+            log_dir=self.root / ".handoff-run" / "logs", timeout_seconds=3600,
+            sandbox="workspace-write", resume_session=session_id, strict_resume=True,
+        )
+
+    def _execute_conversation_change(self, row: dict, runner: DshAgentRunner, cancel: threading.Event) -> None:
+        if self.config.panel.conversation_changes is not True or cancel.is_set():
+            return
+        options = WorkerOptions(
+            worker_id=self.config.panel.worker_id, target_role="backend",
+            lease_seconds=180, store_sync_wait_seconds=0,
+            auto_merge=False, wait_deployment=False, auto_commit=False, keep_worktree=True,
+            auto_retry=False, notify_session_on_conflict=False,
+        )
+        worker = Worker(
+            self.root, self.config, options, store=self._store(), codex=runner, host=self._host,
+            logger=self._pump_log, cancel_event=cancel,
+        )
+        worker.claim_and_process(row["delivery"]["task_id"], conversation_claim_id=row["claim_id"])
+
+    def _reserve_conversation(self, task_id: str) -> bool:
+        with self._lock:
+            if task_id in self._conversation_tasks or any(
+                run.task_id == task_id for run in self._running_runs()
+            ):
+                return False
+            self._conversation_tasks.add(task_id)
+            return True
+
+    def _release_conversation(self, task_id: str) -> None:
+        with self._lock:
+            self._conversation_tasks.discard(task_id)
 
     def _pump_log(self, message: str) -> None:
         """通知线程的日志：有执行中的 run 就并进它的实况，否则只留在泵的状态里。"""
@@ -1087,7 +1145,7 @@ class StudioService(PanelService):
         fired: list[dict] = []
         for task in tasks:
             task_id = task.get("id")
-            if not task_id:
+            if not task_id or task.get("conversation_origin"):
                 continue
             if not self._auto_evidence_due(task_id):
                 continue
@@ -1817,7 +1875,10 @@ class StudioService(PanelService):
                     if cwd and Path(cwd).is_dir():
                         kwargs["work_dir"] = cwd
         try:
-            return super().run_task(task_id, executor=executor, **kwargs)
+            with self._lock:
+                if task_id in self._conversation_tasks:
+                    raise ConflictError("原后端会话正在处理追问，请待本轮记录完成后再执行任务。", task_id=task_id)
+                return super().run_task(task_id, executor=executor, **kwargs)
         finally:
             self._pending.provider = None
 
@@ -2720,6 +2781,8 @@ class StudioService(PanelService):
             self._auto_evidence_stop.wait(timeout=interval)
 
     def shutdown(self) -> None:
+        if self._conversation_pump is not None:
+            self._conversation_pump.stop()
         # 先停投递线程：它可能在长退避里，别让进程退出时还挂着数据库连接。
         stop = getattr(self, "_auto_evidence_stop", None)
         if stop is not None:

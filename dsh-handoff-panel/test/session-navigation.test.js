@@ -58,7 +58,7 @@ function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {
   let timerId = 0
   const fetched = []
   class PanelDate extends Date { static now() { return now() } }
-  const context = createContext({ window, URL, URLSearchParams, Date: PanelDate,
+  const context = createContext({ window, URL, URLSearchParams, TextEncoder, Date: PanelDate,
     document: { getElementById, addEventListener() {} },
     fetch: async (path) => {
       fetched.push(path)
@@ -70,6 +70,7 @@ function frontend({ embedded = true, parentOrigin = hostOrigin, registration = {
   })
   runInContext(script, context)
   return { getElementById, posted, fetched, timers, window,
+    drawerHTML() { return ['drawer-detail', 'drawer-detail-rest'].map(id => getElementById(id).innerHTML || '').join('') },
     render(rows) { context.testRows = rows; runInContext('tasks = testRows; renderTasks()', context) },
     renderDetail(task, events = [], frontendAcceptedAt = null) {
       context.testSelection = {id: task.id, task, events, frontendAcceptedAt}
@@ -226,7 +227,7 @@ test('frontend list, detail and events localize statuses without hiding pending 
   ])
   const status = page.getElementById('drawer-status')
   assert.equal(status.textContent, '后端验收通过')
-  const drawer = page.getElementById('drawer-body').innerHTML
+  const drawer = page.drawerHTML()
   assert.match(drawer, /部署状态<\/span><span>已部署</)
   assert.match(drawer, /class="chip st-in_progress">进行中</)
   assert.match(drawer, /2026-12-14T00:00:00Z/)
@@ -234,7 +235,7 @@ test('frontend list, detail and events localize statuses without hiding pending 
   assert.match(drawer, /id="accept-button">确认前端验收通过</)
 
   page.renderDetail({id: 'ho-2', status: 'failed', deployment: {status: 'failed'}})
-  assert.match(page.getElementById('drawer-body').innerHTML, /部署状态<\/span><span>部署失败</)
+  assert.match(page.drawerHTML(), /部署状态<\/span><span>部署失败</)
   page.renderDetail({id: 'ho-3', status: 'deployed', result: {verification_outcome: 'awaiting_business_evidence'}})
   assert.equal(status.textContent, '自动检查通过，待补证据')
   assert.equal(status.title, '任务状态：已部署')
@@ -262,11 +263,10 @@ test('task duration keeps counting until frontend acceptance and then uses the r
   assert.deepEqual(durations(), ['1天 1小时 1分 1秒', '已等待 2天 12分 39秒', '—', '—', '已取消'])
 
   page.renderDetail(tasks[1], [], accepted)
-  const drawer = page.getElementById('drawer-body')
-  assert.match(drawer.innerHTML, /前端验收通过<\/span><span>未通过/)
-  assert.match(drawer.innerHTML, /当前用时<\/span><strong>已等待 2天 12分 39秒/)
+  assert.match(page.drawerHTML(), /前端验收通过<\/span><span>未通过/)
+  assert.match(page.drawerHTML(), /当前用时<\/span><strong>已等待 2天 12分 39秒/)
   page.renderDetail(tasks[2])
-  assert.match(drawer.innerHTML, /总用时<\/span><strong>—/)
+  assert.match(page.drawerHTML(), /总用时<\/span><strong>—/)
 })
 
 test('task detail retains early status transitions and shows elapsed time from creation', () => {
@@ -280,7 +280,7 @@ test('task detail retains early status transitions and shows elapsed time from c
     ...Array.from({length: 50}, () => ({type: 'heartbeat'})),
     {type: 'frontend.accepted', to_status: 'frontend_accepted', occurred_at: accepted},
   ], accepted)
-  const drawer = page.getElementById('drawer-body').innerHTML
+  const drawer = page.drawerHTML()
   assert.match(drawer, /发起时间<\/span><span><time datetime="2026-12-14T08:00:00Z"/)
   assert.match(drawer, /前端验收通过<\/span><span><time datetime="2026-12-14T08:05:03Z"/)
   assert.match(drawer, /总用时<\/span><strong>5分 3秒/)

@@ -343,6 +343,151 @@ test("evidence pending is separate from verified in the task drawer", () => {
   assert.match(previousAttempt, /本轮尚无共享报告/);
 });
 
+test("task conversation history is read-only, multiline, and independent of task completion", () => {
+  const drawer = renderTestComponent("Drawer", {
+    detail: { ...DETAIL, task: { ...DETAIL.task, status: "frontend_accepted" } }, logFiles: [],
+  });
+  assert.match(drawer, /<h3>任务协作留言<\/h3>/);
+  assert.match(drawer, /正在读取留言/);
+  assert.doesNotMatch(drawer, /发送提问|发送变更请求/);
+
+  const messages = [
+    {
+      id: "old", kind: "question", status: "replied", attempt: 1,
+      text: "看看 <script>\n问题第二行", reply: "回复 <img>\n回复第二行",
+      submitted_at: "2026-12-25T01:20:00Z", finished_at: "2026-12-25T01:21:00Z",
+    },
+    { id: "queued", kind: "question", status: "queued", text: "Queued" },
+    { id: "running", kind: "question", status: "running", text: "Running" },
+    { id: "blocked", kind: "change", status: "blocked", attempt: 2, text: "Blocked" },
+    { id: "failed", kind: "change", status: "failed", attempt: 3, text: "Failed" },
+  ];
+  const history = renderTestComponent("ConversationHistory", { messages });
+  for (const expected of ["已回复", "已排队", "后端处理中", "处理受阻", "处理失败", "第 1 轮", "第 2 轮", "第 3 轮", "代码变更请求"]) {
+    assert.ok(history.includes(expected), expected);
+  }
+  assert.match(history, /看看 &lt;script&gt;\n问题第二行/);
+  assert.match(history, /回复 &lt;img&gt;\n回复第二行/);
+  assert.doesNotMatch(history, /<script|<img|<button|<textarea/);
+});
+
+test("Studio change decisions require server eligibility and keep delivery URLs safe", () => {
+  const pending = { id: "c1", kind: "change", text: "Add an endpoint", status: "queued", approve_change: true, reject_change: true };
+  const seen = {
+    receipt: { id: "c2", kind: "change", status: "replied", text: "Accepted", delivery: { task_id: "child <img>", pr_url: "https://example.test/repo/pull/42" } },
+    bad: { id: "c3", kind: "change", status: "failed", text: "Failed", delivery: { task_id: "child only", pr_url: "javascript:alert(1)" } },
+    relative: { id: "c4", kind: "change", status: "running", text: "Running", delivery: { pr_url: "//example.test/repo/pull/43" } },
+  };
+  const render = (messages, canApprove, props = {}) => renderTestComponent("ConversationHistory", {
+    messages, canApprove, onDecision() {}, ...props,
+  });
+  const disabled = render([pending], false);
+  assert.doesNotMatch(disabled, /在原会话执行/);
+  assert.match(disabled, /不执行此追加/);
+  assert.match(render([pending], true), /在原会话执行 · 创建独立待审 PR/);
+  assert.doesNotMatch(render([pending], "true"), /在原会话执行/);
+  assert.doesNotMatch(render([pending], true, { error: "unconfirmed" }), /在原会话执行|不执行此追加/);
+  assert.doesNotMatch(render([{ ...pending, kind: "question" }, { ...pending, status: "running" },
+    { ...pending, approve_change: 1, reject_change: "true" }], true), /在原会话执行|不执行此追加/);
+  const history = render(Object.values(seen), true);
+  assert.match(history, /child &lt;img&gt;/);
+  assert.match(history, /child only/);
+  assert.match(history, /href="https:\/\/example\.test\/repo\/pull\/42" target="_blank" rel="noopener noreferrer"/);
+  assert.doesNotMatch(history, /<img|javascript:|pull\/43|在原会话执行|不执行此追加/);
+});
+
+test("Studio approval confirms once and resolves a lost reply using durable delivery history", async (t) => {
+  const { watchTaskConversation } = loadModule().__test;
+  const path = "/handoff-studio/panel/api/tasks/parent%2F1/conversation";
+  const initial = { id: "change-1", kind: "change", status: "queued", approve_change: true, reject_change: true };
+  const views = [];
+  const posts = [];
+  const confirmations = [];
+  let finishPost;
+  let allowed = false;
+  let committed = false;
+  const priorConfirm = window.confirm;
+  const priorFetch = globalThis.fetch;
+  window.confirm = (value) => { confirmations.push(value); return allowed; };
+  globalThis.fetch = async (url, init) => {
+    if (init.method === "POST") {
+      posts.push([url, JSON.parse(init.body)]);
+      return new Promise((resolve, reject) => { finishPost = () => { committed = true; reject(new Error("lost response")); }; });
+    }
+    assert.equal(url, path);
+    return { ok: true, json: async () => ({ capabilities: { approve_change: true }, messages: [committed
+      ? { ...initial, status: "running", approve_change: false, reject_change: false, delivery: { task_id: "child-1" } }
+      : initial] }) };
+  };
+  const controller = watchTaskConversation("parent/1", (view) => views.push(view));
+  t.after(() => { controller.close(); window.confirm = priorConfirm; globalThis.fetch = priorFetch; });
+  await controller.refresh();
+  await controller.decide("approve", initial.id);
+  assert.match(confirmations[0], /不会合并、部署或访问线上数据/);
+  assert.equal(posts.length, 0, "cancelling the confirmation cannot POST");
+  allowed = true;
+  const write = controller.decide("approve", initial.id);
+  assert.equal(views.at(-1).acting.decision, "approve");
+  await controller.decide("approve", initial.id);
+  await controller.decide("reject", initial.id);
+  assert.deepEqual(posts, [[path + "/approve", { message_id: initial.id }]]);
+  finishPost();
+  await write;
+  assert.match(views.at(-1).decisionNote, /留言已批准/);
+  assert.equal(views.at(-1).messages[0].delivery.task_id, "child-1");
+  assert.equal(views.at(-1).acting, null);
+  await controller.decide("approve", initial.id);
+  assert.equal(posts.length, 1);
+});
+
+test("Studio can dismiss an ineligible change, but a lost decision cannot retry without a fresh GET", async (t) => {
+  const { watchTaskConversation } = loadModule().__test;
+  const initial = { id: "change-1", kind: "change", status: "queued", approve_change: false, reject_change: true };
+  const views = [];
+  const posts = [];
+  const confirmations = [];
+  let failGet = false;
+  let committed = false;
+  const priorConfirm = window.confirm;
+  const priorFetch = globalThis.fetch;
+  window.confirm = (value) => { confirmations.push(value); return true; };
+  globalThis.fetch = async (url, init) => {
+    if (init.method === "POST") {
+      posts.push([url, JSON.parse(init.body)]);
+      if (posts.length === 1) { failGet = true; throw new Error("network error"); }
+      committed = true;
+      return { ok: true, json: async () => ({ message: { ...initial, status: "blocked", reject_change: false } }) };
+    }
+    if (failGet) throw new Error("history unavailable");
+    return { ok: true, json: async () => ({ messages: [committed ? { ...initial, status: "blocked", reject_change: false } : initial] }) };
+  };
+  const controller = watchTaskConversation("parent", (view) => views.push(view));
+  t.after(() => { controller.close(); window.confirm = priorConfirm; globalThis.fetch = priorFetch; });
+  await controller.refresh();
+  await controller.decide("reject", initial.id);
+  assert.match(confirmations[0], /不执行这条代码变更请求/);
+  assert.equal(views.at(-1).error, "history unavailable");
+  await controller.decide("reject", initial.id);
+  assert.equal(posts.length, 1, "only retry after a successful GET");
+  failGet = false;
+  await controller.refresh();
+  assert.match(views.at(-1).decisionNote, /可手动重试/);
+  await controller.decide("reject", initial.id);
+  assert.deepEqual(posts, Array.from({ length: 2 }, () => ["/handoff-studio/panel/api/tasks/parent/conversation/reject", { message_id: initial.id }]));
+  assert.equal(views.at(-1).messages[0].status, "blocked");
+  assert.match(views.at(-1).decisionNote, /已标记为不执行/);
+});
+
+test("Studio linked change delivery keeps its PR but omits normal run, retry, and acceptance controls", () => {
+  const html = renderTestComponent("Drawer", {
+    detail: { ...DETAIL, task: { ...DETAIL.task, status: "failed", conversation_origin: { task_id: "parent" },
+      result: { pr_url: "https://example.test/pull/1" } } }, logFiles: [],
+  });
+  assert.match(html, /独立待审 PR/);
+  assert.match(html, /href="https:\/\/example\.test\/pull\/1"/);
+  assert.doesNotMatch(html, /执行…|重新入队|恢复推进|直接进入验收|任务协作留言/);
+});
+
 test("direct delivery and recovered advancement distinguish pending evidence from verification success", () => {
   const { acceptanceProgress } = loadModule().__test;
   const waiting = "awaiting_business_evidence";

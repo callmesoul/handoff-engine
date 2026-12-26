@@ -86,6 +86,15 @@
       "default": false,
       "description": "验收通过前需要本轮交付方提供的业务证据；自动检查摘要不能替代。"
     },
+    "conversation_origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "message_id"],
+      "properties": {
+        "task_id": { "$ref": "#/$defs/task_id" },
+        "message_id": { "type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$" }
+      }
+    },
     "required_secrets": {
       "type": "array",
       "maxItems": 50,

@@ -2636,7 +2636,6 @@ def test_auto_advance_sweep_uses_advance_and_records_history(env):
     assert fired == []
     assert all(record.get("error") is None for record in service._sweep_history)
 
-
 def test_create_task_from_panel_retries_after_short_id_collision(env, monkeypatch):
     existing_id = env.task["id"]
     fresh_id = "ho-20261226-0000000A"
@@ -2668,3 +2667,22 @@ def test_create_task_from_panel_retries_after_short_id_collision(env, monkeypatc
     assert created["requirement"] == "新增 /healthz 返回 200"
     assert env.store.peek(existing_id)["title"] == env.task["title"]
     assert len(list(env.store.event_dir(fresh_id).glob("*.json"))) == 1
+
+
+def test_task_conversation_role_and_idempotency(env, frontend_env):
+    task_id = env.task["id"]
+    front = frontend_env.base_url + f"/api/tasks/{task_id}/conversation"
+    back = env.base_url + f"/api/tasks/{task_id}/conversation"
+    original = env.store.peek(task_id)
+    payload = {"request_id": "retry-question", "kind": "question", "text": "How was this handled?"}
+    assert _get(front) == {"messages": [], "capabilities": {"change": False}}
+    assert _post(back, payload)[0] == 403
+    assert _post(front, {**payload, "session_id": "session-arbitrary"})[0] == 400
+    assert _post(front, {**payload, "kind": "change"})[0] == 400
+    status, first = _post(front, payload)
+    assert status == 200
+    assert _post(front, payload) == (200, first)
+    assert _post(front, {**payload, "text": "different"})[0] == 409
+    assert _get(back)["messages"] == [first["message"]]
+    assert not ({"session_id", "worker_id", "claim_id", "request_digest"} & first["message"].keys())
+    assert env.store.peek(task_id) == original

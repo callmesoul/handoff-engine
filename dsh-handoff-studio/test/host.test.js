@@ -11,7 +11,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, writeFile, mkdtemp, rm, readFile, stat } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, writeFile, mkdtemp, rm, readFile, stat, symlink, link } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -56,7 +58,7 @@ const effects = [];
 // 「插件卸载」那一条清理逻辑，不能把路由/引擎/webserver 一起停掉。
 const effectNames = [];
   const server = createServer((req, res) => {
-    const handler = routes[0]?.handler;
+    const handler = routes.at(-1)?.handler;
     if (handler) handler(req, res);
     else {
       res.writeHead(404);
@@ -336,15 +338,16 @@ const effectNames = [];
     // 这里换成一个不会与真引擎相撞的高位端口；需要真端口时由调用方显式传入。
     enginePort: options.enginePort ?? 8799,
     pythonPath: options.pythonPath ?? "",
-    engineRoot: options.engineRoot ?? (options.sessionIndexIds ? dir : ""),
+    engineRoot: options.engineRoot ?? (options.sessionIndexIds || options.strict ? dir : ""),
     engineModulePath: options.engineModulePath ?? "",
     agentPreset: "standard",
-    runTimeoutMs: 30_000,
+    runTimeoutMs: options.runTimeoutMs ?? 30_000,
     maxConcurrentRuns: options.maxConcurrentRuns ?? 1,
     // 与 Config 的 fallback 一致：任务会话默认不许被归档
     keepTaskSessions: options.keepTaskSessions ?? true,
   };
 
+  options.beforeApply?.(ctx, dir);
   apply(ctx, config);
 
   t.after(async () => {
@@ -1994,4 +1997,473 @@ test("/evidence/draft refuses to run without an llm service", async (t) => {
   assert.equal(response.status, 400);
   const body = await response.json();
   assert.equal(body.ok, false);
+});
+
+const questionSessionId = "session-aaaaaaaa-1111-4222-8333-000000000001";
+const otherQuestionSessionId = "session-aaaaaaaa-1111-4222-8333-000000000002";
+const questionRoute = "/agent/question";
+
+async function withQuestionHost(t, options = {}) {
+  const events = [];
+  const guards = new Set();
+  const deliveries = [];
+  const resolutions = [];
+  const listeners = new EventEmitter();
+  let cwd, mode;
+  const definitions = new Map(["read", "edit", "write", "grep", "glob"].map((name) => [name, { name }]));
+  let idle;
+  let queued;
+  let busy = options.busy ?? false;
+  let flushes = 0;
+  let turn = 1;
+  const append = (type, data) => {
+    const event = { type, data, seq: events.length };
+    events.push(event);
+    return event;
+  };
+  const historyAssistant = (text) => append("assistant/message", {
+    turn, step: 1, message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+  append("turn/start", { turn });
+  historyAssistant("stale prior answer");
+  append("turn/end", { turn, reason: { kind: "completed" } });
+
+  const agent = {
+    id: questionSessionId,
+    session: {
+      id: questionSessionId,
+      get seq() { return events.length; },
+      append(type, data) {
+        if (!options.failProjection && type === "workspace-root/change") cwd = data.cwd;
+        if (!options.failProjection && type === "sandbox/mode") mode = data.mode;
+        const event = append(type, data);
+        listeners.emit("session/event", this, event);
+      },
+    },
+    inbox: {
+      nextTurn: [], nextStep: [],
+      remove(id) {
+        const next = this.nextTurn.filter((item) => item.id !== id);
+        if (next.length === this.nextTurn.length) return false;
+        this.nextTurn = next;
+        return true;
+      },
+    },
+    get status() { return busy ? "running" : "idle"; },
+    async runMaintenance(task) {
+      if (busy) throw new Error("agent already has active work");
+      const result = await task(new AbortController().signal);
+      if (queued) {
+        busy = true;
+        idle = Promise.withResolvers();
+        this.session.append("turn/start", { turn: ++turn });
+        this.session.append("user/message", queued);
+        this.inbox.nextTurn.length = 0;
+        queued = null;
+      }
+      return result;
+    },
+    followup(message) {
+      assert.equal(guards.size, 1, "guard must be installed before admission");
+      deliveries.push(message);
+      queued = message;
+      this.inbox.nextTurn.push(message);
+      append("agent/inbox/spliced", { target: "next-turn", start: 0, inserted: [message] });
+    },
+    whenIdle() { return idle?.promise ?? Promise.resolve(); },
+    cancel(reason, config) { assert.equal(reason.kind, "user"); assert.equal(config.keepInbox, true); },
+  };
+  const invokeTool = (sessionId, name, callback, args, overrides = {}) => {
+    for (const guard of guards) {
+      const denial = guard({ name, agent: sessionId === questionSessionId ? agent : { id: sessionId },
+        definition: definitions.get(name), arguments: args, ...overrides });
+      if (denial) return denial;
+    }
+    callback?.();
+    return undefined;
+  };
+  const finish = ({ steer = false, manualNext = false, text = "precise question answer" } = {}) => {
+    if (steer) agent.session.append("user/message", { role: "user", source: { kind: "user", rpcId: "manual-steer" } });
+    agent.session.append("assistant/message", { turn, step: 1, message: { role: "assistant", content: [{ type: "text", text }] } });
+    agent.session.append("turn/end", { turn, reason: { kind: "completed" } });
+    if (manualNext) {
+      agent.session.append("turn/start", { turn: ++turn });
+      agent.session.append("user/message", { role: "user", source: { kind: "user", rpcId: "manual-queue" } });
+      agent.session.append("assistant/message", { turn, step: 1, message: { role: "assistant", content: [{ type: "text", text: "unrelated answer from subsequent manual turn" }] } });
+      agent.session.append("turn/end", { turn, reason: { kind: "completed" } });
+    }
+    busy = false;
+    idle.resolve();
+  };
+  const host = await withPlugin(t, {
+    ...options,
+    beforeApply(ctx, dir) {
+      cwd = dir;
+      mode = "danger-full-access";
+      ctx.sessionController.resolveAgent = async (id) => {
+        resolutions.push(id);
+        if (options.busyOnResolve) busy = true;
+        return { agent };
+      };
+      ctx.sessionController.state = async ({ sessionId }) => {
+        if (sessionId !== questionSessionId) throw Object.assign(new Error("session missing"), { code: "session/not-found" });
+        return { active: true, running: busy, queue: [], pendingInput: [], cursor: events.length - 1 };
+      };
+      ctx.sessionController.events = async ({ address, throughSeq, beforeSeq }) => {
+        assert.equal(address.sessionId, questionSessionId);
+        const end = Math.min(throughSeq + 1, beforeSeq);
+        const start = Math.max(0, end - 4);
+        return { hasMore: start > 0, records: events.slice(start, end).map((event) => ({ type: "event", event })) };
+      };
+      ctx.sessions.flush = async () => { flushes++; return true; };
+      const tools = options.noTools ? undefined : {
+        guard(callback) { guards.add(callback); return () => guards.delete(callback); },
+        get(name) { return definitions.get(name); },
+      };
+      const fs = options.plainFs ? {} : { sandboxMode: "danger-full-access" };
+      const sandboxPolicy = { resolve: () => ({ mode, sessionId: questionSessionId, workspaceRoot: cwd,
+        additionalWritableRoots: options.extraWritableRoot ? [dir] : undefined }) };
+      const workingDirectory = { get: () => cwd, host: () => options.remoteHost };
+      ctx[Symbol.for("cordis.root")] = {
+        get: (key, strict) => {
+          if (key === "sessionAutoResume") {
+            assert.equal(strict, false, "inspect even a provisioned but not ready restore service");
+            if (options.failedRestoreLookup) throw new Error("restore lookup failed");
+            return options.autoResume;
+          }
+          return ({ tools, sessions: ctx.sessions, sessionController: ctx.sessionController,
+            fs, sandboxPolicy, workingDirectory })[key];
+        },
+        on(name, callback) { listeners.on(name, callback); return () => listeners.off(name, callback); },
+      };
+    },
+  });
+  const post = (requestId = "message-1", prompt = "What did we decide?", resumeSessionId = questionSessionId) =>
+    host.call(questionRoute, {
+      method: "POST", headers: host.auth, body: JSON.stringify({ requestId, resumeSessionId, prompt }),
+    });
+  const get = async (id = "message-1") => (await host.call(`${questionRoute}/${id}`, { headers: host.auth })).json();
+  const poll = async (state, id) => {
+    let body;
+    for (let i = 0; i < 100; i++) {
+      body = await get(id);
+      if (body.state === state) return body;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+    assert.fail(`Expected question state ${state}, got ${JSON.stringify(body)}`);
+  };
+  return { ...host, post, get, poll, agent, guards, deliveries, resolutions, invokeTool, finish, flushes: () => flushes,
+    runtimeState: () => ({ cwd, mode }) };
+}
+
+test("questions require bearer auth, a stable request ID and the exact existing session", async (t) => {
+  const host = await withQuestionHost(t);
+  assert.equal((await host.call(questionRoute, { method: "POST", body: "{}" })).status, 401);
+  assert.equal((await host.call(`${questionRoute}/message-1`)).status, 401);
+  assert.equal((await host.post("../bad")).status, 400);
+  assert.equal((await host.post("message-1", "Question", "run-not-a-session")).status, 400);
+  const missing = await host.post("message-1", "Question", otherQuestionSessionId);
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).code, "question/session-not-found");
+  assert.deepEqual(host.resolutions, []);
+  assert.deepEqual(host.deliveries, []);
+});
+
+test("questions fail closed without a root tool guard", async (t) => {
+  const host = await withQuestionHost(t, { noTools: true });
+  const response = await host.post();
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, "question/unavailable");
+  assert.deepEqual(host.resolutions, []);
+  assert.deepEqual(host.deliveries, []);
+});
+
+test("questions reject busy sessions, including a native turn starting during resolution", async (t) => {
+  for (const options of [{ busy: true }, { busyOnResolve: true }]) {
+    const host = await withQuestionHost(t, options);
+    const response = await host.post();
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "question/busy");
+    assert.equal((await host.get()).code, "question/not-found");
+    assert.equal(host.guards.size, 0);
+    assert.deepEqual(host.deliveries, []);
+  }
+});
+
+test("question replay correlates only its exact turn and never runs or mutates another session", async (t) => {
+  const host = await withQuestionHost(t);
+  const accepted = await host.post();
+  assert.equal(accepted.status, 202);
+  assert.equal((await accepted.json()).sessionId, questionSessionId);
+  assert.deepEqual(host.resolutions, [questionSessionId]);
+  assert.equal(host.prompts.length, 0, "async native client admission must not be used");
+  assert.equal(host.deliveries.length, 1);
+  assert.match(host.deliveries[0].content[0].text, /existing conversation/);
+  assert.equal((await host.post()).status, 200);
+  const mismatched = await host.post("message-1", "Not the same prompt");
+  assert.equal(mismatched.status, 409);
+  assert.equal((await mismatched.json()).code, "question/request-conflict");
+  const run = await host.call("/agent/run", {
+    method: "POST", headers: host.auth,
+    body: JSON.stringify({ cwd: host.dir, prompt: "implement", resumeSessionId: questionSessionId }),
+  });
+  assert.equal(run.status, 409);
+  assert.equal((await run.json()).code, "question/busy");
+  let unrelatedCalls = 0;
+  assert.equal(host.invokeTool(otherQuestionSessionId, "bash", () => unrelatedCalls++), undefined);
+  assert.equal(unrelatedCalls, 1);
+  host.finish({ manualNext: true });
+  assert.equal((await host.poll("completed")).answer, "precise question answer");
+  assert.equal(host.guards.size, 0);
+  assert.equal(host.flushes(), 1);
+  assert.deepEqual(host.ctx.sessionData.openCalls, []);
+  assert.equal(host.deliveries.length, 1);
+});
+
+test("question tools, PTC programs and subagents are denied across plugin unload", async (t) => {
+  const host = await withQuestionHost(t);
+  assert.equal((await host.post()).status, 202);
+  const stop = host.effects[host.effectNames.indexOf("handoff-studio: question admission")];
+  stop();
+  apply(host.ctx, host.config);
+  const recovered = await host.post();
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).state, "running");
+  let executed = 0;
+  for (const name of ["bash", "run_code", "subagent"]) {
+    assert.match(host.invokeTool(questionSessionId, name, () => executed++), /Tool execution is disabled/);
+  }
+  assert.equal(executed, 0);
+  assert.equal(host.guards.size, 1);
+  host.finish();
+  const done = await host.poll("blocked");
+  assert.match(done.error, /attempted to call tools/);
+  assert.equal(done.answer, undefined);
+  assert.equal(host.guards.size, 0);
+  assert.equal(host.deliveries.length, 1);
+});
+
+test("question does not return a same-turn manual steer's answer", async (t) => {
+  const host = await withQuestionHost(t);
+  assert.equal((await host.post()).status, 202);
+  host.finish({ steer: true });
+  const done = await host.poll("blocked");
+  assert.match(done.error, /Another prompt entered the same turn/);
+  assert.equal(done.answer, undefined);
+});
+
+test("question deadline reports blocked without dropping the tool guard until idle", async (t) => {
+  const host = await withQuestionHost(t, { runTimeoutMs: 15 });
+  assert.equal((await host.post()).status, 202);
+  assert.match((await host.poll("blocked")).error, /timed out/);
+  assert.equal(host.guards.size, 1);
+  assert.match(host.invokeTool(questionSessionId, "run_code"), /Tool execution is disabled/);
+  host.finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(host.guards.size, 0);
+  assert.match((await host.get()).error, /timed out/);
+});
+
+test("question after in-memory reset recovers exact history, or blocks without replay if admission is unknown", async (t) => {
+  const host = await withQuestionHost(t);
+  assert.equal((await host.post()).status, 202);
+  host.finish({ manualNext: true });
+  assert.equal((await host.poll("completed")).answer, "precise question answer");
+  const root = host.ctx[Symbol.for("cordis.root")];
+  // Replace root's identity to simulate loss of the process-local coordinator.
+  host.ctx[Symbol.for("cordis.root")] = { get: root.get };
+  apply(host.ctx, host.config);
+  assert.equal((await (await host.post()).json()).answer, "precise question answer");
+  const original = host.ctx.sessionController.events;
+  host.ctx.sessionController.events = async () => ({ hasMore: false, records: [] });
+  const unknown = await host.get();
+  assert.equal(unknown.state, "blocked");
+  assert.equal(unknown.answer, undefined);
+  assert.equal((await host.post()).status, 200);
+  assert.equal(host.deliveries.length, 1);
+  host.ctx.sessionController.events = original;
+});
+
+const strictTaskId = "ho-change-test";
+const strictRequestId = `handoff-${strictTaskId}-1`;
+
+async function withStrictHost(t, options = {}) {
+  const host = await withQuestionHost(t, { studioConcurrency: 1, ...options, strict: true });
+  const repo = join(host.dir, "fixture-repo");
+  const supplied = join(host.dir, ".handoff-run", "worktrees", strictTaskId, "attempt-1");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+  await mkdir(repo);
+  await mkdir(join(supplied, ".."), { recursive: true });
+  git("init");
+  await writeFile(join(repo, "main.js"), "export const fixture = 1;\n");
+  git("add", "main.js");
+  git("-c", "user.name=Studio Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture");
+  git("worktree", "add", "-b", `studio/${strictTaskId}/attempt-1`, supplied);
+  const worktree = realpathSync.native(supplied);
+  const submit = (overrides = {}) => host.call("/agent/run", {
+    method: "POST", headers: host.auth,
+    body: JSON.stringify({ strictResume: true, requestId: strictRequestId, resumeSessionId: questionSessionId,
+      cwd: supplied, taskId: strictTaskId, attempt: 1, sandbox: "workspace-write", prompt: "Change only fixture", ...overrides }),
+  });
+  const status = async (id) => (await host.call(`/agent/run/${id}`, { headers: host.auth })).json();
+  const finished = async (id) => {
+    for (let index = 0; index < 100; index++) {
+      const body = await status(id);
+      if (body.phase === "finished") return body;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+    assert.fail("Expected strict run to finish");
+  };
+  return { ...host, worktree, repo, submit, status, finished };
+}
+
+test("strict run requires advertised capabilities, the exact session and the real engine linked worktree", async (t) => {
+  const host = await withStrictHost(t);
+  const health = await (await host.call("/health")).json();
+  assert.equal(health.capabilities.strictResume, true);
+  assert.equal((await host.call("/agent/run", { method: "POST", body: "{}" })).status, 401);
+  assert.equal((await host.submit({ cwd: host.repo })).status, 400);
+  assert.equal((await host.submit({ attempt: 2 })).status, 400);
+  assert.equal((await host.submit({ sandbox: "danger-full-access" })).status, 400);
+  assert.equal((await host.submit({ requestId: "different" })).status, 400);
+  assert.equal((await host.submit({ provider: "override" })).status, 400);
+  const missing = await host.submit({ resumeSessionId: otherQuestionSessionId });
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).code, "run/session-not-found");
+  assert.deepEqual(host.resolutions, []);
+  assert.equal(host.guards.size, 0);
+  assert.deepEqual(host.deliveries, []);
+});
+
+test("strict run rejects busy, remote, or ineffective sandbox before dispatch", async (t) => {
+  for (const [options, expected] of [
+    [{ busyOnResolve: true }, 409], [{ plainFs: true }, 503], [{ remoteHost: { id: "remote" } }, 503],
+    [{ failProjection: true }, 503], [{ extraWritableRoot: true }, 503],
+  ]) {
+    const host = await withStrictHost(t, options);
+    const response = await host.submit();
+    assert.equal(response.status, expected);
+    assert.deepEqual(host.runtimeState(), { cwd: host.dir, mode: "danger-full-access" });
+    assert.equal(host.guards.size, 0);
+    assert.deepEqual(host.deliveries, []);
+    assert.equal(host.prompts.length, 0);
+  }
+});
+
+test("strict run scopes native tools, deduplicates and attributes only its own result across reload", async (t) => {
+  const host = await withStrictHost(t);
+  const outside = join(host.repo, "main.js");
+  await symlink(host.repo, join(host.worktree, "escape"), "junction");
+  await link(outside, join(host.worktree, "hard-link"));
+  const accepted = await host.submit();
+  assert.equal(accepted.status, 202);
+  const { runId, strictResume, sessionId } = await accepted.json();
+  assert.equal(strictResume, true);
+  assert.equal(sessionId, questionSessionId);
+  assert.deepEqual(host.resolutions, [questionSessionId]);
+  assert.deepEqual(host.runtimeState(), { cwd: host.worktree, mode: "workspace-write" });
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.prompts.length, 0);
+  assert.equal(host.ctx.sessionData.created?.length ?? 0, 0);
+  assert.equal((await host.post()).status, 409);
+  const deny = (name, args, overrides) => assert.match(host.invokeTool(questionSessionId, name, undefined, args, overrides), /isolated worktree/);
+  for (const name of ["pwsh", "web_fetch", "run_code", "subagent", "apply_patch"]) deny(name, {});
+  deny("read", { file_path: outside });
+  deny("read", { file_path: "main.js" });
+  deny("grep", { pattern: "fixture", path: host.worktree });
+  deny("glob", { pattern: "**/*" });
+  deny("read", { file_path: join(host.worktree, "escape", "main.js") });
+  deny("read", { file_path: join(host.worktree, "hard-link") });
+  deny("read", { file_path: join(host.worktree, ".git") });
+  deny("read", { file_path: join(host.worktree, "main.js") }, { host: { id: "remote" } });
+  deny("read", { file_path: join(host.worktree, "main.js") }, { definition: { name: "read" } });
+  deny("edit", { file_path: join(host.worktree, "main.js"), sandbox_permissions: "danger-full-access" });
+  deny("grep", { pattern: "fixture", path: outside });
+  assert.equal(host.invokeTool(questionSessionId, "read", undefined, { file_path: join(host.worktree, "main.js") }), undefined);
+  assert.equal(host.invokeTool(questionSessionId, "write", undefined, { file_path: join(host.worktree, "new.js"), content: "sample" }), undefined);
+  assert.equal(host.invokeTool(questionSessionId, "glob", undefined, { path: host.worktree, pattern: "**/*.js" }), undefined);
+  assert.equal(host.invokeTool(questionSessionId, "grep", undefined, { path: join(host.worktree, "main.js"), pattern: "fixture" }), undefined);
+  assert.equal(host.invokeTool(otherQuestionSessionId, "pwsh"), undefined);
+  apply(host.ctx, host.config);
+  const replay = await host.submit();
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).runId, runId);
+  assert.equal((await host.submit({ prompt: "changed" })).status, 409);
+  assert.equal(host.deliveries.length, 1);
+  host.finish({ manualNext: true, text: "verified strict response" });
+  const done = await host.finished(runId);
+  assert.equal(done.text, "verified strict response");
+  assert.equal(done.error, null);
+  assert.equal(done.strictResume, true);
+  assert.deepEqual(host.runtimeState(), { cwd: host.dir, mode: "danger-full-access" });
+  assert.equal(host.guards.size, 0);
+});
+
+test("strict run re-arms unknown hard-restart receipts without replaying or allowing tools", async (t) => {
+  const host = await withStrictHost(t);
+  const accepted = await host.submit({ sandbox: "read-only" });
+  assert.equal(accepted.status, 202);
+  const { runId } = await accepted.json();
+  assert.match(host.invokeTool(questionSessionId, "write", undefined, { file_path: join(host.worktree, "main.js"), content: "no" }), /isolated worktree/);
+  const root = host.ctx[Symbol.for("cordis.root")];
+  host.guards.clear();
+  host.ctx[Symbol.for("cordis.root")] = { get: root.get, on: root.on };
+  apply(host.ctx, host.config);
+  const replay = await host.submit({ sandbox: "read-only" });
+  assert.equal(replay.status, 200);
+  const body = await replay.json();
+  assert.equal(body.runId, runId);
+  assert.equal(body.phase, "finished");
+  assert.match(body.error, /not replayed/);
+  assert.equal(body.text, "");
+  assert.equal(host.deliveries.length, 1);
+  assert.match(host.invokeTool(questionSessionId, "read", undefined, { file_path: join(host.worktree, "main.js") }), /isolated worktree/);
+  host.finish({ text: "late text after simulated process loss" });
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+
+test("strict run rejects same-turn steering and keeps its scope until native drain", async (t) => {
+  const host = await withStrictHost(t);
+  const accepted = await host.submit();
+  assert.equal(accepted.status, 202);
+  const { runId } = await accepted.json();
+  assert.equal((await host.status(runId)).phase, "running");
+  host.agent.session.append("user/message", { role: "user", source: { kind: "user", rpcId: "manual-steer" } });
+  assert.match(host.invokeTool(questionSessionId, "read", undefined, { file_path: join(host.worktree, "main.js") }), /isolated worktree/);
+  host.finish({ text: "unrelated steered reply" });
+  const done = await host.finished(runId);
+  assert.equal(done.text, "");
+  assert.match(done.error, /Concurrent input/);
+  assert.equal(host.guards.size, 0);
+});
+
+
+test("question and strict run fail closed on native auto-resume or unverifiable restore policy", async (t) => {
+  const fixtures = [
+    [{ autoResume: { config: { policy: "resume", unsettledPolicy: "ask" } } }, 409],
+    [{ autoResume: { config: { policy: "off", unsettledPolicy: "ask" } } }, 409],
+    [{ autoResume: {} }, 503],
+    [{ failedRestoreLookup: true }, 503],
+  ];
+  for (const [options, status] of fixtures) {
+    const host = await withStrictHost(t, options);
+    const health = await (await host.call("/health")).json();
+    assert.deepEqual(health.capabilities, { question: false, strictResume: false });
+    const question = await host.post();
+    assert.equal(question.status, status);
+    assert.equal((await question.json()).code, status === 409 ? "question/unsafe-restore" : "question/unavailable");
+    const change = await host.submit();
+    assert.equal(change.status, status);
+    assert.equal((await change.json()).code, status === 409 ? "run/unsafe-restore" : "run/unavailable");
+    assert.deepEqual(host.resolutions, []);
+    assert.deepEqual(host.deliveries, []);
+    assert.equal(host.guards.size, 0);
+  }
+  const host = await withStrictHost(t, { autoResume: { config: { policy: "off", unsettledPolicy: "off" } } });
+  const health = await (await host.call("/health")).json();
+  assert.deepEqual(health.capabilities, { question: true, strictResume: true });
+  assert.equal((await host.post()).status, 202);
+  host.finish();
+  assert.equal((await host.poll("completed")).answer, "precise question answer");
 });

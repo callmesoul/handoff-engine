@@ -183,7 +183,7 @@ test('FIXED_SHIM: contains no launch-time value and uses positional parameters',
   assert.doesNotMatch(FIXED_SHIM, /handoffctl|frontend|127\.0\.0\.1/)
 })
 
-test('FIXED_SHIM: expands a leading ~/ on every argument (program and --root)', async () => {
+test('FIXED_SHIM: expands a leading ~/ on every argument (program and --root)', { skip: process.platform === 'win32' && 'executes /bin/bash; covered by the Linux suite' }, async () => {
   // Execute the shim with a fake HOME and echo each positional arg verbatim.
   const { execFileSync } = await import('node:child_process')
   // Override `exec` with a function so the shim's final `exec "$@"` prints the

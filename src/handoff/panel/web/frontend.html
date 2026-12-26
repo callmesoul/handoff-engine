@@ -121,6 +121,16 @@
   .event { position: relative; padding: 0 0 12px; }
   .event::before { content: ""; position: absolute; top: 6px; left: -20px; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
   .event-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .conversation-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .conversation-head h3 { margin: 0; }
+  .conversation-head button { font-size: 12px; padding: 3px 9px; }
+  .conversation-list { list-style: none; padding: 0; margin: 8px 0 12px; display: grid; gap: 8px; }
+  .conversation-item { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .conversation-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .conversation-text, .conversation-feedback { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .conversation-reply { margin-top: 8px; padding-left: 9px; border-left: 2px solid var(--line); }
+  #conversation-kind { width: auto; max-width: 100%; }
+  #conversation-form .form-row { margin-bottom: 8px; }
 
   .overlay { display: none; position: fixed; inset: 0; z-index: 60; align-items: center; justify-content: center; padding: 14px; background: #000a; }
   .overlay.show { display: flex; }
@@ -224,7 +234,34 @@
     <span class="chip" id="drawer-status"></span>
     <button id="drawer-close" aria-label="关闭详情">✕</button>
   </div>
-  <div class="drawer-body" id="drawer-body"></div>
+  <div class="drawer-body" id="drawer-body">
+    <div id="drawer-detail"></div>
+    <section class="section" id="task-conversation" aria-labelledby="conversation-title" hidden>
+      <div class="conversation-head">
+        <h3 id="conversation-title">任务协作留言</h3>
+        <button type="button" id="conversation-refresh">刷新留言</button>
+      </div>
+      <div class="action-note conversation-feedback" id="conversation-loading" role="status"></div>
+      <form id="conversation-form">
+        <div class="form-row" id="conversation-kind-row" hidden>
+          <label for="conversation-kind">留言类型</label>
+          <select id="conversation-kind">
+            <option value="question">只读提问（不改代码）</option>
+            <option value="change">请求后端修改代码</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="conversation-text" id="conversation-text-label">只读提问（不改代码）</label>
+          <textarea id="conversation-text" rows="3" required aria-describedby="conversation-hint" placeholder="写下要问后端的问题…"></textarea>
+          <div class="hint" id="conversation-hint">请勿填写密钥等敏感信息。留言与任务验收分别处理。</div>
+        </div>
+        <div class="action-row"><button class="primary" type="submit" id="conversation-send" disabled>发送提问</button></div>
+        <div class="action-note conversation-feedback" id="conversation-feedback" role="status"></div>
+      </form>
+      <ol class="conversation-list" id="conversation-list" aria-label="留言历史" role="list"></ol>
+    </section>
+    <div id="drawer-detail-rest"></div>
+  </div>
 </aside>
 
 <div class="overlay" id="new-task-overlay" role="dialog" aria-modal="true" aria-labelledby="new-task-title">
@@ -469,6 +506,11 @@ let totalTasks = 0;
 let pageSize = 20;
 let selectedTask = null;
 let drawerRequest = 0;
+// Keep drafts and unconfirmed request IDs through drawer switches and task polling.
+const taskConversations = new Map();
+const CONVERSATION_TEXT_BYTES = 16384;
+const conversationTextEncoder = new TextEncoder();
+let renderedConversationMessages = null;
 let secretEditTaskId = null;
 let secretEditRequirements = [];
 let pendingCancelTaskId = null;
@@ -805,13 +847,16 @@ async function openDrawer(taskId) {
   byId("drawer-title").textContent = taskId;
   byId("drawer-status").textContent = "加载中";
   byId("drawer-status").className = "chip";
-  byId("drawer-body").innerHTML = `<div class="empty">读取任务 ${escapeHtml(taskId)} …</div>`;
+  byId("task-conversation").hidden = true;
+  byId("drawer-detail-rest").replaceChildren();
+  byId("drawer-detail").innerHTML = `<div class="empty">读取任务 ${escapeHtml(taskId)} …</div>`;
   renderTasks();
   await refreshDrawer(true);
 }
 
 function closeDrawer() {
   selectedTask = null;
+  byId("task-conversation").hidden = true;
   drawerRequest += 1;
   byId("drawer").classList.remove("show");
   byId("drawer").setAttribute("aria-hidden", "true");
@@ -833,13 +878,253 @@ async function refreshDrawer(explicit) {
       frontendAcceptedAt: data.frontend_accepted_at
     };
     renderDrawer();
+    if (selectedTask.task.conversation_origin) byId("task-conversation").hidden = true;
+    else if (byId("task-conversation").hidden) openTaskConversation(taskId);
   } catch (error) {
     if (requestId !== drawerRequest) return;
     if (explicit) toast(`加载任务失败：${error.message}`, true);
     if (selectedTask && !selectedTask.task) {
-      byId("drawer-body").innerHTML = `<div class="empty">加载失败：${escapeHtml(error.message)}</div>`;
+      byId("drawer-detail").innerHTML = `<div class="empty">加载失败：${escapeHtml(error.message)}</div>`;
     }
   }
+}
+
+const conversationStatuses = new Map([
+  ["queued", ["已排队", "st-open"]],
+  ["running", ["后端处理中", "st-in_progress"]],
+  ["replied", ["已回复", "st-frontend_accepted"]],
+  ["failed", ["处理失败", "st-failed"]],
+  ["blocked", ["处理受阻", "st-in_progress"]],
+]);
+
+function taskConversation(taskId) {
+  if (!taskConversations.has(taskId)) {
+    taskConversations.set(taskId, {
+      messages: null, loading: false, loadError: "", readVersion: 0, canChange: false,
+      text: "", kind: "question", pending: new Map(), sending: false, feedback: "", failed: false,
+    });
+  }
+  return taskConversations.get(taskId);
+}
+
+function conversationPath(taskId) {
+  return `/api/tasks/${encodeURIComponent(taskId)}/conversation`;
+}
+
+function conversationNode(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function conversationTime(label, value) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  const time = conversationNode("time", "", `${label} ${localTime.format(timestamp)}`);
+  time.dateTime = value;
+  return time;
+}
+
+function conversationPrUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password ? url.href : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function conversationDelivery(delivery) {
+  const id = typeof delivery?.task_id === "string" ? delivery.task_id.trim() : "";
+  const pr = conversationPrUrl(delivery?.pr_url);
+  if (!id && !pr) return null;
+  const node = conversationNode("div", "conversation-reply conversation-text");
+  node.append(conversationNode("div", "event-meta", "独立变更交付"));
+  if (id) node.append(conversationNode("div", "mono", `交付任务：${id}`));
+  if (pr) {
+    const link = conversationNode("a", "", "查看待审 PR");
+    link.href = pr;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    node.append(link);
+  }
+  return node;
+}
+
+function conversationMessageRow(message) {
+  const row = conversationNode("li", "conversation-item");
+  const meta = conversationNode("div", "conversation-meta");
+  const [label, style] = conversationStatuses.get(message.status) ?? ["状态未知", ""];
+  const awaitingApproval = message.kind === "change" && message.status === "queued";
+  meta.append(conversationNode("strong", "", message.kind === "change" ? "代码变更请求" : "只读提问"));
+  meta.append(conversationNode("span", `chip ${style}`, awaitingApproval ? "已排队 · 待后端批准" : label));
+  const attempt = message.attempt ?? message.submitted_attempt;
+  const submitted = conversationTime("提交", message.submitted_at);
+  const finished = conversationTime("结束", message.finished_at);
+  if (Number.isInteger(attempt) && attempt > 0) meta.append(conversationNode("span", "event-meta", `第 ${attempt} 轮`));
+  if (submitted) meta.append(submitted);
+  if (finished) meta.append(finished);
+  row.append(meta, conversationNode("div", "conversation-text", typeof message.text === "string" ? message.text : ""));
+  if (typeof message.reply === "string" && message.reply.trim()) {
+    const reply = conversationNode("div", "conversation-reply");
+    reply.append(conversationNode("div", "event-meta", "后端回复"), conversationNode("div", "conversation-text", message.reply));
+    row.append(reply);
+  }
+  const delivery = conversationDelivery(message.delivery);
+  if (delivery) row.append(delivery);
+  return row;
+}
+
+function setConversationText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function paintTaskConversation(taskId) {
+  if (selectedTask?.id !== taskId || byId("task-conversation").hidden) return;
+  const state = taskConversation(taskId);
+  if (renderedConversationMessages !== state.messages) {
+    byId("conversation-list").replaceChildren(...(state.messages || []).map(conversationMessageRow));
+    renderedConversationMessages = state.messages;
+  }
+  const loading = byId("conversation-loading");
+  loading.classList.toggle("check-fail", Boolean(state.loadError));
+  setConversationText(loading, state.loadError
+    ? `读取留言失败：${state.loadError}`
+    : state.messages === null ? "正在读取留言…" : !state.messages.length ? "暂无协作留言。" : "");
+  byId("conversation-refresh").disabled = state.loading || state.sending;
+
+  const change = state.kind === "change";
+  const kind = byId("conversation-kind");
+  byId("conversation-kind-row").hidden = !state.canChange && !change;
+  kind.options[1].disabled = !state.canChange;
+  kind.disabled = state.sending;
+  if (kind.value !== state.kind) kind.value = state.kind;
+  const text = byId("conversation-text");
+  if (text.value !== state.text) text.value = state.text;
+  text.readOnly = state.sending;
+  setConversationText(byId("conversation-text-label"), change ? "代码变更说明" : "只读提问（不改代码）");
+  text.placeholder = change ? "说明希望后端修改什么…" : "写下要问后端的问题…";
+  setConversationText(byId("conversation-hint"), change
+    ? "需要后端手动批准，批准后在原会话执行并创建独立待审 PR，不会合并或部署。请勿填写敏感信息。"
+    : "请勿填写密钥等敏感信息。留言与任务验收分别处理。");
+  const tooLong = conversationTextEncoder.encode(state.text).length > CONVERSATION_TEXT_BYTES;
+  const send = byId("conversation-send");
+  send.disabled = state.sending || state.messages === null || !state.text.trim() || tooLong || (change && !state.canChange);
+  send.textContent = state.sending ? "发送中…" : change ? "发送变更请求" : "发送提问";
+  const feedback = byId("conversation-feedback");
+  feedback.classList.toggle("check-fail", state.failed || tooLong || (change && !state.canChange));
+  setConversationText(feedback, tooLong ? "留言超过 16 KB，请缩短后再发送。"
+    : change && !state.canChange ? "后端未开放代码变更请求，请手动切换为只读提问。"
+    : state.feedback);
+}
+
+function openTaskConversation(taskId) {
+  byId("conversation-list").replaceChildren();
+  renderedConversationMessages = null;
+  byId("task-conversation").hidden = false;
+  taskConversation(taskId).canChange = false;
+  paintTaskConversation(taskId);
+  refreshTaskConversation(taskId);
+}
+
+function conversationDraftKey(kind, text) {
+  return JSON.stringify([kind, text]);
+}
+
+function confirmConversationSubmission(state, key, message) {
+  state.pending.delete(key);
+  if (key !== conversationDraftKey(state.kind, state.text)) return;
+  state.text = "";
+  state.kind = "question";
+  state.feedback = message.status === "queued"
+    ? message.kind === "change" ? "已提交并排队，等待后端手动批准。" : "已提交并排队，等待后端处理。"
+    : "已提交，处理状态见留言历史。";
+  state.failed = false;
+}
+
+async function refreshTaskConversation(taskId) {
+  const state = taskConversation(taskId);
+  if (state.loading || state.sending) return;
+  state.loading = true;
+  const version = state.readVersion;
+  paintTaskConversation(taskId);
+  try {
+    const data = await api(conversationPath(taskId));
+    if (state.readVersion !== version) return;
+    if (!Array.isArray(data.messages)) throw new Error("返回的留言记录无效");
+    const messages = data.messages.filter((message) => message && typeof message.id === "string");
+    if (JSON.stringify(messages) !== JSON.stringify(state.messages)) state.messages = messages;
+    state.canChange = data.capabilities?.change === true;
+    state.loadError = "";
+    // A GET can confirm a request even if its POST response was lost.
+    if (state.pending.size) {
+      const submitted = new Map(messages.map((message) => [message.request_id, message]));
+      for (const [key, requestId] of state.pending) {
+        if (submitted.has(requestId)) confirmConversationSubmission(state, key, submitted.get(requestId));
+      }
+    }
+  } catch (error) {
+    if (state.readVersion === version) {
+      state.canChange = false;
+      state.loadError = error.message;
+    }
+  } finally {
+    state.loading = false;
+    paintTaskConversation(taskId);
+  }
+}
+
+function conversationRequestId() {
+  // randomUUID is secure-context only; getRandomValues is also available in standalone HTTP.
+  return globalThis.crypto.randomUUID?.() ?? Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function submitTaskConversation(event) {
+  event.preventDefault();
+  if (!selectedTask?.task || selectedTask.task.conversation_origin) return;
+  const taskId = selectedTask.id;
+  const state = taskConversation(taskId);
+  const kind = state.kind;
+  const text = state.text;
+  if (state.sending || state.messages === null || !text.trim() || (kind === "change" && !state.canChange) ||
+      conversationTextEncoder.encode(text).length > CONVERSATION_TEXT_BYTES) return;
+  const key = conversationDraftKey(kind, text);
+  try {
+    if (!state.pending.has(key)) state.pending.set(key, conversationRequestId());
+    // A read that began before the write must not overwrite the POST receipt.
+    state.readVersion += 1;
+    state.sending = true;
+    state.failed = false;
+    state.feedback = "正在发送留言…";
+    paintTaskConversation(taskId);
+    const {message} = await api(conversationPath(taskId), {request_id: state.pending.get(key), kind, text});
+    if (!message || typeof message.id !== "string") throw new Error("未收到提交回执");
+    state.messages = state.messages.some((item) => item.id === message.id)
+      ? state.messages.map((item) => item.id === message.id ? message : item)
+      : [...state.messages, message];
+    confirmConversationSubmission(state, key, message);
+  } catch (error) {
+    state.feedback = `发送未确认：${error.message}。原稿已保留，可以重试。`;
+    state.failed = true;
+  } finally {
+    state.sending = false;
+    paintTaskConversation(taskId);
+    if (selectedTask?.id === taskId) refreshTaskConversation(taskId);
+  }
+}
+
+function editTaskConversation(event) {
+  if (!selectedTask?.task) return;
+  const state = taskConversation(selectedTask.id);
+  if (state.sending) return;
+  if (event.target.id === "conversation-kind") state.kind = state.canChange && event.target.value === "change" ? "change" : "question";
+  else state.text = event.target.value;
+  state.feedback = "";
+  state.failed = false;
+  paintTaskConversation(selectedTask.id);
 }
 
 function describeCheck(check) {
@@ -859,9 +1144,11 @@ function renderDrawer() {
   const acceptance = task.acceptance || {};
   const scope = task.scope || {};
   const acceptedAt = task.status === "frontend_accepted" ? selectedTask.frontendAcceptedAt : null;
-  const canDeliver = deliverableStatuses.includes(task.status);
-  const canAccept = task.status === "verified";
-  const canCancel = task.status === "failed";
+  const isConversationDelivery = Boolean(task.conversation_origin);
+  const prUrl = isConversationDelivery ? conversationPrUrl(result.pr_url) : result.pr_url;
+  const canDeliver = !isConversationDelivery && deliverableStatuses.includes(task.status);
+  const canAccept = !isConversationDelivery && task.status === "verified";
+  const canCancel = !isConversationDelivery && task.status === "failed";
 
   byId("drawer-title").textContent = task.title || task.id;
   const status = byId("drawer-status");
@@ -883,7 +1170,7 @@ function renderDrawer() {
     <span class="key">版本</span><span>revision ${escapeHtml(task.revision ?? "—")} · 第 ${escapeHtml(task.attempt ?? 0)} 次</span>
     <span class="key">分支</span><span class="mono">${escapeHtml(result.branch || "—")}</span>
     <span class="key">提交</span><span class="mono">${escapeHtml(shortSha(result.head_sha))}</span>
-    <span class="key">PR</span><span>${externalLink(result.pr_url, result.pr_url)}</span>
+    <span class="key">PR</span><span>${externalLink(prUrl, prUrl)}</span>
     <span class="key">合并 SHA</span><span class="mono">${escapeHtml(shortSha(result.merge_sha))}</span>
     <span class="key">部署状态</span><span>${escapeHtml(deploymentStatusLabel(deployment.status))}</span>
     <span class="key">目标 / 当前</span><span class="mono">${escapeHtml(shortSha(deployment.target_sha))} / ${escapeHtml(shortSha(deployment.observed_sha))}</span>
@@ -894,7 +1181,11 @@ function renderDrawer() {
   if (task.failure) {
     sections.push(`<section class="section"><h3>失败信息 · ${escapeHtml(task.failure.stage || "未知阶段")}</h3><div class="pre failure">${escapeHtml(task.failure.message || "")}</div></section>`);
   }
+  if (isConversationDelivery) sections.push('<section class="section"><h3>独立待审 PR</h3><div class="action-note">协作留言产生的独立交付，不进入常规合并或验收流程。</div></section>');
   sections.push(`<section class="section"><h3>需求</h3><div class="pre">${escapeHtml(task.requirement || "（空）")}</div></section>`);
+  // Keep the conversation composer mounted when the task detail polls.
+  byId("drawer-detail").innerHTML = sections.join("");
+  sections.length = 0;
 
   const checks = (Array.isArray(acceptance.checks) ? acceptance.checks : []).map(describeCheck).join("\n");
   sections.push(`<section class="section"><h3>验收 · ${escapeHtml(acceptance.environment || deployment.environment || "—")}</h3><div class="pre">${escapeHtml(checks || "（无预设检查项）")}</div></section>`);
@@ -911,7 +1202,7 @@ ${escapeHtml(acceptance.report)}</div>` : "";
   sections.push(`<section class="section"><h3>共享报告</h3><div class="action-note">业务实测证据：${task.require_business_evidence === true ? "必须提供" : "非必需"}${provenance}</div>${instructions}<div class="pre">${escapeHtml(report?.body || "本轮尚无共享报告。")}</div>${evidenceHint}</section>`);
 
   const requiredSecrets = Array.isArray(task.required_secrets) ? task.required_secrets : [];
-  if (requiredSecrets.length) {
+  if (!isConversationDelivery && requiredSecrets.length) {
     const secretList = requiredSecrets.map((item) =>
       `${escapeHtml(item.ref || "—")} → ${escapeHtml(item.env || "—")}`
     ).join("<br>");
@@ -958,7 +1249,7 @@ ${escapeHtml(acceptance.report)}</div>` : "";
   }).join("");
   sections.push(`<section class="section"><h3>事件时间线（全部状态变更及最近 50 条事件）</h3><div class="timeline">${timeline || '<div class="muted">暂无事件</div>'}</div></section>`);
 
-  byId("drawer-body").innerHTML = sections.join("");
+  byId("drawer-detail-rest").innerHTML = sections.join("");
   const deliverButton = byId("deliver-button");
   if (deliverButton) deliverButton.addEventListener("click", () => deliverTask(task.id));
   const acceptButton = byId("accept-button");
@@ -1283,6 +1574,12 @@ byId("cancel-task-dismiss").addEventListener("click", closeCancelTask);
 byId("cancel-task-confirm").addEventListener("click", submitCancelTask);
 byId("task-repo").addEventListener("change", () => { renderBaseRefs(); renderScopeProfiles(); });
 byId("task-scope-profile").addEventListener("change", renderScopePreview);
+byId("conversation-form").addEventListener("submit", submitTaskConversation);
+byId("conversation-kind").addEventListener("change", editTaskConversation);
+byId("conversation-text").addEventListener("input", editTaskConversation);
+byId("conversation-refresh").addEventListener("click", () => {
+  if (selectedTask?.task) refreshTaskConversation(selectedTask.id);
+});
 byId("drawer-close").addEventListener("click", closeDrawer);
 byId("drawer-overlay").addEventListener("click", closeDrawer);
 byId("new-task-overlay").addEventListener("click", (event) => {
@@ -1318,7 +1615,10 @@ document.addEventListener("keydown", (event) => {
 refreshState();
 refreshTasks();
 setInterval(refreshState, 10000);
-setInterval(refreshTasks, 5000);
+setInterval(() => {
+  refreshTasks();
+  if (!document.hidden && selectedTask?.task && !selectedTask.task.conversation_origin) refreshTaskConversation(selectedTask.id);
+}, 5000);
 </script>
 </body>
 </html>

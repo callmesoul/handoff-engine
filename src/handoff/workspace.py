@@ -133,6 +133,7 @@ class Workspace:
         prefix: str = "codex",
         direct: str | Path | None = None,
         reuse: str | Path | None = None,
+        seed_local_config: bool = True,
     ):
         self.repo = repo
         self.root = Path(root)
@@ -147,6 +148,7 @@ class Workspace:
         # 复用上一轮的隔离 worktree：续跑时不能开新副本，否则 agent 记得改过、
         # 文件却全是原始的。与 direct 互斥，direct 优先。
         self.reuse = Path(reuse).expanduser().resolve() if reuse else None
+        self.seed_local_config = seed_local_config
 
     # -- 准备 --------------------------------------------------------------
     def _ensure_cache(self) -> None:
@@ -206,7 +208,7 @@ class Workspace:
 
     def _seed_local_config(self) -> None:
         spec = self.repo.worktree_config
-        if spec is None:
+        if spec is None or not self.seed_local_config:
             return
         source = Path(spec.source_dir).expanduser().resolve()
         pending = []

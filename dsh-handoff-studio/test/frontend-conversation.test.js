@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { createContext, runInContext } from "node:vm";
+
+const html = readFileSync(new URL("../../src/handoff/panel/web/frontend.html", import.meta.url), "utf8");
+const script = html.split("<script>")[1].split("</script>")[0];
+const boot = script.lastIndexOf("\nrefreshState();");
+assert.ok(boot > 0);
+
+// Exercise the real handlers without starting unrelated task-list and health polling.
+function loadConversation(fetch) {
+  const byId = new Map();
+  const window = { addEventListener() {} };
+  window.parent = window;
+  function element(tag, id = "") {
+    const listeners = new Map();
+    return {
+      tag, id, textContent: "", value: "", children: [], options: [{}, {}],
+      addEventListener(event, callback) { listeners.set(event, callback); },
+      fire(event) { return listeners.get(event)({ target: this, preventDefault() {} }); },
+      classList: { toggle() {} },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      set innerHTML(_) {
+        if (id !== "status-filter") throw new Error("Conversation must not inject HTML");
+      },
+    };
+  }
+  const get = (id) => {
+    if (!byId.has(id)) byId.set(id, element("", id));
+    return byId.get(id);
+  };
+  const context = createContext({
+    window, URL, TextEncoder, crypto: webcrypto, fetch,
+    document: { getElementById: get, createElement: element, addEventListener() {} },
+  });
+  const run = (code) => runInContext(code, context);
+  run(script.slice(0, boot));
+  run('selectedTask = { id: "task/a", task: { status: "frontend_accepted" } };');
+  return {
+    node: get,
+    refresh: () => run('refreshTaskConversation("task/a")'),
+    send: () => get("conversation-form").fire("submit"),
+    edit(id, value) {
+      get(id).value = value;
+      get(id).fire(id === "conversation-kind" ? "change" : "input");
+    },
+  };
+}
+
+const response = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const flatten = (node) => [node, ...node.children.flatMap(flatten)];
+
+test("frontend distinguishes sending and queued, and an unchanged retry reuses the request ID", async () => {
+  const messages = [];
+  const posts = [];
+  let finishFirst;
+  const panel = loadConversation((url, options) => {
+    assert.equal(url, "/api/tasks/task%2Fa/conversation");
+    if (!options) return response({ messages: [...messages] });
+    const request = JSON.parse(options.body);
+    posts.push(request);
+    if (posts.length === 1) return new Promise((resolve) => { finishFirst = resolve; });
+    const message = { ...request, id: `message-${posts.length}`, status: "queued" };
+    messages.push(message);
+    return response({ message });
+  });
+  await panel.refresh();
+  assert.equal(panel.node("conversation-kind-row").hidden, true);
+  const text = "  只读提问\n<script> ";
+  panel.edit("conversation-text", text);
+  const send = panel.send();
+  assert.equal(panel.node("conversation-send").disabled, true);
+  assert.match(panel.node("conversation-feedback").textContent, /正在发送/);
+  await panel.send();
+  assert.equal(posts.length, 1, "repeat click cannot submit while a POST is pending");
+  finishFirst(response({ error: "连接失败" }, 503));
+  await send;
+  await settle();
+  assert.equal(panel.node("conversation-text").value, text);
+  assert.match(panel.node("conversation-feedback").textContent, /发送未确认/);
+  await panel.send();
+  await settle();
+  assert.deepEqual(posts[0], posts[1]);
+  assert.equal(posts[1].kind, "question");
+  assert.equal(posts[1].text, text);
+  assert.match(panel.node("conversation-feedback").textContent, /已提交并排队/);
+  assert.equal(panel.node("conversation-text").value, "");
+  assert.ok(flatten(panel.node("conversation-list")).some((node) => node.textContent === text));
+
+  panel.edit("conversation-text", text);
+  await panel.send();
+  await settle();
+  assert.notEqual(posts[1].request_id, posts[2].request_id, "a new message after confirmation needs a new ID");
+});
+
+test("frontend reconciles lost POST responses and only offers explicitly advertised code changes", async () => {
+  let canChange = true;
+  const messages = [];
+  const panel = loadConversation((url, options) => {
+    if (!options) return response({ messages: [...messages], ...(canChange ? { capabilities: { change: true } } : {}) });
+    const request = JSON.parse(options.body);
+    assert.equal(request.kind, "change");
+    messages.push({ ...request, id: "server-id", status: "replied", reply: "<img>\n第二行" });
+    throw new Error("lost response after commit");
+  });
+  await panel.refresh();
+  assert.equal(panel.node("conversation-kind-row").hidden, false);
+  panel.edit("conversation-kind", "change");
+  panel.edit("conversation-text", "请修改");
+  canChange = false;
+  await panel.refresh();
+  assert.equal(panel.node("conversation-kind").value, "change", "do not silently turn a change into a question");
+  assert.equal(panel.node("conversation-send").disabled, true);
+  canChange = true;
+  await panel.refresh();
+  assert.equal(panel.node("conversation-send").disabled, false);
+  await panel.send();
+  await settle();
+  assert.equal(panel.node("conversation-text").value, "");
+  assert.match(panel.node("conversation-feedback").textContent, /已提交/);
+  assert.ok(flatten(panel.node("conversation-list")).some((node) => node.textContent === "<img>\n第二行"));
+  assert.ok(flatten(panel.node("conversation-list")).every((node) => node.tag !== "img"));
+  assert.equal(messages.length, 1);
+
+  panel.edit("conversation-text", "中".repeat(5462));
+  assert.equal(panel.node("conversation-send").disabled, true);
+  assert.match(panel.node("conversation-feedback").textContent, /超过 16 KB/);
+  panel.edit("conversation-text", "中".repeat(5461));
+  assert.equal(panel.node("conversation-send").disabled, false);
+});
+
+
+test("frontend: an older read cannot clear a newer POST receipt", async () => {
+  let reads = 0;
+  let finishStaleRead;
+  const panel = loadConversation((url, options) => {
+    if (options) return response({ message: { ...JSON.parse(options.body), id: "accepted", status: "queued" } });
+    if (++reads === 1) return response({ messages: [] });
+    return new Promise((resolve) => { finishStaleRead = resolve; });
+  });
+  await panel.refresh();
+  panel.edit("conversation-text", "保留新留言");
+  const older = panel.refresh();
+  await panel.send();
+  finishStaleRead(response({ messages: [] }));
+  await older;
+  assert.equal(reads, 2, "do not start concurrent GETs for the same task");
+  assert.ok(flatten(panel.node("conversation-list")).some((node) => node.textContent === "保留新留言"));
+});
+
+
+test("frontend labels pending approval and displays only safe independent PR links", async () => {
+  const messages = [
+    { id: "pending", kind: "change", status: "queued", text: "等待批准" },
+    { id: "linked", kind: "change", status: "replied", text: "变更", delivery: { task_id: "child <img>", pr_url: "https://example.test/pull/42" } },
+    { id: "id-only", kind: "change", status: "failed", text: "失败", delivery: { task_id: "child without PR", pr_url: "javascript:alert(1)" } },
+    { id: "relative", kind: "change", status: "failed", text: "失败", delivery: { pr_url: "//example.test/pull/1" } },
+    { id: "credentials", kind: "change", status: "failed", text: "失败", delivery: { pr_url: "https://user:password@example.test/pull/1" } },
+  ];
+  const panel = loadConversation(() => response({ messages, capabilities: { change: true } }));
+  await panel.refresh();
+  panel.edit("conversation-kind", "change");
+  assert.match(panel.node("conversation-hint").textContent, /需要后端手动批准/);
+  const nodes = flatten(panel.node("conversation-list"));
+  assert.ok(nodes.some((node) => node.textContent === "已排队 · 待后端批准"));
+  assert.ok(nodes.some((node) => node.textContent === "交付任务：child <img>"));
+  assert.ok(nodes.some((node) => node.textContent === "交付任务：child without PR"));
+  const links = nodes.filter((node) => node.tag === "a");
+  assert.deepEqual(links.map(({ href, target, rel }) => [href, target, rel]), [
+    ["https://example.test/pull/42", "_blank", "noopener noreferrer"],
+  ]);
+});

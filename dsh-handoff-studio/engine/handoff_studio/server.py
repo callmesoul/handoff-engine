@@ -102,6 +102,11 @@ class StudioServer:
                             )
                         )
                         return
+                    if path.startswith("/api/tasks/") and path.endswith("/conversation"):
+                        self._require_loopback()
+                        task_id = _task_id(path, suffix="/conversation")
+                        self._send_json(owner.service.task_conversation(task_id))
+                        return
                     if path.startswith("/api/tasks/") and path.endswith("/sessions"):
                         task_id = _task_id(path, suffix="/sessions")
                         executor = (parse_qs(parts.query).get("executor") or ["dsh"])[-1]
@@ -148,6 +153,21 @@ class StudioServer:
                 try:
                     self._require_loopback()
                     payload = self._read_json_body()
+                    if path.startswith("/api/tasks/") and path.endswith(("/conversation/approve", "/conversation/reject")):
+                        approve = path.endswith("/approve")
+                        task_id = _task_id(path, suffix="/conversation/approve" if approve else "/conversation/reject")
+                        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                            raise SchemaError("协作审批必须使用 application/json")
+                        local_host = f"127.0.0.1:{self.server.server_address[1]}"
+                        if (
+                            self.headers.get("Host") != local_host
+                            or self.headers.get("X-Handoff-Studio-Approval") != "1"
+                            or self.headers.get("Origin") is not None
+                            or self.headers.get("Sec-Fetch-Site") is not None
+                        ):
+                            raise SchemaError("请在 DSH Studio 同源面板审批协作请求")
+                        self._send_json({"ok": True, **owner.service.act_on_conversation(task_id, payload, approve=approve)})
+                        return
                     if path == "/api/sync":
                         self._send_json({"ok": True, **owner.service.sync()})
                         return

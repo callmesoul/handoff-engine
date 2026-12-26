@@ -80,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"已恢复全自动模式，唤醒监听 {wake.get('url')}", file=sys.stderr, flush=True)
             else:
                 print(f"全自动模式已恢复，但唤醒监听未启动：{wake.get('reason')}", file=sys.stderr, flush=True)
+    service.start_conversations()
     try:
         while True:
             time.sleep(3600)

@@ -539,6 +539,8 @@ class PanelConfig:
     # PR 冲突且沙箱修复不可用时，回推原执行会话修复（dsh bridge / codex queue）。
     # 会话推送后引擎自动完成合并；关掉退回留给人处理。
     conflict_delegate: bool = True
+    # Enable human-approved code-only follow-ups; questions stay independent.
+    conversation_changes: bool = False
     # 额度用尽 / 限流 / 服务端故障这类失败，是否排进「到点自动重试」。
     # 默认开：这类失败不是「做不成」，只是「现在不行」，按死在 failed 等人回来
     # 点按钮是浪费。关掉就退回旧行为。
@@ -1135,6 +1137,7 @@ class Config:
                 wait_deployment=bool(raw_panel.get("wait_deployment", True)),
                 auto_commit=bool(raw_panel.get("auto_commit", False)),
                 conflict_delegate=bool(raw_panel.get("conflict_delegate", True)),
+                conversation_changes=raw_panel.get("conversation_changes") is True,
                 default_work_dir=_clean_dir(raw_panel.get("default_work_dir")),
                 session_strategy=raw_panel.get("session_strategy", "new"),
                 poll_interval_seconds=float(raw_panel.get("poll_interval_seconds", 5)),
