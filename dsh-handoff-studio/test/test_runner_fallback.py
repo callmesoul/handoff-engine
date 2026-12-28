@@ -69,6 +69,19 @@ BLOCKED = json.dumps(
         "report": None,
     }
 )
+SCHEMA_INVALID = json.dumps(
+    {
+        # ho-20261228-0KCKJXKT 的真实自创形状：活干完了，但上下文压缩把输出
+        # 契约折掉后，模型在最终消息里编了一套顶层字段
+        "status": "completed",
+        "task": "ho-1",
+        "attempt": 1,
+        "changes": ["a.py"],
+        "verification": "tests pass",
+        "acceptance": [],
+        "openapi_consistency": True,
+    }
+)
 
 
 class FakeBridge:
@@ -86,6 +99,7 @@ class FakeBridge:
         # 这层只关心「派给谁」：模型/provider 与是否允许接续上次会话
         self.starts.append(
             {
+                "request_id": request_id,
                 "model": target.get("model") if target else None,
                 "provider": target.get("provider") if target else None,
                 "effort": target.get("effort") if target else None,
@@ -524,3 +538,55 @@ def test_a_runner_built_without_an_explicit_budget_gets_twelve_hours():
     runner = DshAgentRunner(bridge_url="http://127.0.0.1:1/handoff-studio", token="t")
 
     assert runner.timeout_seconds == 12 * 3600
+
+
+# -- 结果契约修复（同会话续聊重发结果） ---------------------------------------
+
+
+def test_invalid_shape_gets_one_same_session_repair_turn():
+    """最终 JSON 形状不对时，向同一会话续聊一次要求重发，而不是作废整轮成果。"""
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": SCHEMA_INVALID, "failure": None},
+            {"phase": "finished", "text": COMPLETED, "failure": None},
+        ]
+    )
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600  # 预算余量必须够，续聊才允许发生
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert len(bridge.starts) == 2
+    # 续聊必须接在同一个会话上，并且请求 id 可区分（不能撞第一次派单的 id）
+    assert bridge.resume_ids == [None, "session-1"]
+    assert bridge.starts[0]["reuse_session"] is True
+    assert bridge.starts[1]["reuse_session"] is True
+    assert bridge.starts[0]["request_id"] == "handoff-ho-1-1"
+    assert bridge.starts[1]["request_id"] == "handoff-ho-1-1-repair"
+
+
+def test_result_repair_is_attempted_only_once():
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": SCHEMA_INVALID, "failure": None},
+            {"phase": "finished", "text": SCHEMA_INVALID, "failure": None},
+        ]
+    )
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert "schema" in outcome.message
+    assert len(bridge.starts) == 2, "契约修复最多一次，不得无限续聊"
+
+
+def test_result_repair_needs_budget_headroom():
+    """预算只剩不到修复余量时不续聊：直接按原样报 invalid_output。"""
+    bridge = FakeBridge([{"phase": "finished", "text": SCHEMA_INVALID, "failure": None}])
+    runner = make_runner(bridge, model="m1")
+    # make_runner 默认 60 秒预算 < 180 秒余量，修复不应发生
+    outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert len(bridge.starts) == 1

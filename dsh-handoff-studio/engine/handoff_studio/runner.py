@@ -83,6 +83,11 @@ _POLL_REQUEST_TIMEOUT = 30
 #: 单个候选模型最多保留的日志长度（与 zcode 执行器一致）。
 _EVENT_TEXT_LIMIT = 400
 
+#: 结果契约修复：最终消息里的 JSON 形状不对时，向同一会话续聊**一次**，
+#: 要求把已完成的成果按契约重发。续聊是秒级到分钟级的短回合，但也不能
+#: 在整轮预算只剩几十秒时硬挤一次——至少要留这么多秒的余量才启动。
+_RESULT_REPAIR_MIN_REMAINING_SECONDS = 180
+
 #: 单轮 Agent 的默认时间预算：12 小时。
 #:
 #: 为什么不是一小时：这些任务是「读一个真实仓库 + 改代码 + 跑完整测试套件」
@@ -610,11 +615,13 @@ class DshAgentRunner:
         deadline: float,
         allow_resume: bool,
         resume_session: str | None = None,
+        request_id_suffix: str = "",
+        result_repair_used: bool = False,
     ) -> tuple[CodexOutcome, dict | None, list[str]]:
         """用**一个**指定模型跑一轮，返回 (结果, 模型级失败原因, 本段日志)。"""
         run_id = ids.ulid()
         # 会话 id 预先生成：失败的那一轮也能在面板里被认出来并续跑
-        request_id = f"handoff-{task_id}-{attempt}"
+        request_id = f"handoff-{task_id}-{attempt}{request_id_suffix}"
         started = time.monotonic()
 
         # 这条候选要接续哪个会话：`resume_session` 是整条链共用的当前会话，
@@ -853,6 +860,37 @@ class DshAgentRunner:
             return (CodexOutcome(status="invalid_output", result=None, message=message, **common), failure, logs)
         errs = schema.errors_for("codex-result", parsed)
         if errs:
+            # 真实事故（ho-20261228-0KCKJXKT）：agent 把活干完了、测试全绿，
+            # 但长任务中途上下文压缩把任务 prompt（含输出契约）折掉，最终消息
+            # 自创了 JSON 形状，整轮 14 分钟的成果被判 invalid_output 作废。
+            # 这里给一次同会话续聊的机会：只重发结果、不重做工作。护栏：
+            # 仅一次；strict_resume 的单次派发证明语义不兼容续聊；模型级失败
+            # 或没有可续会话时不修；预算不够时不修。
+            repair_ready = (
+                not result_repair_used
+                and not self.strict_resume
+                and not failure
+                and bool(session_id)
+                and time.monotonic() + _RESULT_REPAIR_MIN_REMAINING_SECONDS < deadline
+            )
+            if repair_ready:
+                line = "⚠ 最终消息不符合结构化契约：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
+                logs.append(line)
+                self._emit(line)
+                repair_outcome, repair_failure, repair_logs = self._run_once(
+                    worktree,
+                    self._result_repair_prompt(errs),
+                    task_id=task_id,
+                    attempt=attempt,
+                    cancel_event=cancel_event,
+                    target=target,
+                    deadline=deadline,
+                    allow_resume=True,
+                    resume_session=session_id,
+                    request_id_suffix="-repair",
+                    result_repair_used=True,
+                )
+                return repair_outcome, repair_failure, logs + repair_logs
             return (
                 CodexOutcome(
                     status="invalid_output",
@@ -872,6 +910,28 @@ class DshAgentRunner:
             ),
             failure,
             logs,
+        )
+
+    def _result_repair_prompt(self, errs: list[str]) -> str:
+        """契约修复续聊的 prompt：把已完成成果映射进固定 JSON 形状重发。"""
+        shape = (
+            '{"status": "completed|blocked|failed", "summary": "...", '
+            '"changed_paths": [...], "tests": [{"name": "...", '
+            '"status": "passed|failed|skipped", "output": "..."}], '
+            '"migration_required": false, "risks": [...], "notes": "...", '
+            '"commit_message": "...", "report": null}'
+        )
+        return (
+            "你上一条最终消息不符合结果契约，整轮成果将被作废。"
+            "不要重做任何工作、不要改动任何文件，"
+            "直接把刚刚完成的成果按下面的字段重新映射后输出。\n\n"
+            "契约问题：" + "; ".join(errs[:8]) + "\n\n"
+            "唯一要求：只回复一条消息，内容是一个 JSON 代码块，对象字段固定为：\n"
+            + shape + "\n\n"
+            "status/summary/changed_paths/tests/migration_required/risks/notes/"
+            "commit_message/report 全部必填，不得增加任何其他顶层字段；"
+            "没有报告时 report 写 null；status 按真实完成情况取 completed/blocked/failed。"
+            "除此之外不要输出任何别的文字。"
         )
 
     def _finish(self, outcome: CodexOutcome, *, task_id: str, attempt: int, logs: list[str]) -> CodexOutcome:
