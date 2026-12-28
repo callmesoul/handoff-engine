@@ -804,7 +804,10 @@ class TaskStore:
         if not commit.ok:
             raise GitError("git commit 失败", stderr=clean(commit.stderr))
         sha = git_out(self.root, "rev-parse", "HEAD")
-        self._assert_publish_lf(git_out(self.root, "rev-parse", "HEAD^"), sha)
+        # 全新交接仓的首个提交没有 HEAD^；CRLF 校验改对空树跑，守门不缺位。
+        parent = git(self.root, "rev-parse", "--verify", "--quiet", "HEAD^")
+        base = parent.stdout.strip() if parent.ok else "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        self._assert_publish_lf(base, sha)
         return sha
 
     def _push(self, *, creating: tuple[str, str] | None = None) -> None:
