@@ -200,7 +200,7 @@ def test_update_thread_preserves_binding_metadata(tmp_path, executor, remote, au
 
 
 def test_pending_and_new_events_route_to_updated_thread_once(tmp_path, monkeypatch):
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    codex = fake_codex(tmp_path, monkeypatch)
     calls = []
 
     def runner(argv, **kwargs):
@@ -214,7 +214,7 @@ def test_pending_and_new_events_route_to_updated_thread_once(tmp_path, monkeypat
     dispatcher.enqueue(completed())
     assert dispatcher.sessions.update_thread(TASK_ID, " thread-before-send ") is True
     assert dispatcher.send_due()["sent"] == 1
-    assert calls[0][0][:4] == ["/bin/true", "queue", "--thread", "thread-before-send"]
+    assert calls[0][0][:4] == [codex, "queue", "--thread", "thread-before-send"]
     assert calls[0][1]["cwd"] == str(tmp_path.resolve())
 
     # 已派发记录不重放；之后新入队的事件读取最新的绑定。
@@ -223,7 +223,7 @@ def test_pending_and_new_events_route_to_updated_thread_once(tmp_path, monkeypat
     assert len(calls) == 1
     dispatcher.enqueue(evidence_requested())
     assert dispatcher.send_due()["sent"] == 1
-    assert calls[1][0][:4] == ["/bin/true", "queue", "--thread", "thread-latest"]
+    assert calls[1][0][:4] == [codex, "queue", "--thread", "thread-latest"]
     assert len(calls) == 2
 
 
@@ -577,7 +577,7 @@ def test_evidence_request_round_trip_routes_once_to_same_thread_with_safe_prompt
 
 def test_conversation_reply_routes_signed_locator_once_to_original_thread(tmp_path, monkeypatch):
     monkeypatch.setenv("HANDOFF_FRONTEND_SESSION_SECRET", SECRET)
-    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    codex = fake_codex(tmp_path, monkeypatch)
     calls = []
 
     def runner(argv, **kwargs):
@@ -626,7 +626,7 @@ def test_conversation_reply_routes_signed_locator_once_to_original_thread(tmp_pa
         assert record["event_type"] == "task.frontend_conversation_reply"
         assert record["task_status"] is None and record["message_id"] == message_id
         argv, kwargs = calls[0]
-        assert argv[:4] == ["/bin/true", "queue", "--thread", "thread-original"]
+        assert argv[:4] == [codex, "queue", "--thread", "thread-original"]
         assert kwargs["cwd"] == str(tmp_path)
         prompt = argv[argv.index("--message") + 1]
         assert f"handoffctl conversation {TASK_ID} --message {message_id} --json" in prompt
