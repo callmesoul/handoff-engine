@@ -100,16 +100,21 @@ def run(
     # hash-object --stdin, so translating here corrupts blob bytes and digests.
     binary_input = input_bytes is not None
     try:
-        proc = subprocess.run(
+        # 必须用 Popen 而非 subprocess.run：Windows 上 run() 超时后会在自己内部
+        # 做一次无超时的 communicate（孙进程握着 stdout/stderr 管道时永久挂死），
+        # 下面的 TimeoutExpired 分支根本没机会执行（线上已实际挂死过面板同步线程）。
+        # Popen 把进程句柄留给本函数，超时击杀整棵进程树后用有界 drain 收尸。
+        process = subprocess.Popen(
             argv,
             cwd=str(cwd) if cwd else None,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             **(
-                {"text": False, "input": input_bytes or b""}
+                {"text": False}
                 if binary_input
-                else {"text": True, "encoding": "utf-8", "errors": "replace", "input": input_text}
+                else {"text": True, "encoding": "utf-8", "errors": "replace"}
             ),
-            timeout=timeout,
             env=full_env,
             shell=False,
         )
@@ -122,6 +127,10 @@ def run(
         raise GitError(f"工作目录不存在或不是目录: {cwd}", args=argv) from exc
     except PermissionError as exc:
         raise GitError(f"无法执行 {argv[0]}（权限不足）", args=argv) from exc
+    try:
+        stdout, stderr = process.communicate(
+            input_bytes or b"" if binary_input else input_text, timeout=timeout
+        )
     except subprocess.TimeoutExpired as exc:
         # Windows 上 git 会再拉起 ssh 等孙进程：只 kill git 本体时，孙进程可能
         # 还握着 stdout/stderr 管道，下面紧接着的无超时 communicate 会永久
@@ -146,11 +155,9 @@ def run(
             stderr=clean(_drain_after_kill(process, exc)),
         ) from exc
     if binary_input:
-        stdout = (proc.stdout or b"").decode("utf-8", "replace")
-        stderr = (proc.stderr or b"").decode("utf-8", "replace")
-    else:
-        stdout, stderr = proc.stdout or "", proc.stderr or ""
-    return Result(argv=argv, returncode=proc.returncode, stdout=stdout, stderr=stderr)
+        stdout = (stdout or b"").decode("utf-8", "replace")
+        stderr = (stderr or b"").decode("utf-8", "replace")
+    return Result(argv=argv, returncode=process.returncode, stdout=stdout, stderr=stderr)
 
 
 def _drain_after_kill(process: subprocess.Popen, exc: subprocess.TimeoutExpired) -> str:
