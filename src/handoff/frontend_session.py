@@ -155,6 +155,16 @@ def session_executor(row: sqlite3.Row) -> str:
     return (value or EXECUTOR_CODEX).strip() or EXECUTOR_CODEX
 
 
+def _normalize_thread_id(thread_id: object) -> str:
+    """校验并去掉会话 ID 首尾空白；登记和修改绑定共用同一规则。"""
+    if not isinstance(thread_id, str):
+        raise SchemaError("前端 thread id 非法")
+    thread_id = thread_id.strip()
+    if not thread_id or len(thread_id) > 200 or "\n" in thread_id or "\r" in thread_id:
+        raise SchemaError("前端 thread id 非法")
+    return thread_id
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
@@ -208,9 +218,7 @@ class FrontendSessions:
         queue_remote_auth_token_env: str | None = None,
         create_only: bool = False,
     ) -> str:
-        thread_id = thread_id.strip()
-        if not thread_id or len(thread_id) > 200 or "\n" in thread_id or "\r" in thread_id:
-            raise SchemaError("前端 thread id 非法")
+        thread_id = _normalize_thread_id(thread_id)
         executor = (executor or EXECUTOR_CODEX).strip()
         if executor not in FRONTEND_EXECUTORS:
             raise ConfigError(f"前端执行器只能是 {' / '.join(FRONTEND_EXECUTORS)}")
@@ -297,6 +305,20 @@ class FrontendSessions:
     def session(self, task_id: str) -> sqlite3.Row | None:
         with _connect(self.path) as conn:
             return conn.execute("SELECT * FROM sessions WHERE task_id=?", (task_id,)).fetchone()
+
+    def update_thread(self, task_id: str, thread_id: str) -> bool:
+        """只改已绑定任务的会话 ID，保留工作区、执行器及队列配置。
+
+        返回是否找到了该任务的绑定。已有队列记录不重放；尚未派发的事件会在
+        下一次派发时读取新的 thread_id。
+        """
+        normalized = _normalize_thread_id(thread_id)
+        with _connect(self.path) as conn:
+            changed = conn.execute(
+                "UPDATE sessions SET thread_id=?, updated_at=? WHERE task_id=?",
+                (normalized, iso(), task_id),
+            )
+            return changed.rowcount > 0
 
     def registered(self, *, limit: int = 1000) -> list[sqlite3.Row]:
         """所有已登记的前端会话快照（面板任务列表的「前端执行 Agent」列用）。"""

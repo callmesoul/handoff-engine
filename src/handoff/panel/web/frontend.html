@@ -73,6 +73,7 @@
   td.task-actions { background: var(--panel); }
   tbody tr:hover .task-actions, tbody tr.selected .task-actions { background: var(--panel-2); }
   .task-session { min-height: 24px; padding: 1px 8px; color: var(--accent-2); font-size: 12px; }
+  .task-session + .task-session { margin-left: 5px; }
   #session-dialog, #frontend-check-dialog { padding: 0; width: min(480px, calc(100vw - 28px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   #frontend-check-dialog { width: min(560px, calc(100vw - 28px)); }
   #session-dialog::backdrop, #frontend-check-dialog::backdrop { background: #000a; }
@@ -129,6 +130,16 @@
   .conversation-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
   .conversation-text, .conversation-feedback { white-space: pre-wrap; overflow-wrap: anywhere; }
   .conversation-reply { margin-top: 8px; padding-left: 9px; border-left: 2px solid var(--line); }
+  .agent-question-list { display: grid; gap: 8px; margin: 8px 0 12px; }
+  .agent-question-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .agent-question-card .conversation-meta { margin-bottom: 8px; }
+  .agent-question-fieldset { border: 0; padding: 0; margin: 10px 0 0; min-width: 0; }
+  .agent-question-fieldset legend { padding: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .agent-question-detail { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
+  .agent-question-option { display: flex; align-items: flex-start; gap: 6px; margin: 5px 0; }
+  .agent-question-option input { width: auto; margin-top: 3px; }
+  .agent-question-card textarea { width: 100%; resize: vertical; margin-top: 6px; }
+  .agent-question-answer { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
   #conversation-kind { width: auto; max-width: 100%; }
   #conversation-form .form-row { margin-bottom: 8px; }
 
@@ -242,6 +253,7 @@
         <button type="button" id="conversation-refresh">刷新留言</button>
       </div>
       <div class="action-note conversation-feedback" id="conversation-loading" role="status"></div>
+      <div class="agent-question-list" id="agent-question-list" aria-label="后端提问与回答记录"></div>
       <form id="conversation-form">
         <div class="form-row" id="conversation-kind-row" hidden>
           <label for="conversation-kind">留言类型</label>
@@ -350,6 +362,28 @@
       <button class="danger" id="cancel-task-confirm">确认取消</button>
     </div>
   </div>
+</div>
+
+<div class="overlay" id="edit-session-overlay" role="dialog" aria-modal="true" aria-labelledby="edit-session-title" aria-describedby="edit-session-hint">
+  <form class="modal" id="edit-session-form" style="width:min(520px, 100%)" novalidate>
+    <div class="modal-head" id="edit-session-title">修改会话</div>
+    <div class="modal-body">
+      <div class="form-row">
+        <div class="hint" style="margin-top:0">当前任务</div>
+        <div class="pre" id="edit-session-task"></div>
+      </div>
+      <div class="form-row">
+        <label for="edit-session-input">绑定的会话 Session ID</label>
+        <input id="edit-session-input" class="mono" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="输入新的会话 ID" aria-describedby="edit-session-hint edit-session-error">
+        <div class="hint" id="edit-session-hint">修改后仅影响后续通知和前端验收结果的接收会话，不会重发已发送的消息；工作区与会话类型（<span id="edit-session-executor"></span>）保持不变。</div>
+        <div class="hint check-fail" id="edit-session-error" role="alert" hidden></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="edit-session-cancel">取消</button>
+      <button class="primary" type="submit" id="edit-session-submit">保存</button>
+    </div>
+  </form>
 </div>
 
 <dialog id="session-dialog" aria-labelledby="session-heading" aria-describedby="session-message">
@@ -511,9 +545,14 @@ const taskConversations = new Map();
 const CONVERSATION_TEXT_BYTES = 16384;
 const conversationTextEncoder = new TextEncoder();
 let renderedConversationMessages = null;
+let renderedAgentQuestions = null;
 let secretEditTaskId = null;
 let secretEditRequirements = [];
 let pendingCancelTaskId = null;
+let editSessionTaskId = null;
+let editSessionSaving = false;
+let editSessionOpenRequest = 0;
+let editSessionReturnFocus = null;
 // 当前生效的搜索词(已加载那一页用的),用于高亮、空态与分页文案
 let searchQuery = "";
 let searchTimer = null;
@@ -762,10 +801,19 @@ function focusSessionButton(taskId) {
   button?.focus({preventScroll: true});
 }
 
+function focusEditSessionButton(taskId) {
+  if (!taskId) return;
+  const button = [...byId("task-rows").querySelectorAll("[data-edit-session]")]
+    .find((node) => node.dataset.editSession === taskId);
+  button?.focus({preventScroll: true});
+}
+
 function renderTasks() {
   const body = byId("task-rows");
   const focusedTask = body.contains(document.activeElement)
     ? document.activeElement.dataset.returnSession : null;
+  const focusedEditTask = body.contains(document.activeElement)
+    ? document.activeElement.dataset.editSession : null;
   const terms = searchTerms();
   if (!tasks.length) {
     body.innerHTML = searchQuery
@@ -787,10 +835,16 @@ function renderTasks() {
     const pr = safeHttpUrl(task.pr_url) ? externalLink(task.pr_url, "PR") : "—";
     const selected = selectedTask && selectedTask.id === task.id ? "selected" : "";
     const title = task.title || "（无标题）";
-    const sessionButton = task.frontend_executor === "dsh"
-      ? `<button class="task-session" type="button" data-return-session="${escapeHtml(task.id)}"
-           aria-label="返回会话：${escapeHtml(title)}">返回会话</button>`
-      : '<span class="muted">—</span>';
+    const sessionButtons = [];
+    if (task.frontend_executor === "dsh") {
+      sessionButtons.push(`<button class="task-session" type="button" data-return-session="${escapeHtml(task.id)}"
+           aria-label="返回会话：${escapeHtml(title)}">返回会话</button>`);
+    }
+    if (task.frontend_executor) {
+      sessionButtons.push(`<button class="task-session" type="button" data-edit-session="${escapeHtml(task.id)}"
+           aria-label="修改会话：${escapeHtml(title)}">修改会话</button>`);
+    }
+    const sessionButton = sessionButtons.length ? sessionButtons.join("") : '<span class="muted">—</span>';
     return `<tr data-task-id="${escapeHtml(task.id)}" class="${selected}">
       <td><span class="chip ${statusStyle}"${statusTitle}>${escapeHtml(taskStatusDisplay(task))}</span></td>
       <td class="task-title">${highlight(title, terms)}${task.failure ? ' <span style="color:var(--red)" title="失败">✘</span>' : ""}</td>
@@ -808,7 +862,14 @@ function renderTasks() {
   body.querySelectorAll("[data-return-session]").forEach((button) => {
     button.addEventListener("click", returnToSession);
   });
+  body.querySelectorAll("[data-edit-session]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openEditSession(button.dataset.editSession, button);
+    });
+  });
   focusSessionButton(focusedTask);
+  focusEditSessionButton(focusedEditTask);
   body.querySelectorAll("tr[data-task-id]").forEach((row) => {
     row.addEventListener("click", () => openDrawer(row.dataset.taskId));
   });
@@ -875,6 +936,7 @@ async function refreshDrawer(explicit) {
       id: taskId,
       task: data.task || data,
       events: Array.isArray(data.events) ? data.events : [],
+      frontend: data.frontend || null,
       frontendAcceptedAt: data.frontend_accepted_at
     };
     renderDrawer();
@@ -902,6 +964,7 @@ function taskConversation(taskId) {
     taskConversations.set(taskId, {
       messages: null, loading: false, loadError: "", readVersion: 0, canChange: false,
       text: "", kind: "question", pending: new Map(), sending: false, feedback: "", failed: false,
+      agentQuestions: null, answerDrafts: new Map(),
     });
   }
   return taskConversations.get(taskId);
@@ -977,6 +1040,178 @@ function conversationMessageRow(message) {
   return row;
 }
 
+const agentQuestionStatuses = new Map([
+  ["waiting", ["等待回答", "st-open"]],
+  ["answered", ["已回答 · 等待后端接收", "st-in_progress"]],
+  ["delivered", ["后端已接收", "st-frontend_accepted"]],
+  ["expired", ["已失效", "st-failed"]],
+]);
+
+function agentQuestionDraft(state, record) {
+  if (!state.answerDrafts.has(record.id)) {
+    state.answerDrafts.set(record.id, {
+      requestId: conversationRequestId(), sending: false, feedback: "", failed: false,
+      answers: new Map(record.questions.map((question) => [question.id, {selected: [], custom: ""}])),
+    });
+  }
+  const draft = state.answerDrafts.get(record.id);
+  for (const question of record.questions) {
+    if (!draft.answers.has(question.id)) draft.answers.set(question.id, {selected: [], custom: ""});
+  }
+  return draft;
+}
+
+function agentAnswerText(answer) {
+  const selected = Array.isArray(answer?.selected) ? answer.selected : [];
+  const parts = [];
+  if (selected.length) parts.push(selected.join("、"));
+  if (typeof answer?.custom === "string" && answer.custom.trim()) parts.push(answer.custom);
+  return parts.join("；") || "（未填写）";
+}
+
+function renderAgentQuestion(record, state, taskId) {
+  const card = conversationNode("div", "agent-question-card");
+  card.dataset.questionId = record.id;
+  const meta = conversationNode("div", "conversation-meta");
+  const [label, style] = record.status === "expired" && record.answers?.length
+    ? ["回答未送达后端", "st-failed"]
+    : (agentQuestionStatuses.get(record.status) ?? ["状态未知", ""]);
+  meta.append(conversationNode("strong", "", "后端提问"));
+  meta.append(conversationNode("span", `chip ${style}`, label));
+  if (Number.isInteger(record.attempt) && record.attempt > 0) meta.append(conversationNode("span", "event-meta", `第 ${record.attempt} 轮`));
+  const created = conversationTime("提问", record.created_at);
+  if (created) meta.append(created);
+  const delivered = conversationTime("已接收", record.delivered_at);
+  if (delivered) meta.append(delivered);
+  const answered = conversationTime("回答", record.answered_at);
+  if (answered && record.status !== "delivered") meta.append(answered);
+  card.append(meta);
+  const waiting = record.status === "waiting";
+  const draft = agentQuestionDraft(state, record);
+  const form = document.createElement("form");
+  form.className = "agent-question-form";
+  for (const [index, question] of record.questions.entries()) {
+    const field = conversationNode("fieldset", "agent-question-fieldset");
+    const legend = conversationNode("legend", "", question.question);
+    field.append(legend);
+    if (question.header) field.append(conversationNode("div", "event-meta", question.header));
+    if (question.detail) field.append(conversationNode("div", "agent-question-detail", question.detail));
+    const saved = (record.answers || []).find((answer) => answer.id === question.id);
+    if (!waiting) {
+      field.append(conversationNode("div", "agent-question-answer", saved ? agentAnswerText(saved) : "未回答"));
+      card.append(field);
+      continue;
+    }
+    const answer = draft.answers.get(question.id);
+    const options = Array.isArray(question.options) ? question.options : [];
+    for (const [optionIndex, option] of options.entries()) {
+      const row = conversationNode("label", "agent-question-option");
+      const input = document.createElement("input");
+      input.type = question.multiSelect ? "checkbox" : "radio";
+      input.name = `${record.id}:${question.id}`;
+      input.value = option.label;
+      input.checked = answer.selected.includes(option.label);
+      input.addEventListener("change", () => {
+        if (question.multiSelect) {
+          const selected = new Set(answer.selected);
+          if (input.checked) selected.add(option.label); else selected.delete(option.label);
+          answer.selected = [...selected];
+        } else {
+          answer.selected = [option.label];
+        }
+        draft.feedback = "";
+        draft.failed = false;
+      });
+      const text = document.createElement("span");
+      text.append(conversationNode("span", "", option.label));
+      if (option.description) text.append(conversationNode("span", "agent-question-detail", option.description));
+      row.append(input, text);
+      field.append(row);
+    }
+    const customLabel = conversationNode("label", "", options.length
+      ? (question.multiSelect ? "补充说明（可选）" : "其他回答（填写后替代所选选项，可选）")
+      : "回答");
+    customLabel.htmlFor = `agent-answer-${record.id}-${index}`;
+    const textarea = document.createElement("textarea");
+    textarea.id = customLabel.htmlFor;
+    textarea.rows = 2;
+    textarea.maxLength = 8000;
+    textarea.placeholder = "填写具体操作或补充信息…";
+    textarea.value = answer.custom;
+    textarea.addEventListener("input", () => {
+      answer.custom = textarea.value;
+      draft.feedback = "";
+      draft.failed = false;
+    });
+    field.append(customLabel, textarea);
+    card.append(field);
+  }
+  if (waiting) {
+    const row = conversationNode("div", "action-row");
+    const submit = conversationNode("button", "primary", draft.sending ? "提交中…" : "提交回答");
+    submit.type = "submit";
+    submit.disabled = draft.sending;
+    row.append(submit);
+    const feedback = conversationNode("div", "action-note conversation-feedback", draft.feedback);
+    feedback.classList.toggle("check-fail", draft.failed);
+    feedback.setAttribute("role", "status");
+    form.append(row, feedback);
+    form.addEventListener("submit", (event) => submitAgentAnswer(event, taskId, record));
+  }
+  if (waiting) card.append(form);
+  return card;
+}
+
+function paintAgentQuestions(taskId, state) {
+  if (renderedAgentQuestions === state.agentQuestions) return;
+  const container = byId("agent-question-list");
+  const records = state.agentQuestions || [];
+  container.replaceChildren(...records.map((record) => renderAgentQuestion(record, state, taskId)));
+  container.hidden = records.length === 0;
+  renderedAgentQuestions = state.agentQuestions;
+}
+
+async function submitAgentAnswer(event, taskId, record) {
+  event.preventDefault();
+  const state = taskConversation(taskId);
+  const draft = agentQuestionDraft(state, record);
+  if (draft.sending || record.status !== "waiting") return;
+  const answers = record.questions.map((question) => {
+    const answer = draft.answers.get(question.id);
+    const custom = answer.custom.trim();
+    return {id: question.id, selected: !question.multiSelect && custom ? [] : [...answer.selected], custom};
+  });
+  if (answers.some((answer) => !answer.selected.length && !answer.custom)) {
+    draft.feedback = "请为每个问题选择选项或填写回答。";
+    draft.failed = true;
+    renderedAgentQuestions = null;
+    if (selectedTask?.id === taskId) paintTaskConversation(taskId);
+    return;
+  }
+  draft.sending = true;
+  draft.failed = false;
+  draft.feedback = "正在提交回答…";
+  state.readVersion += 1;
+  renderedAgentQuestions = null;
+  if (selectedTask?.id === taskId) paintTaskConversation(taskId);
+  try {
+    const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/agent-questions/${encodeURIComponent(record.id)}/answer`, {
+      request_id: draft.requestId, answers,
+    });
+    if (!data.question || data.question.id !== record.id) throw new Error("未收到回答回执");
+    state.agentQuestions = (state.agentQuestions || []).map((item) => item.id === record.id ? data.question : item);
+    state.answerDrafts.delete(record.id);
+  } catch (error) {
+    draft.feedback = `回答未确认：${error.message}。已填写内容保留，可以重试。`;
+    draft.failed = true;
+  } finally {
+    draft.sending = false;
+    renderedAgentQuestions = null;
+    if (selectedTask?.id === taskId) paintTaskConversation(taskId);
+    if (selectedTask?.id === taskId && !draft.failed) refreshTaskConversation(taskId);
+  }
+}
+
 function setConversationText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
@@ -988,6 +1223,7 @@ function paintTaskConversation(taskId) {
     byId("conversation-list").replaceChildren(...(state.messages || []).map(conversationMessageRow));
     renderedConversationMessages = state.messages;
   }
+  paintAgentQuestions(taskId, state);
   const loading = byId("conversation-loading");
   loading.classList.toggle("check-fail", Boolean(state.loadError));
   setConversationText(loading, state.loadError
@@ -1023,6 +1259,8 @@ function paintTaskConversation(taskId) {
 function openTaskConversation(taskId) {
   byId("conversation-list").replaceChildren();
   renderedConversationMessages = null;
+  renderedAgentQuestions = null;
+  byId("agent-question-list").replaceChildren();
   byId("task-conversation").hidden = false;
   taskConversation(taskId).canChange = false;
   paintTaskConversation(taskId);
@@ -1056,6 +1294,10 @@ async function refreshTaskConversation(taskId) {
     if (!Array.isArray(data.messages)) throw new Error("返回的留言记录无效");
     const messages = data.messages.filter((message) => message && typeof message.id === "string");
     if (JSON.stringify(messages) !== JSON.stringify(state.messages)) state.messages = messages;
+    const agentQuestions = Array.isArray(data.agent_questions)
+      ? data.agent_questions.filter((record) => record && typeof record.id === "string" && Array.isArray(record.questions))
+      : [];
+    if (JSON.stringify(agentQuestions) !== JSON.stringify(state.agentQuestions)) state.agentQuestions = agentQuestions;
     state.canChange = data.capabilities?.change === true;
     state.loadError = "";
     // A GET can confirm a request even if its POST response was lost.
@@ -1149,6 +1391,10 @@ function renderDrawer() {
   const canDeliver = !isConversationDelivery && deliverableStatuses.includes(task.status);
   const canAccept = !isConversationDelivery && task.status === "verified";
   const canCancel = !isConversationDelivery && task.status === "failed";
+  const frontendSession = selectedTask.frontend && typeof selectedTask.frontend.thread_id === "string"
+    ? selectedTask.frontend : null;
+  const hasFrontendSession = !isConversationDelivery && Boolean(frontendSession && frontendSession.thread_id.trim());
+  const frontendSessionLabel = frontendSession?.executor === "dsh" ? "DSH" : "Codex";
 
   byId("drawer-title").textContent = task.title || task.id;
   const status = byId("drawer-status");
@@ -1165,6 +1411,7 @@ function renderDrawer() {
   </div></section>`);
   sections.push(`<section class="section"><h3>概况</h3><div class="kv">
     <span class="key">任务</span><span class="mono">${escapeHtml(task.id || selectedTask.id)}</span>
+    <span class="key">前端会话</span><span>${hasFrontendSession ? `<span class="mono" style="overflow-wrap:anywhere">${escapeHtml(frontendSession.thread_id)}</span> · ${frontendSessionLabel}` : '<span class="muted">未绑定</span>'}</span>
     <span class="key">来源项目</span><span class="mono">${escapeHtml(source.repo || "—")}${source.commit_sha ? ` @ ${escapeHtml(shortSha(source.commit_sha))}` : ""}</span>
     <span class="key">后端仓库</span><span class="mono">${escapeHtml(target.repo || "—")} @ ${escapeHtml(target.base_ref || "—")}</span>
     <span class="key">版本</span><span>revision ${escapeHtml(task.revision ?? "—")} · 第 ${escapeHtml(task.attempt ?? 0)} 次</span>
@@ -1218,7 +1465,7 @@ ${escapeHtml(acceptance.report)}</div>` : "";
     sections.push(`<section class="section"><h3>后端交付摘要</h3><div class="pre">${escapeHtml(result.diff_summary || "")}${changed ? `\n\n变更路径：\n${escapeHtml(changed)}` : ""}${result.notes ? `\n\n备注：\n${escapeHtml(result.notes)}` : ""}</div></section>`);
   }
 
-  if (canDeliver || canAccept || canCancel) {
+  if (canDeliver || canAccept || canCancel || hasFrontendSession) {
     const buttons = [];
     const notes = [];
     if (canDeliver) {
@@ -1232,6 +1479,10 @@ ${escapeHtml(acceptance.report)}</div>` : "";
     if (canCancel) {
       buttons.push('<button class="danger" id="cancel-task-button">取消任务</button>');
       notes.push(`仅可取消「${taskStatusLabel("failed")}」的任务，取消后不可恢复`);
+    }
+    if (hasFrontendSession) {
+      buttons.push('<button type="button" id="drawer-edit-session-button">修改会话</button>');
+      notes.push("修改会话仅影响后续通知与验收结果的接收会话，不重发已发送的消息");
     }
     sections.push(`<section class="section"><h3>前端操作</h3><div class="action-row">${buttons.join("")}</div>${notes.length ? `<div class="action-note">${notes.join("；")}。</div>` : ""}</section>`);
   }
@@ -1258,6 +1509,8 @@ ${escapeHtml(acceptance.report)}</div>` : "";
   if (cancelTaskButton) cancelTaskButton.addEventListener("click", () => cancelTask(task.id));
   const secretButton = byId("secret-edit-button");
   if (secretButton) secretButton.addEventListener("click", () => openSecretEditor(task.id));
+  const editSessionButton = byId("drawer-edit-session-button");
+  if (editSessionButton) editSessionButton.addEventListener("click", () => openEditSession(task.id, editSessionButton));
 }
 
 function openSecretEditor(taskId) {
@@ -1369,6 +1622,108 @@ function cancelTask(taskId) {
 function closeCancelTask() {
   byId("cancel-task-overlay").classList.remove("show");
   pendingCancelTaskId = null;
+}
+
+function setEditSessionError(message) {
+  const node = byId("edit-session-error");
+  node.textContent = message || "";
+  node.hidden = !message;
+  byId("edit-session-input").setAttribute("aria-invalid", message ? "true" : "false");
+}
+
+async function openEditSession(taskId, trigger) {
+  const requestId = ++editSessionOpenRequest;
+  let data;
+  try {
+    data = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+  } catch (error) {
+    if (requestId === editSessionOpenRequest) toast(`读取前端会话失败：${error.message}`, true);
+    return;
+  }
+  if (requestId !== editSessionOpenRequest) return;
+  const session = data.frontend;
+  if (!session || typeof session.thread_id !== "string" || !session.thread_id.trim()) {
+    toast("该任务尚未绑定前端会话，无法修改", true);
+    return;
+  }
+  if (byId("edit-session-overlay").classList.contains("show")) return;
+  editSessionTaskId = taskId;
+  editSessionSaving = false;
+  editSessionReturnFocus = {taskId, fromDrawer: Boolean(trigger && trigger.id === "drawer-edit-session-button")};
+  byId("edit-session-task").textContent = data.task?.title ? `${data.task.title} · ${taskId}` : taskId;
+  byId("edit-session-executor").textContent = session.executor === "dsh" ? "DSH" : "Codex";
+  const input = byId("edit-session-input");
+  input.value = session.thread_id;
+  input.readOnly = false;
+  setEditSessionError("");
+  byId("edit-session-cancel").disabled = false;
+  byId("edit-session-submit").disabled = false;
+  byId("edit-session-overlay").classList.add("show");
+  input.focus();
+  input.select();
+}
+
+function closeEditSession() {
+  if (editSessionSaving) return;
+  ++editSessionOpenRequest;
+  byId("edit-session-overlay").classList.remove("show");
+  const returnFocus = editSessionReturnFocus;
+  editSessionReturnFocus = null;
+  editSessionTaskId = null;
+  const input = byId("edit-session-input");
+  input.value = "";
+  input.readOnly = false;
+  byId("edit-session-cancel").disabled = false;
+  const submit = byId("edit-session-submit");
+  submit.disabled = false;
+  submit.textContent = "保存";
+  setEditSessionError("");
+  if (returnFocus?.fromDrawer) {
+    (byId("drawer-edit-session-button") || byId("drawer-close"))?.focus({preventScroll: true});
+  } else if (returnFocus) {
+    focusEditSessionButton(returnFocus.taskId);
+  }
+}
+
+async function submitEditSession(event) {
+  event.preventDefault();
+  if (editSessionSaving || !editSessionTaskId) return;
+  const taskId = editSessionTaskId;
+  const input = byId("edit-session-input");
+  const threadId = input.value.trim();
+  if (!threadId) {
+    setEditSessionError("请填写会话 ID");
+    input.focus();
+    return;
+  }
+  editSessionSaving = true;
+  input.readOnly = true;
+  const submit = byId("edit-session-submit");
+  const cancel = byId("edit-session-cancel");
+  submit.disabled = true;
+  cancel.disabled = true;
+  submit.textContent = "保存中…";
+  setEditSessionError("");
+  try {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/frontend-session`, {thread_id: threadId});
+    if (editSessionTaskId !== taskId) return;
+    editSessionSaving = false;
+    closeEditSession();
+    toast("已更新绑定会话");
+    await refreshTasks();
+    if (selectedTask && selectedTask.id === taskId) await refreshDrawer(false);
+  } catch (error) {
+    if (editSessionTaskId !== taskId) return;
+    setEditSessionError(`保存失败：${error.message}`);
+    input.focus();
+    input.select();
+  } finally {
+    editSessionSaving = false;
+    input.readOnly = false;
+    submit.disabled = false;
+    cancel.disabled = false;
+    submit.textContent = "保存";
+  }
 }
 
 async function submitCancelTask() {
@@ -1572,6 +1927,11 @@ byId("secret-cancel").addEventListener("click", closeSecretEditor);
 byId("secret-submit").addEventListener("click", submitSecretUpdate);
 byId("cancel-task-dismiss").addEventListener("click", closeCancelTask);
 byId("cancel-task-confirm").addEventListener("click", submitCancelTask);
+byId("edit-session-form").addEventListener("submit", submitEditSession);
+byId("edit-session-cancel").addEventListener("click", closeEditSession);
+byId("edit-session-input").addEventListener("input", () => {
+  if (!byId("edit-session-error").hidden) setEditSessionError("");
+});
 byId("task-repo").addEventListener("change", () => { renderBaseRefs(); renderScopeProfiles(); });
 byId("task-scope-profile").addEventListener("change", renderScopePreview);
 byId("conversation-form").addEventListener("submit", submitTaskConversation);
@@ -1591,15 +1951,20 @@ byId("secret-overlay").addEventListener("click", (event) => {
 byId("cancel-task-overlay").addEventListener("click", (event) => {
   if (event.target === byId("cancel-task-overlay")) closeCancelTask();
 });
+byId("edit-session-overlay").addEventListener("click", (event) => {
+  if (event.target === byId("edit-session-overlay")) closeEditSession();
+});
 document.addEventListener("keydown", (event) => {
   if (byId("session-dialog").open || byId("frontend-check-dialog").open) return;
   if (event.key === "Escape") {
-    if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
+    if (byId("edit-session-overlay").classList.contains("show")) closeEditSession();
+    else if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
     else if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();
     else if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
     else closeDrawer();
     return;
   }
+  if (byId("edit-session-overlay").classList.contains("show")) return;
   // 按 / 聚焦搜索框(光标本来就在输入控件里时不抢)
   if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
     const target = event.target;

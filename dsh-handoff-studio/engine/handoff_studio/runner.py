@@ -289,6 +289,9 @@ class DshAgentRunner:
         self.on_event = on_event
         self._version: str | None = None
         self.strict_resume = strict_resume
+        # Set by StudioService.  It is optional so the standalone/conflict runner
+        # and older callers keep their exact behaviour (no native question relay).
+        self.question_bridge = None
         self._client = HttpClient(timeout=30, allow_private=True, retries=0, use_proxy=False) if strict_resume else HttpClient(timeout=30, allow_private=True, retries=1)
 
     # -- 候选模型链 ----------------------------------------------------------
@@ -690,12 +693,16 @@ class DshAgentRunner:
         # agent 跑长命令时宿主事件循环被占住，卡十几秒很常见，而 run 还在推进。
         # 见 `_POLL_TRANSIENT_FAILURES`。
         missed_polls = 0
+        question_wait_started: float | None = None
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     self._cancel(agent_run)
-                if time.monotonic() > deadline:
+                # While the native question tool is waiting for a frontend
+                # answer, wall time is paused: neither the Agent timeout nor
+                # its model fallback may treat human think time as a failure.
+                if question_wait_started is None and time.monotonic() > deadline:
                     timed_out = True
                     self._cancel(agent_run)
                 try:
@@ -734,6 +741,24 @@ class DshAgentRunner:
                     logs.append(entry)
                     self._emit(entry)
                 cursor = int(payload.get("cursor") or cursor)
+                if self.question_bridge is not None:
+                    pending_questions = payload.get("questions")
+                    pending_questions = pending_questions if isinstance(pending_questions, list) else []
+                    if pending_questions and question_wait_started is None:
+                        question_wait_started = time.monotonic()
+                    elif not pending_questions and question_wait_started is not None:
+                        deadline += time.monotonic() - question_wait_started
+                        question_wait_started = None
+                    answers = self.question_bridge.observe(
+                        task_id=task_id, run_id=agent_run, session_id=session_id,
+                        attempt=attempt, pending=pending_questions,
+                    )
+                    for row in answers.values():
+                        outcome = self._answer_question(agent_run, row)
+                        if outcome == "delivered":
+                            self.question_bridge.ack(task_id, row)
+                        elif outcome == "stale":
+                            self.question_bridge.discard(row)
                 if payload.get("phase") == "finished":
                     break
                 if timed_out or cancelled:
@@ -754,6 +779,9 @@ class DshAgentRunner:
                 None,
                 logs,
             )
+        finally:
+            if self.question_bridge is not None:
+                self.question_bridge.finish(task_id, agent_run)
 
         failure = payload.get("failure") if isinstance(payload.get("failure"), dict) else None
         common = {
@@ -963,6 +991,33 @@ class DshAgentRunner:
         except HandoffError:
             # 取消是尽力而为：插件可能已经收尾，不能因此把失败原因盖掉
             pass
+
+    def _answer_question(self, run: str, row: dict) -> str:
+        """Deliver one validated frontend answer to the suspended native tool."""
+        try:
+            response = self._client.request(
+                "POST",
+                f"{self.bridge_url}/agent/run/{run}/answer",
+                headers=self._headers(),
+                body=json.dumps({"id": row["remote_id"], "answers": row["answers"]}, ensure_ascii=False),
+                **({"max_redirects": 0} if self.strict_resume else {}),
+            )
+            if response.status == 200:
+                self._emit("已收到前端回答，后端继续执行")
+                return "delivered"
+            if response.status == 409:
+                self._emit("问题已由后端结束，回答未再投递")
+                return "stale"
+            # A definitive 4xx cannot become valid by replaying it. 5xx and
+            # transport failures retain the persisted answer for a safe retry.
+            if 400 <= response.status < 500:
+                self._emit(f"回答未被后端接受（HTTP {response.status}），已停止重试")
+                return "stale"
+            self._emit(f"投递前端回答失败（HTTP {response.status}），稍后重试")
+            return "retry"
+        except HandoffError:
+            self._emit("投递前端回答时通信暂时失败，稍后重试")
+        return "retry"
 
     # -- 辅助 ---------------------------------------------------------------
     def _remember_session(

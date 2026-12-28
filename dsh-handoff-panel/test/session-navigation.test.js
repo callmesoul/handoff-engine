@@ -102,8 +102,9 @@ test('only linked DSH rows show the button, and the exact session opens via the 
   const rows = page.getElementById('task-rows').innerHTML
   assert.deepEqual([...rows.matchAll(/data-return-session="([^"]+)"/g)].map((match) => match[1]), ['ho-1'])
   assert.match(html, /<th scope="col" class="task-actions">操作<\/th>/)
-  assert.match(rows, /<td class="task-actions"><button[^>]*data-return-session="ho-1"[^>]*aria-label="返回会话：&lt;task&gt;">返回会话<\/button><\/td>/)
-  assert.equal(rows.match(/<td class="task-actions"><span class="muted">—<\/span><\/td>/g).length, 2)
+  assert.match(rows, /<td class="task-actions"><button[^>]*data-return-session="ho-1"[^>]*aria-label="返回会话：&lt;task&gt;">返回会话<\/button>/)
+  assert.equal(rows.match(/<td class="task-actions"><span class="muted">—<\/span><\/td>/g).length, 1)
+  assert.deepEqual([...rows.matchAll(/data-edit-session="([^"]+)"/g)].map(match => match[1]), ['ho-1', 'ho-3'])
   page.render([])
   assert.match(page.getElementById('task-rows').innerHTML, /colspan="10"/)
 

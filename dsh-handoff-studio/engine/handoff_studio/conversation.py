@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 
 from handoff import notification
+from handoff.agent_questions import AgentQuestionsStore
 from handoff.conversation import MAX_REPLY_BYTES, ConversationStore, change_eligible, public_message
 from handoff.errors import ConfigError, ConflictError, HandoffError, LeaseError, TaskNotFound
 from handoff.http_client import HttpClient
@@ -139,7 +140,11 @@ class ConversationPump:
                     enabled and head is row and session_id and not problem and change_eligible(task, row)
                 )
             output.append(entry)
-        return {"messages": output, "capabilities": {"change": enabled, "approve_change": enabled}}
+        return {
+            "messages": output,
+            "agent_questions": AgentQuestionsStore(self.store).list(task_id),
+            "capabilities": {"change": enabled, "approve_change": enabled},
+        }
 
     def act(self, task_id: str, message_id: str, *, approve: bool) -> dict:
         if approve and self.service.config.panel.conversation_changes is not True:

@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
+from handoff.agent_questions import AgentQuestionBridge
 from handoff.conversation import public_message
 from handoff.worker import Worker, WorkerOptions
 from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
@@ -321,7 +322,7 @@ class StudioService(PanelService):
         return {"message": public_message(row)}
 
     def _strict_conversation_runner(self, session_id: str) -> DshAgentRunner:
-        return DshAgentRunner(
+        runner = DshAgentRunner(
             bridge_url=self._require_route(), token=studio_token(),
             log_dir=self.root / ".handoff-run" / "logs", timeout_seconds=3600,
             sandbox="workspace-write", resume_session=session_id, strict_resume=True,
@@ -861,6 +862,11 @@ class StudioService(PanelService):
             # 会话索引：让「继续上次会话」能找到 dsh 这一轮用过的会话
             session_index=session_index.index_path(self.root),
         )
+        # Native ask_user_question suspends the same Agent turn.  Persist that
+        # question before a human can see it, then return the panel answer to
+        # the suspended tool; this is not a second worker or a new session.
+        runner.question_bridge = AgentQuestionBridge(self._store(), emit=runner._emit)
+        return runner
 
     def _conflict_resolver_for(self, runner):
         """Use a tool-free DSH model call even when the original runner was not DSH."""

@@ -158,6 +158,75 @@ def test_codex_restore_model_is_passed_to_queue(tmp_path, monkeypatch):
     assert calls[0][-2:] == ["--model", "gpt-5.3-codex"]
 
 
+@pytest.mark.parametrize(
+    ("executor", "remote", "auth_env"),
+    [
+        ("codex", "ws://127.0.0.1:8765/rpc", "HANDOFF_REMOTE_TOKEN"),
+        ("dsh", None, None),
+    ],
+)
+def test_update_thread_preserves_binding_metadata(tmp_path, executor, remote, auth_env):
+    sessions = FrontendSessions(tmp_path / "sessions.sqlite3")
+    sessions.register(
+        TASK_ID,
+        thread_id=" old-thread ",
+        workspace=tmp_path,
+        executor=executor,
+        queue_remote=remote,
+        queue_remote_auth_token_env=auth_env,
+    )
+    before = sessions.session(TASK_ID)
+    assert before["thread_id"] == "old-thread"
+
+    assert sessions.update_thread(TASK_ID, "  new-thread  ") is True
+    after = sessions.session(TASK_ID)
+    assert after["thread_id"] == "new-thread"
+    for key in (
+        "task_id",
+        "workspace",
+        "executor",
+        "queue_remote",
+        "queue_remote_auth_token_env",
+        "registered_at",
+    ):
+        assert after[key] == before[key]
+
+    assert sessions.update_thread("ho-missing", "new-thread") is False
+    assert sessions.session("ho-missing") is None
+    for invalid in ("", "   ", "bad\nthread", "bad\rthread", "x" * 201, 123):
+        with pytest.raises(SchemaError, match="thread id"):
+            sessions.update_thread(TASK_ID, invalid)
+    assert sessions.session(TASK_ID)["thread_id"] == "new-thread"
+
+
+def test_pending_and_new_events_route_to_updated_thread_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return Result(argv, 0, "", "")
+
+    dispatcher = FrontendDispatcher(
+        tmp_path, config(tmp_path), runner=runner, codex_env_resolver=dict,
+    )
+    dispatcher.register(TASK_ID, thread_id="thread-original", workspace=tmp_path)
+    dispatcher.enqueue(completed())
+    assert dispatcher.sessions.update_thread(TASK_ID, " thread-before-send ") is True
+    assert dispatcher.send_due()["sent"] == 1
+    assert calls[0][0][:4] == ["/bin/true", "queue", "--thread", "thread-before-send"]
+    assert calls[0][1]["cwd"] == str(tmp_path.resolve())
+
+    # 已派发记录不重放；之后新入队的事件读取最新的绑定。
+    assert dispatcher.sessions.update_thread(TASK_ID, "thread-latest") is True
+    assert dispatcher.send_due()["sent"] == 0
+    assert len(calls) == 1
+    dispatcher.enqueue(evidence_requested())
+    assert dispatcher.send_due()["sent"] == 1
+    assert calls[1][0][:4] == ["/bin/true", "queue", "--thread", "thread-latest"]
+    assert len(calls) == 2
+
+
 def test_completion_without_session_is_marked_skipped_once(tmp_path, monkeypatch):
     """没有原前端会话的任务派发不出去:标记一次即终态,不再退避重试。"""
     monkeypatch.setenv("HANDOFF_CODEX", "/bin/true")

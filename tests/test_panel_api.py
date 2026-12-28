@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import time
 import urllib.request
@@ -350,6 +351,10 @@ def test_frontend_panel_serves_dedicated_page_and_minimal_state(frontend_env):
     assert "双端更新并确认" in html
     assert "取消任务" in html
     assert 'id="cancel-task-overlay"' in html
+    assert "修改会话" in html
+    assert 'id="edit-session-overlay"' in html
+    assert "绑定的会话 Session ID" in html
+    assert 'id="edit-session-input"' in html
     assert 'id="search-input"' in html
     assert "全文搜索" in html
     assert "window.confirm" not in html
@@ -426,6 +431,11 @@ def test_frontend_panel_allows_frontend_mutations(frontend_env, env, monkeypatch
         "update_task_secrets",
         lambda task_id, payload: {"status": "updated", "task_id": task_id, "updated": []},
     )
+    monkeypatch.setattr(
+        service,
+        "update_task_frontend_session",
+        lambda task_id, payload: {"task_id": task_id, "frontend": {"thread_id": payload["thread_id"]}},
+    )
 
     assert _post(f"{frontend_env.base_url}/api/sync")[0] == 200
     assert _post(f"{frontend_env.base_url}/api/tasks", {"title": "x"})[0] == 200
@@ -436,6 +446,10 @@ def test_frontend_panel_allows_frontend_mutations(frontend_env, env, monkeypatch
         f"{frontend_env.base_url}/api/tasks/{env.task['id']}/secrets",
         {"secrets": [{"ref": "ref", "env": "TASK_TOKEN", "value": "new"}]},
     )[0] == 200
+    assert _post(
+        f"{frontend_env.base_url}/api/tasks/{env.task['id']}/frontend-session",
+        {"thread_id": "updated-thread"},
+    ) == (200, {"ok": True, "task_id": env.task["id"], "frontend": {"thread_id": "updated-thread"}})
 
 
 def test_frontend_service_rejects_backend_operations_directly(frontend_env, env):
@@ -464,6 +478,137 @@ def test_frontend_service_rejects_backend_operations_directly(frontend_env, env)
 def test_backend_service_rejects_frontend_secret_update(env):
     with pytest.raises(HandoffError, match="后端面板不支持前端操作"):
         env.service.update_task_secrets(env.task["id"], {"secrets": []})
+
+
+def test_backend_service_rejects_frontend_session_update(env):
+    with pytest.raises(HandoffError, match="后端面板不支持前端操作"):
+        env.service.update_task_frontend_session(env.task["id"], {"thread_id": "new-thread"})
+
+
+def _register_panel_session(env, executor="codex", queue_remote=None, auth_env=None):
+    from handoff.frontend_session import FrontendSessions
+
+    sessions = FrontendSessions(env.config.notifications.session_path(env.work))
+    sessions.register(
+        env.task["id"],
+        thread_id="old-thread",
+        workspace=env.work,
+        executor=executor,
+        queue_remote=queue_remote,
+        queue_remote_auth_token_env=auth_env,
+    )
+    return sessions
+
+
+def test_frontend_panel_updates_only_bound_session_thread(frontend_env, env):
+    panel = frontend_env
+    task_id = env.task["id"]
+    sessions = _register_panel_session(
+        env,
+        queue_remote="ws://127.0.0.1:8765/rpc",
+        auth_env="HANDOFF_REMOTE_TOKEN",
+    )
+    before = dict(sessions.session(task_id))
+    before_task = env.store.peek(task_id)
+    panel.service._frontend_cache = None
+    listed = _get(f"{panel.base_url}/api/tasks")["tasks"][0]
+    assert listed["frontend_executor"] == "codex"
+
+    status, body = _post(
+        f"{panel.base_url}/api/tasks/{task_id}/frontend-session",
+        {"thread_id": "  new-thread  "},
+    )
+
+    after = dict(sessions.session(task_id))
+    assert status == 200
+    assert body == {
+        "ok": True,
+        "task_id": task_id,
+        "frontend": {
+            "executor": "codex",
+            "thread_id": "new-thread",
+            "workspace": before["workspace"],
+            "updated_at": after["updated_at"],
+        },
+    }
+    assert after["thread_id"] == "new-thread"
+    for key in (
+        "task_id",
+        "workspace",
+        "executor",
+        "queue_remote",
+        "queue_remote_auth_token_env",
+        "registered_at",
+    ):
+        assert after[key] == before[key]
+    assert after["updated_at"] >= before["updated_at"]
+    # 更新不修改任务单、事件或 revision；列表缓存已失效，详情立即返回新 ID。
+    assert env.store.peek(task_id) == before_task
+    assert _get(f"{panel.base_url}/api/tasks")["tasks"][0]["frontend_executor"] == "codex"
+    assert _get(f"{panel.base_url}/api/tasks/{task_id}")["frontend"] == body["frontend"]
+
+
+def test_frontend_panel_preserves_dsh_executor_when_updating_session(frontend_env, env):
+    panel = frontend_env
+    task_id = env.task["id"]
+    sessions = _register_panel_session(env, executor="dsh")
+    status, body = _post(
+        f"{panel.base_url}/api/tasks/{task_id}/frontend-session",
+        {"thread_id": "session-updated"},
+    )
+    assert status == 200
+    assert body["frontend"]["executor"] == "dsh"
+    assert body["frontend"]["thread_id"] == "session-updated"
+    assert sessions.session(task_id)["executor"] == "dsh"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"thread_id": 123},
+        {"thread_id": None},
+        {"thread_id": ""},
+        {"thread_id": "   "},
+        {"thread_id": "bad\nthread"},
+        {"thread_id": "bad\rthread"},
+        {"thread_id": "x" * 201},
+        {"thread_id": "valid", "executor": "dsh"},
+        {"thread_id": "valid", "task_id": "another-task"},
+    ],
+)
+def test_frontend_session_update_rejects_invalid_payload(frontend_env, env, payload):
+    task_id = env.task["id"]
+    sessions = _register_panel_session(env)
+    before = dict(sessions.session(task_id))
+
+    status, body = _post(f"{frontend_env.base_url}/api/tasks/{task_id}/frontend-session", payload)
+
+    assert status == 400
+    assert body.get("error") or body.get("message")
+    assert dict(sessions.session(task_id)) == before
+
+
+def test_frontend_session_update_requires_existing_binding_and_task(frontend_env, env):
+    task_id = env.task["id"]
+    sessions = _register_panel_session(env)
+    # 未绑定会话的现有任务不能借更新接口首次登记。
+    with sqlite3.connect(env.config.notifications.session_path(env.work)) as conn:
+        conn.execute("DELETE FROM sessions")
+    status, body = _post(
+        f"{frontend_env.base_url}/api/tasks/{task_id}/frontend-session",
+        {"thread_id": "new-thread"},
+    )
+    assert status == 409
+    assert "尚未绑定" in (body.get("error") or body.get("message"))
+    assert sessions.session(task_id) is None
+
+    status, body = _post(
+        f"{frontend_env.base_url}/api/tasks/{ids.task_id()}/frontend-session",
+        {"thread_id": "new-thread"},
+    )
+    assert status == 404
+    assert body.get("error") or body.get("message")
 
 
 def test_update_task_secrets_requires_provision_push_opt_in(frontend_env, env, monkeypatch):
@@ -2675,7 +2820,7 @@ def test_task_conversation_role_and_idempotency(env, frontend_env):
     back = env.base_url + f"/api/tasks/{task_id}/conversation"
     original = env.store.peek(task_id)
     payload = {"request_id": "retry-question", "kind": "question", "text": "How was this handled?"}
-    assert _get(front) == {"messages": [], "capabilities": {"change": False}}
+    assert _get(front) == {"messages": [], "agent_questions": [], "capabilities": {"change": False}}
     assert _post(back, payload)[0] == 403
     assert _post(front, {**payload, "session_id": "session-arbitrary"})[0] == 400
     assert _post(front, {**payload, "kind": "change"})[0] == 400

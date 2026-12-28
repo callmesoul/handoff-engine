@@ -2183,6 +2183,50 @@ function apply(ctx, config) {
   async function execute(run) {
     const controller = new AbortController();
     run.controller = controller;
+    // Publish native `ask_user_question` calls only for this exact live Agent.
+    // Resolving the original tool call continues the turn in the same session.
+    // Prepend so the headless task can be answered from Handoff Studio before
+    // DSH's generic Remote bridge claims the question for a connected Web UI.
+    const stopQuestionProvider = ctx.on("user-questions/request", (request, next) => {
+      if (!run.agent || request?.agent !== run.agent || run.phase !== "running"
+          || !Array.isArray(request.questions) || request.questions.some((q) => q.intent !== undefined)) {
+        return next();
+      }
+      return new Promise((resolve, reject) => {
+        const id = String(request.wait?.callId || `ask-${randomUUIDish()}`);
+        const pending = {
+          id,
+          questions: request.questions.map((q) => ({
+            id: String(q.id), question: String(q.question), ...(q.header ? { header: String(q.header) } : {}),
+            ...(q.detail ? { detail: String(q.detail) } : {}),
+            multiSelect: q.multiSelect === true,
+            options: Array.isArray(q.options)
+              ? q.options.map((o) => ({ label: String(o.label), ...(o.description ? { description: String(o.description) } : {}) }))
+              : [],
+          })),
+          startedAt: Date.now(),
+          resolve: (answers) => {
+            run.pendingQuestions.delete(id);
+            run.questionDelayMs += Date.now() - pending.startedAt;
+            cleanup();
+            resolve({ answers });
+          },
+          reject: (error) => {
+            run.pendingQuestions.delete(id);
+            cleanup();
+            reject(error);
+          },
+        };
+        const abort = () => pending.reject(request.signal?.reason instanceof Error ? request.signal.reason
+          : new Error("The user question was cancelled."));
+        const cleanup = () => request.signal?.removeEventListener("abort", abort);
+        if (request.signal?.aborted) return abort();
+        request.signal?.addEventListener("abort", abort, { once: true });
+        run.pendingQuestions.set(id, pending);
+        run.wakeQuestion?.();
+        pushLine(run, "⏳ 后端在等待前端回复");
+      });
+    }, { prepend: true });
     // 派活之前先按宿主当下的模型元数据对一遍档位(见 clampEffort)。放在这里而不是
     // 建完 Agent 之后:agentOptions 只在创建那一刻生效,晚一步就已经带着坏档位发出去了。
     run.effort = await clampEffort(run);
@@ -2369,7 +2413,16 @@ function apply(ctx, config) {
       const deadline = Date.now() + config.runTimeoutMs;
       for (;;) {
         if (run.cancelRequested) break;
-        const remaining = Math.max(1000, Math.min(30_000, deadline - Date.now()));
+        if (run.pendingQuestions.size > 0) {
+          await new Promise((resolve) => {
+            run.wakeQuestion = resolve;
+            controller.signal.addEventListener("abort", resolve, { once: true });
+          });
+          run.wakeQuestion = null;
+          continue;
+        }
+        const effectiveDeadline = deadline + (run.questionDelayMs || 0);
+        const remaining = Math.max(1000, Math.min(30_000, effectiveDeadline - Date.now()));
         const waited = await ctx.sessionController.wait(
           { sessionId: run.sessionId, timeoutMs: remaining },
           controller.signal,
@@ -2379,7 +2432,7 @@ function apply(ctx, config) {
           // 没有人能回答：让 Agent 自己按「做不完」处理，别无限等
           pushLine(run, "⚠ Agent 在等用户输入，但本轮无人值守；等待超时后按未完成处理");
         }
-        if (Date.now() >= deadline) {
+        if (run.pendingQuestions.size === 0 && Date.now() >= effectiveDeadline) {
           run.timedOut = true;
           break;
         }
@@ -2404,6 +2457,10 @@ function apply(ctx, config) {
       pushLine(run, `⚠ ${run.error}`);
     } finally {
       stopListening?.();
+      stopQuestionProvider?.();
+      for (const pending of [...run.pendingQuestions.values()]) {
+        pending.reject(new Error("The backend session is no longer running."));
+      }
       run.controller = null;
       // 刻意不 dispose：句柄留存（见 retained 注释），会话继续留在 ctx.sessions，
       // DSH 侧边栏不会在任务完成后把它弄丢。真正释放留到工厂/插件卸载。
@@ -3110,6 +3167,9 @@ function apply(ctx, config) {
         timedOut: false,
         interrupted: false,
         cancelRequested: false,
+        pendingQuestions: new Map(),
+        questionDelayMs: 0,
+        wakeQuestion: null,
         startedAt: new Date().toISOString(),
         handle: null,
         controller: null,
@@ -3179,9 +3239,52 @@ function apply(ctx, config) {
         failure: run.failure,
         timedOut: run.timedOut,
         interrupted: run.interrupted,
+        questions: [...run.pendingQuestions.values()].map(({ id, questions }) => ({ id, questions })),
         startedAt: run.startedAt,
       });
       return;
+    }
+
+    const answerMatch = /^\/agent\/run\/([A-Za-z0-9_-]+)\/answer$/.exec(rest);
+    if (answerMatch && req.method === "POST") {
+      const run = runs.get(answerMatch[1]);
+      if (!run) return sendJSON(res, 404, { ok: false, error: "run not found" });
+      let payload;
+      try {
+        payload = JSON.parse(await readBody(req, config.maxBodyBytes));
+      } catch {
+        return sendJSON(res, 400, { ok: false, error: "invalid answer payload" });
+      }
+      const pending = run.pendingQuestions.get(String(payload?.id || ""));
+      if (!pending) return sendJSON(res, 409, { ok: false, error: "question is no longer pending" });
+      if (!Array.isArray(payload.answers) || payload.answers.length !== pending.questions.length) {
+        return sendJSON(res, 400, { ok: false, error: "回答必须覆盖本次所有问题" });
+      }
+      const answers = [];
+      for (const question of pending.questions) {
+        const answer = payload.answers.find((item) => item?.id === question.id);
+        if (!answer || !Array.isArray(answer.selected) || answer.selected.some((v) => typeof v !== "string")) {
+          return sendJSON(res, 400, { ok: false, error: "问题缺少有效回答" });
+        }
+        const offered = new Set(question.options.map((option) => option.label));
+        if (new Set(answer.selected).size !== answer.selected.length
+            || answer.selected.some((v) => !offered.has(v))
+            || (!question.multiSelect && answer.selected.length > 1)) {
+          return sendJSON(res, 400, { ok: false, error: "所选选项不属于该问题" });
+        }
+        const custom = typeof answer.custom === "string" ? answer.custom.trim() : "";
+        if (custom.length > 8000) return sendJSON(res, 400, { ok: false, error: "补充回答过长" });
+        if (answer.selected.length === 0 && !custom) {
+          return sendJSON(res, 400, { ok: false, error: "请选择一个选项或填写补充回答" });
+        }
+        // Match native AskUserQuestionAnswerItem: free text replaces a
+        // single-select choice, and supplements labels only for multi-select.
+        const selected = !question.multiSelect && custom ? [] : answer.selected;
+        answers.push({ id: question.id, selected, ...(custom ? { custom } : {}) });
+      }
+      pending.resolve(answers);
+      run.wakeQuestion?.();
+      return sendJSON(res, 200, { ok: true, answered: pending.id });
     }
 
     const cancelMatch = /^\/agent\/run\/([A-Za-z0-9_-]+)\/cancel$/.exec(rest);
@@ -3209,6 +3312,10 @@ function apply(ctx, config) {
         return;
       }
       run.cancelRequested = true;
+      for (const pending of [...run.pendingQuestions.values()]) {
+        pending.reject(new Error("The run was cancelled before the frontend replied."));
+      }
+      run.wakeQuestion?.();
       sendJSON(res, 200, { ok: true, cancelling: run.id });
       return;
     }

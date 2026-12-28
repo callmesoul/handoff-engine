@@ -17,9 +17,10 @@ function loadConversation(fetch) {
   function element(tag, id = "") {
     const listeners = new Map();
     return {
-      tag, id, textContent: "", value: "", children: [], options: [{}, {}],
+      tag, id, textContent: "", value: "", children: [], options: [{}, {}], dataset: {}, attributes: {},
       addEventListener(event, callback) { listeners.set(event, callback); },
       fire(event) { return listeners.get(event)({ target: this, preventDefault() {} }); },
+      setAttribute(name, value) { this.attributes[name] = value; },
       classList: { toggle() {} },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
@@ -150,6 +151,82 @@ test("frontend: an older read cannot clear a newer POST receipt", async () => {
   await older;
   assert.equal(reads, 2, "do not start concurrent GETs for the same task");
   assert.ok(flatten(panel.node("conversation-list")).some((node) => node.textContent === "保留新留言"));
+});
+
+
+test("frontend posts native answers once and sends free text with native single-select semantics", async () => {
+  const created = "2026-12-28T01:00:00Z";
+  const record = {
+    id: "question-record", task_id: "task/a", status: "waiting", attempt: 2, created_at: created,
+    questions: [
+      { id: "scope", question: "处理哪些数据？", header: "范围", detail: "只处理已确认的订单", multiSelect: false,
+        options: [{ label: "是", description: "最近三天" }, { label: "否" }] },
+      { id: "kind", question: "要执行哪些动作？", multiSelect: true, options: [{ label: "汇总" }, { label: "导出" }] },
+    ],
+  };
+  let saved = record;
+  let finishPost;
+  const posts = [];
+  const panel = loadConversation((url, options) => {
+    if (options) {
+      assert.equal(url, "/api/tasks/task%2Fa/agent-questions/question-record/answer");
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      return new Promise((resolve) => { finishPost = resolve; });
+    }
+    return response({ messages: [], agent_questions: [saved] });
+  });
+  await panel.refresh();
+  const nodes = () => flatten(panel.node("agent-question-list"));
+  assert.ok(nodes().some((node) => node.textContent === "等待回答"));
+  assert.ok(nodes().some((node) => node.textContent === "只处理已确认的订单"));
+  const options = nodes().filter((node) => node.tag === "input");
+  const yes = options.find((node) => node.value === "是");
+  const both = options.find((node) => node.value === "汇总");
+  assert.equal(yes.type, "radio");
+  assert.equal(both.type, "checkbox");
+  const custom = nodes().filter((node) => node.tag === "textarea")[0];
+  const second = nodes().filter((node) => node.tag === "textarea")[1];
+  yes.checked = true;
+  yes.fire("change");
+  custom.value = "只处理近三天";
+  custom.fire("input");
+  both.checked = true;
+  both.fire("change");
+  second.value = "脱敏后";
+  second.fire("input");
+  const form = nodes().find((node) => node.tag === "form");
+  const pending = form.fire("submit");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].request_id.length > 0, true);
+  assert.deepEqual(posts[0].answers, [
+    { id: "scope", selected: [], custom: "只处理近三天" },
+    { id: "kind", selected: ["汇总"], custom: "脱敏后" },
+  ]);
+  await form.fire("submit"); // repeat while sending is a no-op
+  assert.equal(posts.length, 1);
+  saved = { ...record, status: "answered", answers: posts[0].answers, answered_at: created };
+  finishPost(response({ question: saved }));
+  for (let i = 0; i < 5; i += 1) await settle();
+  assert.ok(nodes().some((node) => node.textContent === "已回答 · 等待后端接收"));
+  assert.ok(nodes().some((node) => node.textContent.includes("只处理近三天")));
+  assert.equal(nodes().filter((node) => node.tag === "form").length, 0);
+});
+
+test("frontend retains an undelivered answer without claiming the backend received it", async () => {
+  const panel = loadConversation(() => response({
+    messages: [],
+    agent_questions: [{
+      id: "expired-question", task_id: "task/a", status: "expired", created_at: "2026-12-28T01:00:00Z",
+      questions: [{ id: "scope", question: "还可以继续吗？", multiSelect: false, options: [{ label: "可以" }] }],
+      answers: [{ id: "scope", selected: [], custom: "只处理最近三天" }],
+    }],
+  }));
+  await panel.refresh();
+  const nodes = flatten(panel.node("agent-question-list"));
+  assert.ok(nodes.some((node) => node.textContent === "回答未送达后端"));
+  assert.ok(nodes.some((node) => node.textContent === "只处理最近三天"));
+  assert.equal(nodes.filter((node) => node.tag === "form").length, 0);
 });
 
 

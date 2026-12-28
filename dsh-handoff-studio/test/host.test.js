@@ -53,6 +53,7 @@ function makeAgent(id, headerCwd) {
 async function withPlugin(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "studio-test-"));
 const listeners = new Map();
+const onOptions = [];
 const effects = [];
 // 与 effects 一一对应的 effect 名称（ctx.effect 的第二个参数）。测试要单独触发
 // 「插件卸载」那一条清理逻辑，不能把路由/引擎/webserver 一起停掉。
@@ -154,6 +155,7 @@ const effectNames = [];
           time: Date.now(),
           data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text }] } },
         });
+        options.onPrompt?.({ ctx, agent: ctx.agentLoop.created.at(-1), listeners });
         return { accepted: true };
       },
       wait: async () => ({ reason: "idle", state: { running: false } }),
@@ -278,13 +280,15 @@ const effectNames = [];
     // 一次性无工具模型调用（/conflict/resolve 与 /evidence/draft 都用它）。
     // 只有传了选项时才装：老测试不装 llm 正是为了覆盖「没这个服务」的报错。
     ...(options.llm ? { llm: options.llm } : {}),
-    on: (event, listener) => {
+    on: (event, listener, registration = {}) => {
+      onOptions.push({ event, prepend: registration.prepend === true });
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(listener);
       sessionEvents.setMaxListeners(50);
       sessionEvents.on(event, listener);
       return () => sessionEvents.off(event, listener);
     },
+    _testOnOptions: onOptions,
     effect: (factory, name) => {
       effects.push(factory());
       effectNames.push(name);
@@ -414,6 +418,128 @@ test("the route is registered anonymous so its own token gate runs", async (t) =
 
 // 创建/恢复走 ctx.agents（0.2.3-alpha.4 起 agentLoop.createAgent/resume 私有）。
 // 少了这个服务必须给出可照做的原因，而不是 "cannot get property without inject"。
+test("native backend question suspends the same run until the frontend answers it", async (t) => {
+  let settle;
+  let requested;
+  let delegated = 0;
+  const { call, auth, ctx } = await withPlugin(t, {
+    async onPrompt({ ctx, agent, listeners }) {
+      const [provider] = listeners.get("user-questions/request");
+      assert.ok(provider, "plugin should register a native question answerer");
+      assert.equal(ctx._testOnOptions.filter((item) => item.event === "user-questions/request").at(-1).prepend, true);
+      // Other agents and approval-type questions keep using DSH's native providers.
+      const other = provider({ agent: {}, questions: [] }, async () => ({ answers: [], stepped: ++delegated }));
+      assert.equal((await other).stepped, 1);
+      const request = {
+        agent,
+        signal: new AbortController().signal,
+        wait: { callId: "native-call-1" },
+        questions: [{
+          id: "scope", header: "范围", question: "处理哪些数据？", detail: "只选择已确认的数据",
+          multiSelect: false, options: [{ label: "是", description: "最近三天" }, { label: "否" }],
+        }],
+      };
+      requested = provider(request, () => Promise.reject(new Error("must claim the task question")));
+      requested.then((value) => { settle = value; });
+    },
+  });
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: process.cwd(), prompt: "ask first", taskId: "ho-question" }),
+  });
+  assert.equal(started.status, 202);
+  const { runId } = await started.json();
+  let state = null;
+  for (let i = 0; i < 80; i += 1) {
+    state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
+    if (state.questions?.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "running");
+  assert.deepEqual(state.questions, [{
+    id: "native-call-1",
+    questions: [{ id: "scope", question: "处理哪些数据？", header: "范围", detail: "只选择已确认的数据",
+      multiSelect: false, options: [{ label: "是", description: "最近三天" }, { label: "否" }] }],
+  }]);
+  assert.equal(settle, undefined, "run must stay suspended before the human replies");
+  assert.equal(delegated, 1);
+  const reply = await call(`/agent/run/${runId}/answer`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ id: "native-call-1", answers: [{ id: "scope", selected: ["是"], custom: "只处理近三天" }] }),
+  });
+  assert.equal(reply.status, 200);
+  // Native DSH single-select semantics: typed text replaces the chosen label.
+  assert.deepEqual(await requested, { answers: [{ id: "scope", selected: [], custom: "只处理近三天" }] });
+  const duplicate = await call(`/agent/run/${runId}/answer`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ id: "native-call-1", answers: [{ id: "scope", selected: ["否"] }] }),
+  });
+  assert.equal(duplicate.status, 409, "a resolved question cannot be answered twice");
+  for (let i = 0; i < 80; i += 1) {
+    state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
+    if (state.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "finished");
+  assert.equal(state.error, null);
+  assert.deepEqual(state.questions, []);
+  assert.equal(ctx.agentLoop.created.length, 1, "answering resumes the original agent, without creating a replacement");
+});
+
+test("cancelling while a native question waits rejects it once and refuses a late answer", async (t) => {
+  let requested;
+  let rejected;
+  let cancels = 0;
+  const { call, auth, ctx } = await withPlugin(t, {
+    async onPrompt({ agent, listeners }) {
+      const [provider] = listeners.get("user-questions/request");
+      requested = provider({
+        agent,
+        signal: new AbortController().signal,
+        wait: { callId: "cancel-native-call" },
+        questions: [{ id: "scope", question: "继续吗？", multiSelect: false, options: [{ label: "继续" }] }],
+      }, () => Promise.reject(new Error("must claim the task question")));
+      requested.catch((error) => { rejected = error; });
+    },
+  });
+  const originalCancel = ctx.sessionController.cancel;
+  ctx.sessionController.cancel = (request) => { cancels += 1; return originalCancel(request); };
+  const started = await call("/agent/run", {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: process.cwd(), prompt: "wait then cancel", taskId: "ho-question-cancel" }),
+  });
+  const { runId } = await started.json();
+  let state = null;
+  for (let i = 0; i < 80; i += 1) {
+    state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
+    if (state.questions?.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "running");
+  assert.equal(state.questions[0].id, "cancel-native-call");
+  const cancelled = await call(`/agent/run/${runId}/cancel`, { method: "POST", headers: auth });
+  assert.equal(cancelled.status, 200);
+  for (let i = 0; i < 80; i += 1) {
+    state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
+    if (state.phase === "finished") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(state.phase, "finished");
+  assert.match(rejected?.message, /cancelled before the frontend replied/);
+  assert.equal(cancels, 1, "the live native turn is cancelled once, not left waiting on a human");
+  assert.deepEqual(state.questions, []);
+  const late = await call(`/agent/run/${runId}/answer`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ id: "cancel-native-call", answers: [{ id: "scope", selected: ["继续"] }] }),
+  });
+  assert.equal(late.status, 409, "a late frontend reply must not revive a cancelled tool call");
+});
+
 test("a deployment without ctx.agents fails the run with a readable reason", async (t) => {
   const { call, auth, ctx } = await withPlugin(t);
   delete ctx.agents;

@@ -194,6 +194,20 @@ class PanelServer:
                         task_id = _task_id_from(path, suffix="/conversation")
                         self._send_json({"ok": True, **owner.service.submit_conversation(task_id, payload)})
                         return
+                    if path.startswith("/api/tasks/") and "/agent-questions/" in path and path.endswith("/answer"):
+                        if owner.role != "frontend":
+                            self._send_json(_role_forbidden(path, owner.role), status=HTTPStatus.FORBIDDEN)
+                            return
+                        prefix = "/api/tasks/"
+                        tail = path[len(prefix):-len("/answer")]
+                        parts_ = tail.split("/agent-questions/", 1)
+                        if len(parts_) != 2 or not parts_[1]:
+                            raise HandoffError("后端问题路由无效")
+                        task_id = unquote(parts_[0]).strip("/")
+                        _validate_task_id(task_id)
+                        question_id = unquote(parts_[1])
+                        self._send_json({"ok": True, **owner.service.submit_agent_answer(task_id, question_id, payload)})
+                        return
                     if path == "/api/mode":
                         self._send_json({"ok": True, **owner.service.set_mode(payload)})
                         return
@@ -252,6 +266,15 @@ class PanelServer:
                             {
                                 "ok": True,
                                 **owner.service.update_task_secrets(task_id, payload),
+                            }
+                        )
+                        return
+                    if path.startswith("/api/tasks/") and path.endswith("/frontend-session"):
+                        task_id = _task_id_from(path, suffix="/frontend-session")
+                        self._send_json(
+                            {
+                                "ok": True,
+                                **owner.service.update_task_frontend_session(task_id, payload),
                             }
                         )
                         return
@@ -361,7 +384,7 @@ def _post_allowed(role: str, path: str) -> bool:
     if path in _FRONTEND_POST_ROUTES:
         return True
     return path.startswith("/api/tasks/") and path.endswith(
-        ("/accept", "/cancel", "/secrets", "/conversation")
+        ("/accept", "/cancel", "/secrets", "/frontend-session", "/conversation", "/answer")
     )
 
 

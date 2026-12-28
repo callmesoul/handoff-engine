@@ -39,6 +39,7 @@ from ..codex_runner import (
     validate_sandbox,
 )
 from ..config import Config
+from ..agent_questions import AgentQuestionsStore
 from ..conversation import ConversationStore, public_message
 from ..deployment_evidence import check_deployment_evidence, refresh_deployment_evidence
 from ..errors import ConfigError, ConflictError, ExecutionError, HandoffError, SchemaError
@@ -738,11 +739,22 @@ class PanelService:
 
     def task_conversation(self, task_id: str) -> dict:
         # The drawer can fetch replies even when no original session was registered.
-        rows = ConversationStore(self._store()).list(task_id, sync=self.role == "frontend")
+        store = self._store()
+        rows = ConversationStore(store).list(task_id, sync=self.role == "frontend")
         return {
             "messages": [public_message(row) for row in rows],
+            "agent_questions": AgentQuestionsStore(store).list(task_id, sync=False),
             "capabilities": {"change": self.config.panel.conversation_changes},
         }
+
+    def submit_agent_answer(self, task_id: str, question_id: str, payload: dict) -> dict:
+        self._require_frontend("回答后端问题")
+        if not isinstance(payload, dict) or set(payload) != {"request_id", "answers"}:
+            raise SchemaError("回答必须包含 request_id 和 answers，不接受其他字段")
+        question = AgentQuestionsStore(self._store()).answer(
+            task_id, question_id, payload["request_id"], payload["answers"]
+        )
+        return {"question": question}
 
     def submit_conversation(self, task_id: str, payload: dict) -> dict:
         self._require_frontend("发送协作消息")
@@ -920,6 +932,34 @@ class PanelService:
                 "preflight_request_id": confirmed.get("request_id"),
             },
         }
+
+    def update_task_frontend_session(self, task_id: str, payload: dict) -> dict:
+        """修改任务当前绑定的前端会话 ID。
+
+        只有已登记了前端会话的前端角色任务可以修改。工作区、执行器以及
+        Codex 队列的路由配置保持原样；已发送的消息不会重放。
+        """
+        self._require_frontend("修改任务会话")
+        self._store().peek(task_id)
+        if not isinstance(payload, dict) or set(payload) != {"thread_id"}:
+            raise SchemaError("会话更新正文只允许 thread_id 字段")
+        if not isinstance(payload.get("thread_id"), str):
+            raise SchemaError("thread_id 必须是字符串")
+        sessions = FrontendSessions(self.config.notifications.session_path(self.root))
+        with self._lock:
+            if not sessions.update_thread(task_id, payload["thread_id"]):
+                raise ConflictError("该任务尚未绑定前端会话，无法修改")
+            self._frontend_cache = None
+            row = sessions.session(task_id)
+            if row is None:
+                raise ConflictError("该任务绑定的前端会话已不存在")
+            frontend = {
+                "executor": frontend_session.session_executor(row),
+                "thread_id": row["thread_id"],
+                "workspace": row["workspace"],
+                "updated_at": row["updated_at"],
+            }
+        return {"task_id": task_id, "frontend": frontend}
 
     def _read_events(self, task_id: str) -> list[dict]:
         return list(self._iter_events(task_id))
