@@ -14,12 +14,12 @@ function context() {
   const prompts = [];
   const renames = [];
   const attached = [];
-  const workspace = { id: "workspace-current", path: cwd, async attachSession(id) { attached.push(id); } };
+  const workspace = { id: "workspace-current", defaultEnvironmentId: "env-current", async attachSession(id) { attached.push(id); } };
   const delivered = new Set();
   const ctx = {
     get(key) { return key === "agentPresets" ? { presetForSession() { return "custom-preset"; } } : undefined; },
     workingDirectory: { get(session) { return session.header.cwd; }, host() { return undefined; } },
-    workspaceRegistry: { async resolveByPath(path) { return path === cwd ? workspace : undefined; }, get(id) { return id === workspace.id ? workspace : undefined; } },
+    workspaceRegistry: { environments: { mainDirectory(id) { return id === workspace.defaultEnvironmentId ? cwd : undefined; } }, async resolveByPath(path) { return path === cwd ? workspace : undefined; }, get(id) { return id === workspace.id ? workspace : undefined; } },
     sessionController: {
       async resolveAgent(id) {
         return sessions.has(id) ? { agent: sessions.get(id) } : { error: Object.assign(new Error("session not found"), { code: "session/not-found" }) };
@@ -40,7 +40,7 @@ function context() {
       },
     },
   };
-  return { ctx, creates, prompts, renames, attached, sessions, workspace };
+  return { ctx, creates, prompts, renames, attached, sessions, workspace, cwd };
 }
 
 async function fixture(t) {
@@ -60,7 +60,7 @@ test("normalization rejects caller-selected projects and malformed identifiers",
 });
 
 test("creates an ordinary session in the real source workspace and inherits its preset", async (t) => {
-  const { start, creates, prompts, workspace, attached, renames, dir } = await fixture(t);
+  const { start, creates, prompts, workspace, attached, renames, dir, cwd } = await fixture(t);
   const result = await start(envelope);
   assert.equal(result.accepted, true);
   assert.match(result.sessionId, /^session-[0-9a-f-]{36}$/);
@@ -68,7 +68,7 @@ test("creates an ordinary session in the real source workspace and inherits its 
   assert.equal(result.sourceSessionId, envelope.sourceSessionId);
   assert.equal(result.requestId, envelope.requestId);
   assert.equal(result.workspaceId, workspace.id);
-  assert.equal(result.cwd, workspace.path);
+  assert.equal(result.cwd, cwd);
   assert.deepEqual(creates, [{ sessionId: result.sessionId, workspaceId: workspace.id, agentPreset: "custom-preset" }]);
   assert.deepEqual(attached, [result.sessionId]);
   assert.deepEqual(renames, [{ sessionId: result.sessionId, title: envelope.title }]);
@@ -169,4 +169,70 @@ test("cancellation before start creates neither session nor receipt", async (t) 
   await assert.rejects(start(envelope, controller.signal), { name: "AbortError" });
   assert.equal(creates.length, 0);
   assert.deepEqual(await readdir(dir), []);
+});
+
+test("supports the DSH 0.3 workspace.path API", async (t) => {
+  const { start, ctx, cwd, creates, prompts } = await fixture(t);
+  const legacy = { id: ctx.workspaceRegistry.get("workspace-current").id, path: cwd, async attachSession() {} };
+  ctx.workspaceRegistry = { get: () => legacy, resolveByPath: async () => legacy };
+  const result = await start(envelope);
+  assert.equal(result.accepted, true);
+  assert.equal(result.workspaceId, legacy.id);
+  assert.equal(result.cwd, cwd);
+  assert.equal(creates.length, 1);
+  assert.equal(prompts.length, 1);
+});
+
+test("a shared main directory uses the source session's owning workspace", async (t) => {
+  const { start, ctx, dir, cwd, creates, prompts, workspace } = await fixture(t);
+  const other = { id: "workspace-other", defaultEnvironmentId: workspace.defaultEnvironmentId };
+  const otherAttached = [];
+  other.attachSession = async (id) => { otherAttached.push(id); };
+  const owners = new Map([["session-source", other]]);
+  const originalCreate = ctx.sessionController.create;
+  ctx.sessionController.create = async (request) => {
+    const value = await originalCreate(request);
+    owners.set(value.sessionId, ctx.workspaceRegistry.get(request.workspaceId));
+    return value;
+  };
+  ctx.workspaceRegistry = {
+    environments: ctx.workspaceRegistry.environments,
+    resolveBySession: (id) => owners.get(id),
+    resolveByPath: async () => workspace,
+    get: (id) => id === workspace.id ? workspace : other,
+  };
+  const result = await start(envelope);
+  assert.equal(result.workspaceId, other.id);
+  assert.equal(result.cwd, cwd);
+  assert.equal(creates[0].workspaceId, other.id);
+  assert.deepEqual(otherAttached, [result.sessionId]);
+  assert.equal(prompts.length, 1);
+});
+
+test("shared-directory reorder during retry keeps the reserved session", async (t) => {
+  const { start, ctx, dir, creates, prompts, workspace } = await fixture(t);
+  const other = { id: "workspace-other", defaultEnvironmentId: workspace.defaultEnvironmentId, async attachSession() {} };
+  const owners = new Map();
+  const originalCreate = ctx.sessionController.create;
+  ctx.sessionController.create = async (request) => {
+    const value = await originalCreate(request);
+    owners.set(value.sessionId, ctx.workspaceRegistry.get(request.workspaceId));
+    return value;
+  };
+  let firstByPath = workspace;
+  ctx.workspaceRegistry = {
+    environments: ctx.workspaceRegistry.environments,
+    resolveBySession: (id) => owners.get(id),
+    resolveByPath: async () => firstByPath,
+    get: (id) => id === workspace.id ? workspace : other,
+  };
+  const originalPrompt = ctx.sessionController.prompt;
+  ctx.sessionController.prompt = async () => { throw new Error("temporary failure"); };
+  await assert.rejects(start(envelope), /temporary failure/);
+  ctx.sessionController.prompt = originalPrompt;
+  firstByPath = other;
+  const result = await createSessionStarter(ctx, dir)(envelope);
+  assert.equal(result.sessionId, creates[0].sessionId);
+  assert.equal(creates.length, 1);
+  assert.equal(prompts.length, 1);
 });

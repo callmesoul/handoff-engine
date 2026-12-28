@@ -603,10 +603,10 @@ test("start-session HTTP requires authentication and dispatches the new envelope
   const source = { header: { cwd: workspace } };
   const sessions = new Map([["session-source", source]]);
   const created = [];
-  const owner = { id: "workspace-1", path: workspace, async attachSession() {} };
+  const owner = { id: "workspace-1", defaultEnvironmentId: "env-1", async attachSession() {} };
   ctx.get = () => undefined;
   ctx.workingDirectory = { get: (session) => session.header.cwd, host: () => undefined };
-  ctx.workspaceRegistry = { resolveByPath: async () => owner, get: () => owner };
+  ctx.workspaceRegistry = { environments: { mainDirectory: (id) => id === owner.defaultEnvironmentId ? workspace : undefined }, resolveByPath: async () => owner, get: () => owner };
   ctx.sessionController.resolveAgent = async (id) => sessions.has(id)
     ? { agent: { session: sessions.get(id) } }
     : { error: Object.assign(new Error("not found"), { code: "session/not-found" }) };

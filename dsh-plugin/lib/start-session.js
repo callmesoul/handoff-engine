@@ -9,6 +9,15 @@ function failure(code, message, status = 400) {
   return Object.assign(new Error(message), { code, status });
 }
 
+/** DSH 0.4 moved the main directory into the workspace environment; keep 0.3 support. */
+function mainDirectory(ctx, workspace) {
+  const environments = ctx.workspaceRegistry.environments;
+  if (environments && typeof environments.mainDirectory === "function" && workspace.defaultEnvironmentId !== undefined) {
+    return environments.mainDirectory(workspace.defaultEnvironmentId);
+  }
+  return workspace.path;
+}
+
 function acceptedValue(receipt) {
   return {
     accepted: true,
@@ -80,7 +89,10 @@ export function createSessionStarter(ctx, stateDir) {
         throw failure("handoff/remote-host-unsupported", "automatic handoff sessions require a local execution host");
       }
       const cwd = ctx.workingDirectory.get(session);
-      const workspace = await ctx.workspaceRegistry.resolveByPath(cwd);
+      // Several workspaces may share one main directory in 0.4; prefer the
+      // workspace that actually accounts the source session.
+      const bySession = ctx.workspaceRegistry.resolveBySession?.(envelope.sourceSessionId);
+      const workspace = bySession ?? await ctx.workspaceRegistry.resolveByPath(cwd);
       if (workspace === undefined) {
         throw failure("workspace/not-found", "the source session directory has no registered workspace", 404);
       }
@@ -92,7 +104,7 @@ export function createSessionStarter(ctx, stateDir) {
         requestId: envelope.requestId,
         sessionId: `session-${randomUUID()}`,
         workspaceId: workspace.id,
-        cwd: workspace.path,
+        cwd: mainDirectory(ctx, workspace),
         ...(agentPreset === undefined ? {} : { agentPreset }),
         created: false,
       };
@@ -115,7 +127,7 @@ export function createSessionStarter(ctx, stateDir) {
     try {
       signal?.throwIfAborted();
       const workspace = ctx.workspaceRegistry.get(receipt.workspaceId);
-      if (workspace === undefined || workspace.path !== receipt.cwd) {
+      if (workspace === undefined || mainDirectory(ctx, workspace) !== receipt.cwd) {
         throw failure("workspace/not-found", "the reserved handoff workspace is no longer available", 404);
       }
       let target = await ctx.sessionController.resolveAgent(receipt.sessionId);
@@ -132,8 +144,15 @@ export function createSessionStarter(ctx, stateDir) {
         target = await ctx.sessionController.resolveAgent(receipt.sessionId);
         if (target.error) throw target.error;
       }
-      const targetWorkspace = await ctx.workspaceRegistry.resolveByPath(ctx.workingDirectory.get(target.agent.session));
-      if (targetWorkspace?.id !== receipt.workspaceId || ctx.workingDirectory.host(target.agent.session) !== undefined) {
+      // Session ownership is authoritative in 0.4; a directory lookup can pick
+      // a different workspace when several share the same main directory.
+      const owner = ctx.workspaceRegistry.resolveBySession?.(receipt.sessionId);
+      let belongs = owner !== undefined
+        ? owner.id === receipt.workspaceId
+        : ctx.workingDirectory.get(target.agent.session) === mainDirectory(ctx, workspace) &&
+          (typeof ctx.workspaceRegistry.resolveBySession === "function" ||
+           (await ctx.workspaceRegistry.resolveByPath(ctx.workingDirectory.get(target.agent.session)))?.id === receipt.workspaceId);
+      if (!belongs || ctx.workingDirectory.host(target.agent.session) !== undefined) {
         throw failure("handoff/session-conflict", "the handoff session no longer belongs to the reserved local workspace", 409);
       }
       // Also recover an interrupted workspace attachment after create succeeded.

@@ -19,7 +19,7 @@
     "README.md"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.4",
+    "dsh": "^0.3.0-rc.4 || ^0.4.0-rc.1",
     "node": "^22.19.0 || >=24.0.0"
   },
   "peerDependencies": {
