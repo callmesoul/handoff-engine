@@ -634,7 +634,7 @@ class TaskStore:
                     pushed = git(self.root, "push", "--porcelain", remote, f"{sha}:refs/heads/{self.branch}")
                     if not pushed.ok:
                         output = pushed.stdout + pushed.stderr
-                        if any(mark in output for mark in ("(fetch first)", "(non-fast-forward)", "(failed to update ref)")):
+                        if any(mark in output for mark in ("(fetch first)", "(non-fast-forward)", "(failed to update ref)", "(incorrect old value provided)", "cannot lock ref")):
                             continue
                         raise StoreSyncError(
                             "git push 失败", stderr=clean(output), returncode=pushed.returncode,
