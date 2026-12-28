@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 
 from handoff import notification
-from handoff.agent_questions import AgentQuestionsStore
+from handoff.agent_questions import AgentQuestionReceipts, AgentQuestionsStore
 from handoff.conversation import MAX_REPLY_BYTES, ConversationStore, change_eligible, public_message
 from handoff.errors import ConfigError, ConflictError, HandoffError, LeaseError, TaskNotFound
 from handoff.http_client import HttpClient
 from handoff.sanitize import redact
+from handoff.store import TaskStore
 
 from . import session_index
 
@@ -74,6 +76,8 @@ class ConversationPump:
         self._reconcile_at = 0.0
         self._notice_due: dict[str, float] = {}
         self._notice_cursor = 0
+        self._question_receipts = AgentQuestionReceipts(self.store)
+        self._question_receipt_due = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -124,6 +128,21 @@ class ConversationPump:
             self._step()
         finally:
             self._dispatch.release()
+
+    def _reconcile_question_receipts(self) -> None:
+        tick = self.clock()
+        if tick < self._question_receipt_due:
+            return
+        self._question_receipt_due = tick + _IDLE_SECONDS
+        if not self._question_receipts.path.is_file():
+            return
+        # No long Git backoff on the background conversation loop. Leave a
+        # failed receipt in the spool, even if the run or process has ended.
+        store = TaskStore(self.store.root, self.store.config, push=self.store.push_enabled, sync_wait_seconds=0)
+        try:
+            self._question_receipts.reconcile(AgentQuestionsStore(store))
+        except (HandoffError, OSError, sqlite3.Error):
+            self.service._pump_log("后端提问答复回执待重新对账")
 
     def history(self, task_id: str) -> dict:
         task = self.conversations.task_snapshot(task_id)
@@ -208,6 +227,7 @@ class ConversationPump:
     def _step(self) -> None:
         if self.stop_event.is_set():
             return
+        self._reconcile_question_receipts()
         if self._pending is not None:
             self._advance(self._pending)
             return

@@ -464,20 +464,20 @@ test("native backend question suspends the same run until the frontend answers i
   }]);
   assert.equal(settle, undefined, "run must stay suspended before the human replies");
   assert.equal(delegated, 1);
-  const reply = await call(`/agent/run/${runId}/answer`, {
+  const receipt = "1".repeat(32);
+  const answer = (payload) => call(`/agent/run/${runId}/answer`, {
     method: "POST",
     headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({ id: "native-call-1", answers: [{ id: "scope", selected: ["是"], custom: "只处理近三天" }] }),
+    body: JSON.stringify({ id: "native-call-1", ...payload }),
   });
+  const original = { selected: ["是"], custom: "只处理近三天" };
+  const reply = await answer({ answers: [{ id: "scope", ...original }], receipt });
   assert.equal(reply.status, 200);
+  assert.deepEqual(await reply.json(), { ok: true, answered: "native-call-1" });
   // Native DSH single-select semantics: typed text replaces the chosen label.
-  assert.deepEqual(await requested, { answers: [{ id: "scope", selected: [], custom: "只处理近三天" }] });
-  const duplicate = await call(`/agent/run/${runId}/answer`, {
-    method: "POST",
-    headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({ id: "native-call-1", answers: [{ id: "scope", selected: ["否"] }] }),
-  });
-  assert.equal(duplicate.status, 409, "a resolved question cannot be answered twice");
+  assert.deepEqual(await requested, { answers: [{ id: "scope", selected: [], custom: original.custom }] });
+  const duplicate = await answer({ answers: [{ id: "scope", selected: ["否"] }] });
+  assert.equal(duplicate.status, 409, "a resolved question cannot be changed");
   for (let i = 0; i < 80; i += 1) {
     state = await (await call(`/agent/run/${runId}`, { headers: auth })).json();
     if (state.phase === "finished") break;
@@ -486,6 +486,19 @@ test("native backend question suspends the same run until the frontend answers i
   assert.equal(state.phase, "finished");
   assert.equal(state.error, null);
   assert.deepEqual(state.questions, []);
+  assert.equal(Object.hasOwn(state, "answerReceipts"), false, "an ordinary poll must not expose receipts");
+  const query = `?answerReceipt=${receipt}&answerReceipt=${"2".repeat(32)}`;
+  assert.equal((await call(`/agent/run/${runId}${query}`)).status, 401);
+  const polled = await (await call(`/agent/run/${runId}${query}`, { headers: auth })).json();
+  assert.equal(polled.phase, "finished");
+  assert.deepEqual(polled.answerReceipts, [receipt], "only a confirmed token from this run is echoed");
+  assert.ok(!JSON.stringify(polled).includes(original.custom), "a receipt must not return the submitted answer");
+
+  const replay = await answer({ answers: [{ id: "scope", ...original, custom: ` ${original.custom} ` }], receipt });
+  assert.equal(replay.status, 200, "same validated answer must acknowledge a lost response even after the run finished");
+  assert.deepEqual(await replay.json(), { ok: true, answered: "native-call-1" });
+  assert.equal((await answer({ answers: [{ id: "scope", ...original, selected: ["not offered"] }] })).status, 409);
+  assert.equal((await answer({ id: "unknown", answers: [{ id: "scope", ...original }] })).status, 409);
   assert.equal(ctx.agentLoop.created.length, 1, "answering resumes the original agent, without creating a replacement");
 });
 

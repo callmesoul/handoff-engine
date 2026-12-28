@@ -574,6 +574,52 @@ def cmd_conversation(args, config: Config) -> dict:
     return {"task_id": task_id, "message": public_message(record)}
 
 
+def cmd_agent_question(args, config: Config) -> dict:
+    from .agent_questions import AgentQuestionsStore
+
+    task_id, question_id = args.task_id, args.question_id
+    if not ids.is_task_id(task_id) or not ids.is_ulid(question_id):
+        raise SchemaError("任务或问题 ID 格式非法")
+    write = args.answer_stdin or args.human
+    store = TaskStore(config.root, config, push=write)
+    questions = AgentQuestionsStore(store)
+    if not write:
+        return {"question": questions.get(task_id, question_id, sync=True)}
+
+    store.sync()
+    task = questions.task_at(task_id, store._tree_head())
+    source_repo = task["source"]["repo"]
+    repo = config.repositories.get(source_repo)
+    if repo is None or repo.role != "frontend" or detect_source_repo(config, Path.cwd()) != source_repo:
+        raise SchemaError("请从任务的原前端工作区答复；也可以在前端任务面板手工回答")
+    sessions = FrontendSessions(config.notifications.session_path(config.root))
+    executor, thread_id = current_agent_session()
+
+    def check_binding():
+        return sessions.guard_original_question_session(task_id, executor=executor, thread_id=thread_id)
+
+    if args.human:
+        return {"question": questions.require_human(task_id, question_id, commit_guard=check_binding)}
+
+    # Do not hold the registry lock while waiting for input. Authorization is
+    # checked again in the publication transaction, after stdin and Git sync.
+    with check_binding():
+        pass
+
+    limit = 1024 * 1024
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
+        raise SchemaError("结构化回答不能超过 1 MiB")
+    try:
+        answers = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise SchemaError("请通过标准输入提供 UTF-8 的 JSON 回答数组") from exc
+    result = questions.answer(
+        task_id, question_id, f"agent:{question_id}", answers, source="agent", commit_guard=check_binding,
+    )
+    return {"question": result}
+
+
 def cmd_submit_evidence(args, config: Config) -> dict:
     """补交本轮某个执行方的证据；不是验收通过，也不改变任务状态。"""
     store = TaskStore(config.root, config, push=not args.no_push)
@@ -2327,6 +2373,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="默认 question；change 需配置 panel.conversation_changes: true 且由后端人工审批，不会自动合并或部署",
     )
     p.set_defaults(func=cmd_conversation)
+
+    p = _sub("agent-question", help="读取后端提问，或从原前端会话结构化答复/转人工")
+    p.add_argument("task_id")
+    p.add_argument("question_id")
+    action = p.add_mutually_exclusive_group()
+    action.add_argument("--answer-stdin", action="store_true", help="从标准输入读 UTF-8 JSON 回答数组")
+    action.add_argument("--human", action="store_true", help="无法可靠自动作答，交由任务面板人工回答")
+    p.set_defaults(func=cmd_agent_question)
 
     p = _sub("submit-evidence", help="为已部署任务补交本轮脱敏业务证据")
     p.add_argument("task_id")

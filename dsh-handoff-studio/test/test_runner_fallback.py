@@ -14,7 +14,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+from http.client import RemoteDisconnected
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -35,6 +39,7 @@ for extra in (str(ENGINE_SRC), str(ENGINE_DIR)):
     if extra not in sys.path:
         sys.path.insert(0, extra)
 
+from handoff_studio import runner as runner_module  # noqa: E402
 from handoff_studio.runner import (  # noqa: E402
     DEFAULT_RUN_TIMEOUT_SECONDS,
     DshAgentRunner,
@@ -139,6 +144,180 @@ def make_runner(bridge: FakeBridge, *, model="m1", provider="p1", effort=None, f
     runner._cancel = lambda run: None  # noqa: SLF001
     runner._version = "test"  # noqa: SLF001 - 别去打 HTTP
     return runner
+
+
+class FakeQuestions:
+    def __init__(self, events, *, on_observe=lambda: None):
+        self.events = events
+        self.on_observe = on_observe
+        self.answers = {
+            call: {"id": f"row-{call}", "remote_id": call, "answers": [{"id": "scope", "selected": ["yes"]}]}
+            for call in ("first", "second")
+        }
+
+    def begin(self, task_id, run_id, attempt):
+        self.events.append(("begin", task_id, run_id, attempt))
+
+    def observe(self, **_kwargs):
+        self.events.append("observe")
+        self.on_observe()
+        return self.answers
+
+    def ack(self, task_id, row):
+        self.events.append(("ack", task_id, row["remote_id"]))
+
+    def discard(self, row):
+        self.events.append(("discard", row["remote_id"]))
+
+    def finish(self, task_id, run_id):
+        self.events.append(("finish", task_id, run_id))
+
+
+@pytest.mark.parametrize("cancel_when", ["poll", "observe", "first_post"])
+def test_question_runner_checks_cancellation_at_each_delivery_boundary(tmp_path, cancel_when):
+    runner = make_runner(FakeBridge([]))
+    cancel = threading.Event()
+    events = []
+    runner.question_bridge = FakeQuestions(events, on_observe=cancel.set if cancel_when == "observe" else lambda: None)
+    runner._cancel = lambda run: events.append(("cancel", run))
+
+    def poll(run, *, after):
+        events.append("poll")
+        if events.count("poll") > 1:
+            return {"phase": "finished", "questions": [{"id": "second"}], "text": COMPLETED}
+        if cancel_when == "poll":
+            cancel.set()
+        return {"phase": "running", "questions": [{"id": "first"}, {"id": "second"}]}
+
+    def answer(run, row, *, receipt):
+        events.append(("answer", row["remote_id"]))
+        cancel.set()
+        return "delivered"
+
+    runner._poll = poll
+    runner._answer_question = answer
+    result = runner.run(tmp_path, "prompt", task_id="task", attempt=1, cancel_event=cancel)
+
+    expected = [("begin", "task", "run-1", 1), "poll"]
+    if cancel_when != "poll":
+        expected.append("observe")
+    if cancel_when == "first_post":
+        expected.extend([("answer", "first"), ("ack", "task", "first")])
+    expected.extend([("cancel", "run-1"), "poll", ("finish", "task", "run-1")])
+    assert result.status == "failed"
+    assert events == expected
+
+
+@pytest.mark.parametrize("timeout_when", ["poll", "observe", "host"])
+def test_question_runner_does_not_post_after_timeout(tmp_path, monkeypatch, timeout_when):
+    tick = 0.0
+
+    def expire():
+        nonlocal tick
+        tick = 61.0
+
+    monkeypatch.setattr(runner_module, "time", SimpleNamespace(monotonic=lambda: tick, sleep=lambda _seconds: None))
+    runner = make_runner(FakeBridge([]))
+    events = []
+    runner.question_bridge = FakeQuestions(events, on_observe=expire if timeout_when == "observe" else lambda: None)
+    runner._cancel = lambda run: events.append(("cancel", run))
+    runner._answer_question = lambda *_args, **_kwargs: pytest.fail("must not post after timeout")
+
+    def poll(run, *, after):
+        if timeout_when == "host":
+            return {"phase": "finished", "timedOut": True, "questions": [{"id": "first"}]}
+        if timeout_when == "poll":
+            expire()
+        # An answered row from a previous poll is still returned by observe if
+        # the native id disappears. Without pending questions, time keeps moving.
+        return {"phase": "finished" if ("cancel", run) in events else "running"}
+
+    runner._poll = poll
+    result = runner.run(tmp_path, "prompt", task_id="task", attempt=1)
+
+    assert result.status == "timed_out"
+    expected = [("begin", "task", "run-1", 1)]
+    if timeout_when == "observe":
+        expected.append("observe")
+    if timeout_when != "host":
+        expected.append(("cancel", "run-1"))
+    assert events == [*expected, ("finish", "task", "run-1")]
+
+
+@pytest.mark.parametrize("terminal", ["finished", "cancelled", "timedOut"])
+def test_question_runner_reconciles_lost_http_ack_without_terminal_post(tmp_path, monkeypatch, terminal):
+    monkeypatch.setattr(runner_module, "_POLL_INTERVAL", 0)
+    runner = make_runner(FakeBridge([]))
+    del runner._poll  # Use the actual HTTP poll method with the fake client below.
+    events = []
+    cancel = threading.Event()
+    bridge = FakeQuestions(events)
+    del bridge.answers["second"]
+    runner.question_bridge = bridge
+    runner._cancel = lambda run: events.append(("cancel", run))
+    token = None
+
+    def request(method, url, **kwargs):
+        nonlocal token
+        if method == "POST":
+            assert token is None, "terminal reconciliation must not resend an answer"
+            assert url.endswith("/answer")
+            assert kwargs["max_redirects"] == 0
+            body = json.loads(kwargs["body"])
+            assert body["id"] == "first"
+            token = body["receipt"]
+            events.append("lost response")
+            if terminal == "cancelled":
+                cancel.set()
+            raise RemoteDisconnected("host accepted the answer but response was lost")
+        if token is None:
+            body = {"phase": "running", "questions": [{"id": "first"}]}
+        else:
+            assert parse_qs(urlsplit(url).query)["answerReceipt"] == [token]
+            events.append("terminal poll")
+            body = {"phase": "finished", "text": COMPLETED, "answerReceipts": [token], "timedOut": terminal == "timedOut"}
+        return SimpleNamespace(status=200, body=json.dumps(body))
+
+    assert runner._answer_client.retries == 0
+    runner._client = runner._answer_client = SimpleNamespace(request=request)
+    result = runner.run(tmp_path, "prompt", task_id="task", attempt=1, cancel_event=cancel)
+
+    expected = [("begin", "task", "run-1", 1), "observe", "lost response"]
+    if terminal == "cancelled":
+        expected.append(("cancel", "run-1"))
+    expected.extend(["terminal poll", ("ack", "task", "first"), ("finish", "task", "run-1")])
+    assert events == expected
+    assert result.status == {"finished": "completed", "cancelled": "failed", "timedOut": "timed_out"}[terminal]
+
+
+def test_question_runner_retries_the_same_token_if_host_did_not_confirm(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_module, "_POLL_INTERVAL", 0)
+    runner = make_runner(FakeBridge([]))
+    del runner._poll  # Use the actual HTTP poll method with the fake client below.
+    events = []
+    bridge = FakeQuestions(events)
+    del bridge.answers["second"]
+    runner.question_bridge = bridge
+    attempts = []
+
+    def request(method, url, **kwargs):
+        if method == "POST":
+            attempts.append(json.loads(kwargs["body"]))
+            return SimpleNamespace(status=503 if len(attempts) == 1 else 200)
+        if len(attempts) < 2:
+            if attempts:
+                assert parse_qs(urlsplit(url).query)["answerReceipt"] == [attempts[0]["receipt"]]
+            return SimpleNamespace(status=200, body=json.dumps({"phase": "running", "questions": [{"id": "first"}]}))
+        return SimpleNamespace(status=200, body=json.dumps({"phase": "finished", "text": COMPLETED}))
+
+    assert runner._answer_client.retries == 0
+    runner._client = runner._answer_client = SimpleNamespace(request=request)
+    result = runner.run(tmp_path, "prompt", task_id="task", attempt=1)
+
+    assert result.status == "completed"
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert events == [("begin", "task", "run-1", 1), "observe", "observe", ("ack", "task", "first"),
+                      ("finish", "task", "run-1")]
 
 
 # -- 失败码分类 --------------------------------------------------------------

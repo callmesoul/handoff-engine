@@ -749,12 +749,36 @@ def test_the_runner_is_built_with_the_fallback_chain(service, monkeypatch):
     ]
 
 
-def test_dsh_task_runner_has_a_question_bridge_to_the_shared_store(service):
+def test_strict_conversation_builder_returns_an_isolated_runner(service, monkeypatch):
+    monkeypatch.setattr(studio, "studio_token", lambda: "test-token")
+    session = "session-12345678-1234-4123-8123-123456789abc"
+
+    runner = service._strict_conversation_runner(session)
+
+    assert isinstance(runner, studio.DshAgentRunner)
+    assert runner.strict_resume is True
+    assert runner.resume_session == session
+    assert runner.sandbox == "workspace-write"
+    assert runner.question_bridge is None
+
+
+def test_dsh_task_runner_has_a_question_bridge_to_the_shared_store(service, monkeypatch):
+    monkeypatch.setattr(studio, "studio_token", lambda: "test-token")
+    notices = []
+
+    def enqueue(*args, deadline_at):
+        notices.append((args, deadline_at))
+        return {"status": "pending"}
+    monkeypatch.setattr(studio, "emit_frontend_agent_question", enqueue)
     runner = service._build_runner("dsh")
 
     assert isinstance(runner.question_bridge, studio.AgentQuestionBridge)
     assert runner.question_bridge.questions.store is service._store()
     assert runner.question_bridge.emit == runner._emit
+    task = {"id": "test-task"}
+    deadline = "2026-12-28T08:30:00+00:00"
+    assert runner.question_bridge.notify(task, "a" * 40, "question-1", deadline_at=deadline) == {"status": "pending"}
+    assert notices == [((service.root, service.config.notifications, task, "a" * 40, "question-1"), deadline)]
 
 
 def test_the_runner_gets_a_twelve_hour_budget_not_the_codex_one(service, monkeypatch):

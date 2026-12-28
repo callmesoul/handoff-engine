@@ -942,6 +942,7 @@ async function refreshDrawer(explicit) {
     renderDrawer();
     if (selectedTask.task.conversation_origin) byId("task-conversation").hidden = true;
     else if (byId("task-conversation").hidden) openTaskConversation(taskId);
+    else paintTaskConversation(taskId);
   } catch (error) {
     if (requestId !== drawerRequest) return;
     if (explicit) toast(`加载任务失败：${error.message}`, true);
@@ -1041,16 +1042,25 @@ function conversationMessageRow(message) {
 }
 
 const agentQuestionStatuses = new Map([
-  ["waiting", ["等待回答", "st-open"]],
-  ["answered", ["已回答 · 等待后端接收", "st-in_progress"]],
+  ["answered", ["已提交回答 · 等待后端接收", "st-in_progress"]],
   ["delivered", ["后端已接收", "st-frontend_accepted"]],
   ["expired", ["已失效", "st-failed"]],
 ]);
 
+function activeAgentQuestionAttempt(taskId) {
+  const task = selectedTask?.id === taskId ? selectedTask.task : null;
+  return task?.status === "in_progress" && !task.conversation_origin && Number.isInteger(task.attempt) && task.attempt > 0
+    ? task.attempt : null;
+}
+
+function canAnswerAgentQuestion(record, activeAttempt) {
+  return activeAttempt !== null && record.status === "waiting" && record.attempt === activeAttempt;
+}
+
 function agentQuestionDraft(state, record) {
   if (!state.answerDrafts.has(record.id)) {
     state.answerDrafts.set(record.id, {
-      requestId: conversationRequestId(), sending: false, feedback: "", failed: false,
+      requestId: conversationRequestId(), manual: false, sending: false, feedback: "", failed: false,
       answers: new Map(record.questions.map((question) => [question.id, {selected: [], custom: ""}])),
     });
   }
@@ -1069,42 +1079,60 @@ function agentAnswerText(answer) {
   return parts.join("；") || "（未填写）";
 }
 
-function renderAgentQuestion(record, state, taskId) {
+function renderAgentQuestion(record, state, taskId, activeAttempt) {
   const card = conversationNode("div", "agent-question-card");
   card.dataset.questionId = record.id;
   const meta = conversationNode("div", "conversation-meta");
-  const [label, style] = record.status === "expired" && record.answers?.length
-    ? ["回答未送达后端", "st-failed"]
-    : (agentQuestionStatuses.get(record.status) ?? ["状态未知", ""]);
+  const canAnswer = canAnswerAgentQuestion(record, activeAttempt);
+  const agentProcessing = canAnswer && record.response_mode === "agent";
+  const savedAnswers = Array.isArray(record.answers) ? record.answers : [];
+  let status = agentQuestionStatuses.get(record.status) ?? ["状态未知", ""];
+  if (record.status === "waiting") {
+    status = !canAnswer ? agentQuestionStatuses.get("expired")
+      : agentProcessing ? ["前端 Agent 处理中", "st-in_progress"] : ["需要人工回答", "st-open"];
+  } else if (record.status === "expired" && savedAnswers.length) {
+    status = ["已失效 · 未确认回答送达后端", "st-failed"];
+  }
+  const [label, style] = status;
   meta.append(conversationNode("strong", "", "后端提问"));
   meta.append(conversationNode("span", `chip ${style}`, label));
   if (Number.isInteger(record.attempt) && record.attempt > 0) meta.append(conversationNode("span", "event-meta", `第 ${record.attempt} 轮`));
+  if (savedAnswers.length) {
+    // Before answer attribution existed, all stored answers came from the manual panel.
+    const author = record.answered_by ?? "human";
+    const source = author === "agent" ? "前端 Agent" : author === "human" ? "人工" : "未记录";
+    meta.append(conversationNode("span", "event-meta", `回答来源：${source}`));
+  }
   const created = conversationTime("提问", record.created_at);
   if (created) meta.append(created);
-  const delivered = conversationTime("已接收", record.delivered_at);
+  const answered = conversationTime("已提交", record.answered_at);
+  if (answered) meta.append(answered);
+  const delivered = record.status === "delivered" ? conversationTime("已接收", record.delivered_at) : null;
   if (delivered) meta.append(delivered);
-  const answered = conversationTime("回答", record.answered_at);
-  if (answered && record.status !== "delivered") meta.append(answered);
   card.append(meta);
-  const waiting = record.status === "waiting";
-  const draft = agentQuestionDraft(state, record);
-  const form = document.createElement("form");
-  form.className = "agent-question-form";
+  const draft = canAnswer ? agentQuestionDraft(state, record) : null;
+  const form = canAnswer && (!agentProcessing || draft.manual) ? conversationNode("form", "agent-question-form") : null;
+  const formId = `agent-question-form-${record.id}`;
+  if (form) {
+    form.id = formId;
+    form.tabIndex = -1;
+  }
   for (const [index, question] of record.questions.entries()) {
     const field = conversationNode("fieldset", "agent-question-fieldset");
     const legend = conversationNode("legend", "", question.question);
     field.append(legend);
     if (question.header) field.append(conversationNode("div", "event-meta", question.header));
     if (question.detail) field.append(conversationNode("div", "agent-question-detail", question.detail));
-    const saved = (record.answers || []).find((answer) => answer.id === question.id);
-    if (!waiting) {
-      field.append(conversationNode("div", "agent-question-answer", saved ? agentAnswerText(saved) : "未回答"));
+    if (!form) {
+      const saved = savedAnswers.find((answer) => answer.id === question.id);
+      if (saved || !canAnswer) field.append(conversationNode("div", "agent-question-answer", saved ? agentAnswerText(saved) : "未回答"));
       card.append(field);
       continue;
     }
+    field.disabled = draft.sending;
     const answer = draft.answers.get(question.id);
     const options = Array.isArray(question.options) ? question.options : [];
-    for (const [optionIndex, option] of options.entries()) {
+    for (const option of options) {
       const row = conversationNode("label", "agent-question-option");
       const input = document.createElement("input");
       input.type = question.multiSelect ? "checkbox" : "radio";
@@ -1144,11 +1172,12 @@ function renderAgentQuestion(record, state, taskId) {
       draft.failed = false;
     });
     field.append(customLabel, textarea);
-    card.append(field);
+    form.append(field);
   }
-  if (waiting) {
+  if (form) {
+    if (agentProcessing) form.append(conversationNode("div", "action-note", "提交人工回答前，Agent 仍可能先完成回答。"));
     const row = conversationNode("div", "action-row");
-    const submit = conversationNode("button", "primary", draft.sending ? "提交中…" : "提交回答");
+    const submit = conversationNode("button", "primary", draft.sending ? "提交中…" : "提交人工回答");
     submit.type = "submit";
     submit.disabled = draft.sending;
     row.append(submit);
@@ -1157,25 +1186,45 @@ function renderAgentQuestion(record, state, taskId) {
     feedback.setAttribute("role", "status");
     form.append(row, feedback);
     form.addEventListener("submit", (event) => submitAgentAnswer(event, taskId, record));
+    card.append(form);
+  } else if (agentProcessing) {
+    const row = conversationNode("div", "action-row");
+    const takeover = conversationNode("button", "", "手动接管");
+    takeover.type = "button";
+    takeover.addEventListener("click", () => {
+      if (!isCurrentWaitingAgentQuestion(taskId, state, record)) return;
+      draft.manual = true;
+      renderedAgentQuestions = null;
+      paintTaskConversation(taskId);
+      byId(formId)?.focus();
+    });
+    row.append(takeover);
+    card.append(row);
   }
-  if (waiting) card.append(form);
   return card;
 }
 
 function paintAgentQuestions(taskId, state) {
-  if (renderedAgentQuestions === state.agentQuestions) return;
+  const activeAttempt = activeAgentQuestionAttempt(taskId);
+  if (renderedAgentQuestions?.taskId === taskId && renderedAgentQuestions.activeAttempt === activeAttempt &&
+      renderedAgentQuestions.records === state.agentQuestions) return;
   const container = byId("agent-question-list");
   const records = state.agentQuestions || [];
-  container.replaceChildren(...records.map((record) => renderAgentQuestion(record, state, taskId)));
+  container.replaceChildren(...records.map((record) => renderAgentQuestion(record, state, taskId, activeAttempt)));
   container.hidden = records.length === 0;
-  renderedAgentQuestions = state.agentQuestions;
+  renderedAgentQuestions = {taskId, activeAttempt, records: state.agentQuestions};
+}
+
+function isCurrentWaitingAgentQuestion(taskId, state, record) {
+  return canAnswerAgentQuestion(record, activeAgentQuestionAttempt(taskId)) && state.agentQuestions?.includes(record);
 }
 
 async function submitAgentAnswer(event, taskId, record) {
   event.preventDefault();
   const state = taskConversation(taskId);
+  if (!isCurrentWaitingAgentQuestion(taskId, state, record)) return;
   const draft = agentQuestionDraft(state, record);
-  if (draft.sending || record.status !== "waiting") return;
+  if (draft.sending || (record.response_mode === "agent" && !draft.manual)) return;
   const answers = record.questions.map((question) => {
     const answer = draft.answers.get(question.id);
     const custom = answer.custom.trim();
@@ -1198,17 +1247,19 @@ async function submitAgentAnswer(event, taskId, record) {
     const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/agent-questions/${encodeURIComponent(record.id)}/answer`, {
       request_id: draft.requestId, answers,
     });
-    if (!data.question || data.question.id !== record.id) throw new Error("未收到回答回执");
+    if (data.question?.id !== record.id || !agentQuestionStatuses.has(data.question.status)) throw new Error("未收到回答回执");
+    // Reads begun during the POST may still contain the pre-submission question.
+    state.readVersion += 1;
     state.agentQuestions = (state.agentQuestions || []).map((item) => item.id === record.id ? data.question : item);
     state.answerDrafts.delete(record.id);
   } catch (error) {
-    draft.feedback = `回答未确认：${error.message}。已填写内容保留，可以重试。`;
+    draft.feedback = `回答未确认：${error.message}。草稿已保留，若仍可回答可重试。`;
     draft.failed = true;
   } finally {
     draft.sending = false;
     renderedAgentQuestions = null;
     if (selectedTask?.id === taskId) paintTaskConversation(taskId);
-    if (selectedTask?.id === taskId && !draft.failed) refreshTaskConversation(taskId);
+    if (selectedTask?.id === taskId) refreshTaskConversation(taskId);
   }
 }
 

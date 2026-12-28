@@ -2,7 +2,7 @@
 
 通知只携带任务定位信息，任务内容仍以 Git 交接仓为准。task.created 唤醒
 后端 worker；task.completed 由前端恢复原 Codex 会话并拉取交接仓。
-协作回复另用非终态的 task.frontend_conversation_reply，只通知原会话查看正文。
+协作回复和原生提问另用非终态事件，只通知原会话读取 Git 中的记录。
 """
 
 from __future__ import annotations
@@ -43,6 +43,10 @@ _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SCENARIO_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 FRONTEND_EVIDENCE_EVENT = "task.frontend_evidence_requested"
 FRONTEND_CONVERSATION_REPLY_EVENT = "task.frontend_conversation_reply"
+FRONTEND_AGENT_QUESTION_EVENT = "task.frontend_agent_question"
+# Compatibility for outbox rows/producers predating the durable question deadline.
+_LEGACY_QUESTION_WINDOW_SECONDS = 120
+_QUESTION_RETRY_MAX_SECONDS = 5
 
 
 def task_created_payload(
@@ -138,6 +142,25 @@ def frontend_conversation_reply_payload(*, task: dict, store_commit: str, messag
     }
 
 
+def frontend_agent_question_payload(*, task: dict, store_commit: str, question_id: str) -> dict:
+    """Locate a published native question without including any of its contents."""
+    return {
+        "schema_version": 1,
+        "event_id": ids.ulid(),
+        "type": FRONTEND_AGENT_QUESTION_EVENT,
+        "task_id": task["id"],
+        "revision": task["revision"],
+        "attempt": task["attempt"],
+        "store_commit": store_commit,
+        "occurred_at": iso(),
+        "question_id": question_id,
+    }
+
+
+def frontend_agent_question_dedup_key(*, task_id: str, question_id: str) -> str:
+    return f"{FRONTEND_AGENT_QUESTION_EVENT}:{task_id}:{question_id}"
+
+
 def _json_bytes(payload: dict) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -182,10 +205,12 @@ def _validate_payload(payload: dict) -> None:
         expected = base | {"observed_sha", "attempt", "scenario_ids"}
     elif event_type == FRONTEND_CONVERSATION_REPLY_EVENT:
         expected = base | {"message_id"}
+    elif event_type == FRONTEND_AGENT_QUESTION_EVENT:
+        expected = base | {"attempt", "question_id"}
     else:
         raise SchemaError(
             "通知 type 只允许 task.created/task.completed/"
-            f"{FRONTEND_EVIDENCE_EVENT}/{FRONTEND_CONVERSATION_REPLY_EVENT}"
+            f"{FRONTEND_EVIDENCE_EVENT}/{FRONTEND_CONVERSATION_REPLY_EVENT}/{FRONTEND_AGENT_QUESTION_EVENT}"
         )
     unknown = set(payload) - expected
     if unknown:
@@ -228,8 +253,18 @@ def _validate_payload(payload: dict) -> None:
             raise SchemaError("frontend evidence scenario_ids 必须已排序且不重复")
         if len(scenario_ids) > 30:
             raise SchemaError("frontend evidence scenario_ids 最多 30 项")
-    if event_type == FRONTEND_CONVERSATION_REPLY_EVENT:
-        if not ids.is_ulid(payload.get("message_id")):
+    if event_type == FRONTEND_AGENT_QUESTION_EVENT:
+        if type(payload["schema_version"]) is not int:
+            raise SchemaError("frontend agent question schema_version 必须为整数")
+        if not isinstance(payload["store_commit"], str):
+            raise SchemaError("frontend agent question store_commit 必须是字符串")
+        attempt = payload.get("attempt")
+        if type(attempt) is not int or attempt < 1:
+            raise SchemaError("frontend agent question attempt 必须为正整数")
+        if not ids.is_ulid(payload.get("question_id")):
+            raise SchemaError("frontend agent question question_id 必须是合法 ULID")
+    if event_type in (FRONTEND_CONVERSATION_REPLY_EVENT, FRONTEND_AGENT_QUESTION_EVENT):
+        if event_type == FRONTEND_CONVERSATION_REPLY_EVENT and not ids.is_ulid(payload.get("message_id")):
             raise SchemaError("frontend conversation reply message_id 必须是合法 ULID")
         occurred_at = payload["occurred_at"]
         try:
@@ -237,7 +272,7 @@ def _validate_payload(payload: dict) -> None:
         except (ValueError, OverflowError):
             valid_time = False
         if not valid_time:
-            raise SchemaError("frontend conversation reply occurred_at 必须是 RFC 3339 UTC 时间")
+            raise SchemaError(f"{event_type} occurred_at 必须是 RFC 3339 UTC 时间")
 
 
 def _validate_secret_preflight(payload: dict) -> None:
@@ -570,6 +605,14 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             continue
 
 
+def _question_delivery_deadline(deadline_at: str | None, now: float) -> float:
+    if deadline_at is None:
+        return now + _LEGACY_QUESTION_WINDOW_SECONDS
+    if not isinstance(deadline_at, str):
+        raise SchemaError("原生提问通知截止时间必须是时间戳")
+    return parse(deadline_at).timestamp()
+
+
 class Outbox:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -594,6 +637,15 @@ class Outbox:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}
             if "dedup_key" not in columns:
                 conn.execute("ALTER TABLE outbox ADD COLUMN dedup_key TEXT")
+            if "deadline_at" not in columns:
+                conn.execute("ALTER TABLE outbox ADD COLUMN deadline_at REAL")
+                # Older locators have no original deadline; bound their lifetime by
+                # the enqueue time. The payload type marker is from canonical JSON.
+                conn.execute(
+                    "UPDATE outbox SET deadline_at=COALESCE(strftime('%s', created_at) + ?, 0) "
+                    "WHERE delivered_at IS NULL AND instr(payload, ?) > 0",
+                    (_LEGACY_QUESTION_WINDOW_SECONDS, f'"type":"{FRONTEND_AGENT_QUESTION_EVENT}"'),
+                )
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS outbox_dedup_key "
                 "ON outbox(dedup_key) WHERE dedup_key IS NOT NULL"
@@ -602,36 +654,46 @@ class Outbox:
     def enqueue(self, payload: dict, url: str) -> bool:
         _validate_payload(payload)
         now = time.time()
+        deadline = (
+            _question_delivery_deadline(None, now) if payload["type"] == FRONTEND_AGENT_QUESTION_EVENT else None
+        )
         with _connect(self.path) as conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO outbox
-                    (event_id, url, payload, next_attempt_at, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (event_id, url, payload, next_attempt_at, created_at, deadline_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (payload["event_id"], url, _json_bytes(payload).decode("utf-8"), now, iso()),
+                (payload["event_id"], url, _json_bytes(payload).decode("utf-8"), now, iso(), deadline),
             )
         return cur.rowcount == 1
 
-    def enqueue_unique(self, payload: dict, url: str, *, dedup_key: str) -> tuple[str, bool]:
+    def enqueue_unique(
+        self, payload: dict, url: str, *, dedup_key: str, deadline_at: str | None = None,
+    ) -> tuple[str, bool]:
         """Atomically record one semantic event; a failed insert leaves no claim."""
         _validate_payload(payload)
         if not isinstance(dedup_key, str) or not dedup_key or len(dedup_key) > 4096:
             raise SchemaError("通知 dedup_key 非法")
+        now = time.time()
+        deadline = (
+            _question_delivery_deadline(deadline_at, now) if payload["type"] == FRONTEND_AGENT_QUESTION_EVENT else None
+        )
         with _connect(self.path) as conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO outbox
-                    (event_id, url, payload, next_attempt_at, created_at, dedup_key)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (event_id, url, payload, next_attempt_at, created_at, dedup_key, deadline_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload["event_id"],
                     url,
                     _json_bytes(payload).decode("utf-8"),
-                    time.time(),
+                    now,
                     iso(),
                     dedup_key,
+                    deadline,
                 ),
             )
             row = conn.execute(
@@ -641,16 +703,35 @@ class Outbox:
             raise ExecutionError("通知入队未持久化")
         return str(row["event_id"]), cur.rowcount == 1
 
-    def due(self, *, limit: int = 20, event_id: str | None = None) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM outbox WHERE delivered_at IS NULL AND next_attempt_at <= ?"
-        params: list[object] = [time.time()]
+    def due(
+        self, *, limit: int = 20, event_id: str | None = None, watermark: str | None = None,
+    ) -> list[sqlite3.Row]:
+        now = time.time()
+        sql = (
+            "SELECT * FROM outbox WHERE delivered_at IS NULL AND next_attempt_at <= ? "
+            "AND (deadline_at IS NULL OR deadline_at > ?)"
+        )
+        params: list[object] = [now, now]
         if event_id:
             sql += " AND event_id = ?"
             params.append(event_id)
+        if watermark is not None:
+            # Time-limited questions use their deadline, not the Studio watermark.
+            sql += " AND (deadline_at IS NOT NULL OR created_at >= ?)"
+            params.append(iso(parse(watermark)))
         sql += " ORDER BY next_attempt_at, created_at LIMIT ?"
         params.append(limit)
         with _connect(self.path) as conn:
             return list(conn.execute(sql, params))
+
+    def stale_due_count(self, watermark: str) -> int:
+        with _connect(self.path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL AND next_attempt_at <= ? "
+                "AND deadline_at IS NULL AND created_at < ?",
+                (time.time(), iso(parse(watermark))),
+            ).fetchone()
+        return int(row[0])
 
     def delivered(self, event_id: str) -> None:
         with _connect(self.path) as conn:
@@ -696,7 +777,11 @@ class Outbox:
 
     def pending_count(self) -> int:
         with _connect(self.path) as conn:
-            row = conn.execute("SELECT COUNT(*) AS n FROM outbox WHERE delivered_at IS NULL").fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM outbox WHERE delivered_at IS NULL "
+                "AND (deadline_at IS NULL OR deadline_at > ?)",
+                (time.time(),),
+            ).fetchone()
         return int(row["n"])
 
     def delete_tasks(self, task_ids: list[str]) -> int:
@@ -734,14 +819,16 @@ class Notifier:
         return payload["event_id"]
 
     def enqueue_once(
-        self, payload: dict, *, url: str | None = None, dedup_key: str
+        self, payload: dict, *, url: str | None = None, dedup_key: str, deadline_at: str | None = None,
     ) -> tuple[str, bool]:
         target = url or self.config.url
         if not target:
             raise ConfigError("通知目标 URL 未配置")
         expected_path = WAKE_PATH if payload.get("type") == "task.created" else COMPLETE_PATH
         _validate_event_url(target, expected_path, "通知目标 URL")
-        return self.outbox.enqueue_unique(payload, target, dedup_key=dedup_key)
+        if deadline_at is None:
+            return self.outbox.enqueue_unique(payload, target, dedup_key=dedup_key)
+        return self.outbox.enqueue_unique(payload, target, dedup_key=dedup_key, deadline_at=deadline_at)
 
     def send_due(self, *, limit: int = 20, event_id: str | None = None) -> dict:
         secret = load_secret(self.config)
@@ -749,6 +836,9 @@ class Notifier:
         failed = 0
         errors: list[dict] = []
         for row in self.outbox.due(limit=limit, event_id=event_id):
+            deadline = row["deadline_at"]
+            if deadline is not None and deadline <= time.time():
+                continue  # A preceding send may have used up this question's window.
             try:
                 self._send(row, secret)
                 self.outbox.delivered(row["event_id"])
@@ -759,6 +849,8 @@ class Notifier:
                     self.config.retry_initial_seconds * (2**attempts),
                     self.config.retry_max_seconds,
                 )
+                if deadline is not None:
+                    delay = min(delay, _QUESTION_RETRY_MAX_SECONDS, max(0, deadline - time.time()))
                 self.outbox.failed(row["event_id"], error=exc.message, delay=delay)
                 failed += 1
                 errors.append({"event_id": row["event_id"], "error": exc.message, "retry_in_seconds": delay})
@@ -784,8 +876,13 @@ class Notifier:
         # 沙箱/终端注入的代理根本路由不到 192.168.x.x，会伪装成
         # "<urlopen error timed out>" 把真正的连通性问题烧成 5 分钟退避。
         opener = build_opener(ProxyHandler({}), _NoRedirect)
+        timeout = self.config.request_timeout_seconds
+        if row["deadline_at"] is not None:
+            timeout = min(timeout, row["deadline_at"] - time.time())
+            if timeout <= 0:
+                raise ExecutionError("原生提问通知已过期")
         try:
-            with opener.open(request, timeout=self.config.request_timeout_seconds) as response:
+            with opener.open(request, timeout=timeout) as response:
                 if response.status not in (200, 202):
                     raise ExecutionError(f"通知端返回 HTTP {response.status}")
         except HTTPError as exc:
@@ -1126,6 +1223,19 @@ class Inbox:
             ).fetchone()
         return str(row["reply_url"]) if row else None
 
+    def original_creation_receipt(self, task_id: str) -> dict | None:
+        """Return the first signed creation receipt, including an explicit no-route."""
+        with _connect(self.path) as conn:
+            row = conn.execute(
+                """
+                SELECT reply_url FROM inbox
+                WHERE task_id=? AND event_type='task.created' AND revision=1
+                ORDER BY rowid LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
 
 class _WakeThreadingHTTPServer(ThreadingHTTPServer):
     """socketserver 默认 backlog=5，高负载下握手完成但未 accept 的连接会被
@@ -1245,7 +1355,17 @@ class WakeServer:
                     )
                     if payload["type"] == "task.created" and owner.wake_event is not None:
                         owner.wake_event.set()
-                    if owner.on_event is not None:
+                    if payload["type"] == FRONTEND_AGENT_QUESTION_EVENT:
+                        try:
+                            if owner.on_event is None:
+                                self._reply(503, {"ok": False, "error": "frontend_queue_unavailable"})
+                                return
+                            # A prior inbox receipt does not prove the queue write succeeded.
+                            owner.on_event(payload)
+                        except (sqlite3.Error, OSError, ExecutionError):
+                            self._reply(503, {"ok": False, "error": "frontend_queue_unavailable"})
+                            return
+                    elif owner.on_event is not None:
                         owner.on_event(payload)
                     self._reply(202 if fresh else 200, {"ok": True, "duplicate": not fresh, "task_id": payload["task_id"]})
                 except _UnavailableError as exc:
@@ -1777,6 +1897,49 @@ def emit_frontend_conversation_reply(
     except (ConfigError, ExecutionError, SchemaError, sqlite3.Error, OSError, KeyError, TypeError) as exc:
         # Outbox failures cannot negate the already committed reply. No reply text
         # is supplied to this function; callers can retry with the same locator.
+        return {"status": "error", "event_id": event_id, "error": getattr(exc, "message", str(exc))}
+
+
+def emit_frontend_agent_question(
+    root: str | Path,
+    config: NotificationConfig,
+    task: dict,
+    store_commit: str,
+    question_id: str,
+    *,
+    deadline_at: str | None = None,
+) -> dict:
+    """After Git publication, queue one locator to the task's original callback."""
+    event_id: str | None = None
+    try:
+        payload = frontend_agent_question_payload(task=task, store_commit=store_commit, question_id=question_id)
+        _validate_payload(payload)
+        now = time.time()
+        if _question_delivery_deadline(deadline_at, now) <= now:
+            return {"status": "expired"}
+        receipt = Inbox(config.inbox_path(Path(root))).original_creation_receipt(payload["task_id"])
+        if receipt is None:
+            return {"status": "awaiting_route", "reason": "missing_task_created_receipt"}
+        target = receipt["reply_url"]
+        if not target:
+            return {"status": "disabled", "reason": "no_task_reply_url"}
+        notifier = Notifier(root, config)
+        dedup_key = frontend_agent_question_dedup_key(task_id=payload["task_id"], question_id=question_id)
+        event_id, inserted = notifier.enqueue_once(
+            payload, url=target, dedup_key=dedup_key, deadline_at=deadline_at,
+        )
+        row = notifier.outbox.status(event_id)
+        if row is None:
+            raise ExecutionError("原生提问通知入队未持久化")
+        if not row["delivered_at"] and row["deadline_at"] <= time.time():
+            return {"status": "expired", "event_id": event_id}
+        return {
+            "status": "sent" if row["delivered_at"] else "pending",
+            "delivery": "background_notifier",
+            "event_id": event_id,
+            "duplicate": not inserted,
+        }
+    except (ConfigError, ExecutionError, SchemaError, sqlite3.Error, OSError, KeyError, TypeError, ValueError) as exc:
         return {"status": "error", "event_id": event_id, "error": getattr(exc, "message", str(exc))}
 
 

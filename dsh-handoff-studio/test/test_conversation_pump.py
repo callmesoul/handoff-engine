@@ -17,11 +17,13 @@ sys.path.insert(0, str(ROOT / "dsh-handoff-studio" / "engine"))
 
 from helpers import git, make_store_repo, make_task, repo_entry, write_config
 from handoff import ids
+from handoff.agent_questions import AgentQuestionBridge, AgentQuestionReceipts, AgentQuestionsStore
 from handoff.config import Config
 from handoff.conversation import ConversationStore
 from handoff.errors import ConfigError, TransportError
 from handoff.http_client import Response
 from handoff.store import TaskStore
+from handoff.timeutil import iso
 from handoff_studio import conversation, session_index
 
 
@@ -235,3 +237,31 @@ def test_notice_sweep_rotates_when_old_notifications_keep_failing(setup, monkeyp
     pump._notice_due.clear()
     pump._reconcile_notices()
     assert seen[20:22] == ["message-20", "message-21"]
+
+
+
+def test_pump_recovers_native_answer_receipt_left_by_an_ended_run(setup):
+    task_id = setup.task["id"]
+    path = setup.store.task_path(task_id)
+    path.write_text(json.dumps(dict(setup.task, status="in_progress", failure=None)), encoding="utf-8")
+    git(setup.root, "add", str(path))
+    git(setup.root, "commit", "-m", "active test run")
+    git(setup.root, "push", "origin", "main")
+
+    questions = AgentQuestionsStore(setup.store)
+    observer = AgentQuestionBridge(setup.store)
+    observer.observe(task_id=task_id, attempt=1, run_id="run-before-stop", session_id="session-original",
+                     pending=[{"id": "ask-one", "questions": [{"id": "scope", "question": "继续？", "options": ["是", "否"]}]}])
+    [row] = questions.list(task_id)
+    questions.answer(task_id, row["id"], "req-one", [{"id": "scope", "selected": ["是"]}])
+    observer.finish(task_id, "run-before-stop")
+    assert questions.get(task_id, row["id"])["status"] == "expired"
+
+    spool = AgentQuestionReceipts(setup.store)
+    timestamp = iso()
+    spool.add({"task_id": task_id, "question_id": row["id"], "run_id": "run-before-stop", "delivered_at": timestamp})
+    pump = conversation.ConversationPump(Service(setup.root, setup.store), lambda: "test", client=Bridge([]))
+    pump.step()
+    delivered = questions.get(task_id, row["id"], sync=True)
+    assert delivered["status"] == "delivered" and "expired_at" not in delivered
+    assert delivered["delivered_at"] == timestamp and not spool.pending()

@@ -3011,6 +3011,57 @@ window.__ModuleLoader__.load({
       );
     }
 
+    var AGENT_QUESTION_STATUSES = new Map([
+      ["answered", ["已提交回答 · 等待后端接收", "st-in_progress"]],
+      ["delivered", ["后端已接收", "st-verified"]],
+      ["expired", ["已失效", "st-failed"]],
+    ]);
+
+    function AgentQuestionHistory(props) {
+      if (!props.records?.length) return null;
+      return h("ol", { className: "hs-conversation-list", "aria-label": "后端提问与回答记录", role: "list" },
+        props.records.map(function (record) {
+          var answers = Array.isArray(record.answers) ? record.answers : [];
+          var validAttempt = Number.isInteger(record.attempt) && record.attempt > 0;
+          var active = validAttempt && record.attempt === props.task?.attempt && props.task?.status === "in_progress";
+          var waiting = record.status === "waiting" && active;
+          var label = AGENT_QUESTION_STATUSES.get(record.status) || ["状态未知", ""];
+          if (record.status === "waiting") {
+            label = !waiting ? AGENT_QUESTION_STATUSES.get("expired")
+              : record.response_mode === "agent" ? ["前端 Agent 处理中", "st-in_progress"] : ["需要人工回答", "st-open"];
+          } else if (record.status === "expired" && answers.length) {
+            label = ["已失效 · 未确认回答送达后端", "st-failed"];
+          }
+          // Legacy stored answers predate the Agent route and were entered manually.
+          var author = record.answered_by ?? "human";
+          var source = author === "agent" ? "前端 Agent" : author === "human" ? "人工" : "未记录";
+          return h("li", { className: "hs-conversation-item", key: record.id },
+            h("div", { className: "hs-conversation-meta" },
+              h("strong", null, "后端提问"),
+              h("span", { className: "hs-chip " + label[1] }, label[0]),
+              validAttempt ? h("span", { className: "hs-muted" }, "第 " + record.attempt + " 轮") : null,
+              answers.length ? h("span", { className: "hs-muted" }, "回答来源：" + source) : null,
+              conversationTime("提问", record.created_at),
+              conversationTime("已提交", record.answered_at),
+              record.status === "delivered" ? conversationTime("已接收", record.delivered_at) : null,
+            ),
+            record.questions.map(function (question) {
+              var answer = answers.find(function (item) { return item.id === question.id; });
+              var parts = [];
+              if (Array.isArray(answer?.selected) && answer.selected.length) parts.push(answer.selected.join("、"));
+              if (typeof answer?.custom === "string" && answer.custom.trim()) parts.push(answer.custom);
+              return h("div", { className: "hs-conversation-reply hs-conversation-text", key: question.id },
+                h("strong", null, question.question),
+                question.header ? h("div", { className: "hs-muted" }, question.header) : null,
+                question.detail ? h("div", { className: "hs-muted" }, question.detail) : null,
+                !waiting ? h("div", null, answer ? parts.join("；") || "（未填写）" : "未回答") : null,
+              );
+            }),
+          );
+        }),
+      );
+    }
+
     function conversationActions(props, message) {
       if (typeof props.onDecision !== "function" || props.error) return null;
       var buttons = ["approve", "reject"].filter(function (decision) {
@@ -3027,7 +3078,7 @@ window.__ModuleLoader__.load({
     }
 
     function initialConversationView() {
-      return { messages: null, loading: true, error: "", canApprove: false, acting: null, decisionNote: "", decisionError: "" };
+      return { messages: null, agentQuestions: [], loading: true, error: "", canApprove: false, acting: null, decisionNote: "", decisionError: "" };
     }
 
     function closedConversationDecision(message) {
@@ -3071,7 +3122,10 @@ window.__ModuleLoader__.load({
             return message.status === "queued" ? decided.get(message.id) : closedConversationDecision(message);
           });
           var canApprove = body.capabilities?.approve_change === true;
-          var patch = { messages: messages, loading: false, error: "", canApprove: canApprove };
+          var agentQuestions = Array.isArray(body.agent_questions) ? body.agent_questions.filter(function (record) {
+            return record && typeof record.id === "string" && Array.isArray(record.questions);
+          }) : [];
+          var patch = { messages: messages, agentQuestions: agentQuestions, loading: false, error: "", canApprove: canApprove };
           if (unconfirmed) {
             var candidate = messages.find(function (message) { return message.id === unconfirmed.id; });
             if (unconfirmed.decision === "approve" && typeof candidate?.delivery?.task_id === "string" && candidate.delivery.task_id) {
@@ -3173,11 +3227,12 @@ window.__ModuleLoader__.load({
             onClick: function () { if (controller.current) controller.current.refresh(); },
           }, view.loading ? "读取中…" : "刷新留言"),
         ),
-        h("div", { className: "hs-hint" }, "查看前端发起的留言及处理结果；不会改变任务的验收状态。"),
+        h("div", { className: "hs-hint" }, "查看前端留言和后端提问；如需人工回答，请在前端面板提交。"),
         view.error ? h("div", { className: "hs-err hs-conversation-text", role: "status" }, "读取留言失败：" + view.error) : null,
         view.decisionNote ? h("div", { className: "hs-conversation-text " + (view.decisionError ? "hs-err" : "hs-hint"), role: "status" },
           view.decisionNote, view.decisionError ? "\n" + view.decisionError : null,
         ) : null,
+        h(AgentQuestionHistory, { records: view.agentQuestions, task: props.task }),
         h(ConversationHistory, {
           messages: view.messages, error: view.error, loading: view.loading, canApprove: view.canApprove,
           acting: view.acting,
@@ -3411,7 +3466,7 @@ window.__ModuleLoader__.load({
             ),
           ),
 
-          task.id && !isConversationDelivery ? h(TaskConversation, { key: task.id, taskId: task.id }) : null,
+          task.id && !isConversationDelivery ? h(TaskConversation, { key: task.id, taskId: task.id, task: task }) : null,
 
           h(
             "div",
@@ -4917,6 +4972,7 @@ window.__ModuleLoader__.load({
       NewTaskModal: NewTaskModal,
       Drawer: Drawer,
       ConversationHistory: ConversationHistory,
+      AgentQuestionHistory: AgentQuestionHistory,
       watchTaskConversation: watchTaskConversation,
       TaskIdCell: TaskIdCell,
       ActionButton: ActionButton,

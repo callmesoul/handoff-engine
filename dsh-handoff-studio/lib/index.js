@@ -910,6 +910,19 @@ function questionHash(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function nativeAnswerFingerprint(answers) {
+  if (!Array.isArray(answers)) return null;
+  const canonical = [];
+  for (const item of answers) {
+    if (typeof item?.id !== "string" || !Array.isArray(item.selected)
+        || item.selected.some((value) => typeof value !== "string")) return null;
+    canonical.push([item.id, [...item.selected].sort(), typeof item.custom === "string" ? item.custom.trim() : ""]);
+  }
+  if (new Set(canonical.map(([id]) => id)).size !== canonical.length) return null;
+  canonical.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  return questionHash(JSON.stringify(canonical));
+}
+
 function questionReceiptFile(dir, id) {
   // Hash opaque caller IDs so case folds and reserved Windows filenames cannot alias.
   return join(dir, `${questionHash(id)}.json`);
@@ -2188,12 +2201,13 @@ function apply(ctx, config) {
     // Prepend so the headless task can be answered from Handoff Studio before
     // DSH's generic Remote bridge claims the question for a connected Web UI.
     const stopQuestionProvider = ctx.on("user-questions/request", (request, next) => {
-      if (!run.agent || request?.agent !== run.agent || run.phase !== "running"
+      if (!run.agent || request?.agent !== run.agent || run.phase !== "running" || run.cancelRequested || run.timedOut
           || !Array.isArray(request.questions) || request.questions.some((q) => q.intent !== undefined)) {
         return next();
       }
       return new Promise((resolve, reject) => {
-        const id = String(request.wait?.callId || `ask-${randomUUIDish()}`);
+        let id = String(request.wait?.callId || `ask-${randomUUIDish()}`);
+        if (run.pendingQuestions.has(id) || run.nativeAnswerReceipts.has(id)) id = `ask-${randomUUIDish()}`;
         const pending = {
           id,
           questions: request.questions.map((q) => ({
@@ -3168,6 +3182,9 @@ function apply(ctx, config) {
         interrupted: false,
         cancelRequested: false,
         pendingQuestions: new Map(),
+        // Keep only an answer fingerprint and optional opaque confirmation token
+        // on the existing retained run; never keep a second copy of its answers.
+        nativeAnswerReceipts: new Map(),
         questionDelayMs: 0,
         wakeQuestion: null,
         startedAt: new Date().toISOString(),
@@ -3218,6 +3235,9 @@ function apply(ctx, config) {
       }
       const from = Number.isFinite(after) && after >= 0 ? after : 0;
       const slice = run.logs.slice(from, from + LOG_PAGE);
+      const requestedReceipts = new Set(target.searchParams.getAll("answerReceipt"));
+      const answerReceipts = requestedReceipts.size ? [...run.nativeAnswerReceipts.values()]
+        .flatMap(({ token }) => token && requestedReceipts.has(token) ? [token] : []) : null;
       sendJSON(res, 200, {
         ok: true,
         runId: run.id,
@@ -3240,6 +3260,7 @@ function apply(ctx, config) {
         timedOut: run.timedOut,
         interrupted: run.interrupted,
         questions: [...run.pendingQuestions.values()].map(({ id, questions }) => ({ id, questions })),
+        ...(answerReceipts ? { answerReceipts } : {}),
         startedAt: run.startedAt,
       });
       return;
@@ -3255,8 +3276,15 @@ function apply(ctx, config) {
       } catch {
         return sendJSON(res, 400, { ok: false, error: "invalid answer payload" });
       }
-      const pending = run.pendingQuestions.get(String(payload?.id || ""));
-      if (!pending) return sendJSON(res, 409, { ok: false, error: "question is no longer pending" });
+      const id = String(payload?.id || "");
+      const receipt = run.nativeAnswerReceipts.get(id);
+      if (receipt && receipt.fingerprint === nativeAnswerFingerprint(payload.answers)) {
+        return sendJSON(res, 200, { ok: true, answered: id });
+      }
+      const pending = run.pendingQuestions.get(id);
+      if (receipt || !pending || run.phase !== "running" || run.cancelRequested || run.timedOut) {
+        return sendJSON(res, 409, { ok: false, error: "question is no longer pending" });
+      }
       if (!Array.isArray(payload.answers) || payload.answers.length !== pending.questions.length) {
         return sendJSON(res, 400, { ok: false, error: "回答必须覆盖本次所有问题" });
       }
@@ -3282,9 +3310,16 @@ function apply(ctx, config) {
         const selected = !question.multiSelect && custom ? [] : answer.selected;
         answers.push({ id: question.id, selected, ...(custom ? { custom } : {}) });
       }
+      // Commit the receipt before resuming the native tool: a retry must be
+      // able to confirm this delivery even after the pending question is removed.
+      const fingerprint = nativeAnswerFingerprint(payload.answers);
+      if (!fingerprint) return sendJSON(res, 400, { ok: false, error: "问题缺少有效回答" });
+      const token = typeof payload.receipt === "string" && /^[a-f0-9]{32}$/.test(payload.receipt)
+        ? payload.receipt : null;
+      run.nativeAnswerReceipts.set(id, { fingerprint, token });
       pending.resolve(answers);
       run.wakeQuestion?.();
-      return sendJSON(res, 200, { ok: true, answered: pending.id });
+      return sendJSON(res, 200, { ok: true, answered: id });
     }
 
     const cancelMatch = /^\/agent\/run\/([A-Za-z0-9_-]+)\/cancel$/.exec(rest);

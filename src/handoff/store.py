@@ -17,11 +17,11 @@ import re
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, ContextManager, TypeVar
 
 from . import ids, schema, state
 from .config import Config
@@ -609,6 +609,7 @@ class TaskStore:
     def _tree_transaction(
         self,
         prepare: Callable[[str], tuple[dict[str, str | None], _TreeResult, str]],
+        *, commit_guard: Callable[[], ContextManager[None]] | None = None,
     ) -> tuple[_TreeResult, str | None]:
         """Publish a mutation prepared against one head of the fast-forward-only branch.
 
@@ -622,35 +623,38 @@ class TaskStore:
         for _ in range(max(1, self.max_retries)):
             self.sync()
             base = self._tree_head()
-            changes, result, message = prepare(base)
-            if not changes:
-                return result, None
-            sha = self._build_tree_commit(base, changes, message)
-            if use_remote:
-                pushed = git(self.root, "push", "--porcelain", remote, f"{sha}:refs/heads/{self.branch}")
-                if not pushed.ok:
-                    output = pushed.stdout + pushed.stderr
-                    if any(mark in output for mark in ("(fetch first)", "(non-fast-forward)", "(failed to update ref)")):
+            # The store lock is already held, as in create's session binding
+            # transaction. Release a local guard before retrying Git sync.
+            with commit_guard() if commit_guard is not None else nullcontext():
+                changes, result, message = prepare(base)
+                if not changes:
+                    return result, None
+                sha = self._build_tree_commit(base, changes, message)
+                if use_remote:
+                    pushed = git(self.root, "push", "--porcelain", remote, f"{sha}:refs/heads/{self.branch}")
+                    if not pushed.ok:
+                        output = pushed.stdout + pushed.stderr
+                        if any(mark in output for mark in ("(fetch first)", "(non-fast-forward)", "(failed to update ref)")):
+                            continue
+                        raise StoreSyncError(
+                            "git push 失败", stderr=clean(output), returncode=pushed.returncode,
+                        )
+                    # The push is the commit point. Refresh a clean checkout without
+                    # undoing or reporting failure for the already-published write.
+                    try:
+                        if git_out(self.root, "rev-parse", "HEAD") == base and not git_out(
+                            self.root, "status", "--porcelain", "-uno",
+                        ):
+                            git(self.root, "reset", "--keep", sha, check=True)
+                    except GitError as exc:
+                        logger.warning("交接仓已提交，更新工作区失败: %s", clean(exc.stderr or exc.message, 300))
+                else:
+                    if git_out(self.root, "status", "--porcelain", "-uno"):
+                        raise GitError("工作区有未提交改动，拒绝更新本地交接仓事务")
+                    if git_out(self.root, "rev-parse", "HEAD") != base:
                         continue
-                    raise StoreSyncError(
-                        "git push 失败", stderr=clean(output), returncode=pushed.returncode,
-                    )
-                # The push is the commit point. Refresh a clean checkout without
-                # undoing or reporting failure for the already-published write.
-                try:
-                    if git_out(self.root, "rev-parse", "HEAD") == base and not git_out(
-                        self.root, "status", "--porcelain", "-uno",
-                    ):
-                        git(self.root, "reset", "--keep", sha, check=True)
-                except GitError as exc:
-                    logger.warning("交接仓已提交，更新工作区失败: %s", clean(exc.stderr or exc.message, 300))
-            else:
-                if git_out(self.root, "status", "--porcelain", "-uno"):
-                    raise GitError("工作区有未提交改动，拒绝更新本地交接仓事务")
-                if git_out(self.root, "rev-parse", "HEAD") != base:
-                    continue
-                git(self.root, "merge", "--ff-only", sha, check=True)
-            return result, sha
+                    git(self.root, "merge", "--ff-only", sha, check=True)
+                return result, sha
         raise ConflictError(f"交接仓并发更新冲突，已重试 {self.max_retries} 次")
 
     def _event_twin(self, target: str, rel: str, local_event: dict) -> str | None:

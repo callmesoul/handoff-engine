@@ -952,8 +952,12 @@ def test_evidence_enqueue_failure_leaves_no_dedup_claim_and_retry_preserves_deli
     assert notification.Outbox(cfg.outbox_path(tmp_path)).pending_count() == 1
 
 @pytest.mark.parametrize("preexisting", [False, True], ids=["fresh", "legacy"])
-def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexisting):
+def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexisting, monkeypatch):
     """多个进程同时打开空库或旧库时，补列和唯一索引迁移不能相互碰撞。"""
+    created_at = "2026-01-01T00:00:00Z"
+    start = notification.parse(created_at).timestamp()
+    clock = [start]
+    monkeypatch.setattr(notification, "time", SimpleNamespace(time=lambda: clock[0], sleep=time.sleep))
     for round_number in range(3):
         path = tmp_path / f"outbox-{round_number}.sqlite3"
         if preexisting:
@@ -972,6 +976,17 @@ def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexist
                     )
                     """
                 )
+                native = notification.frontend_agent_question_payload(
+                    task={"id": TASK_A, "revision": 3, "attempt": 1},
+                    store_commit="c" * 40, question_id=notification.ids.ulid(),
+                )
+                ordinary = completed_payload(TASK_A)
+                for event in (native, ordinary):
+                    conn.execute(
+                        "INSERT INTO outbox(event_id, url, payload, next_attempt_at, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (event["event_id"], f"http://127.0.0.1:9{notification.COMPLETE_PATH}",
+                         notification._json_bytes(event).decode(), start, created_at),
+                    )
         barrier = threading.Barrier(16)
         errors = []
 
@@ -991,6 +1006,109 @@ def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexist
         assert errors == []
 
         with sqlite3.connect(path) as conn:
-            assert "dedup_key" in {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
+            assert {"dedup_key", "deadline_at"} <= {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(outbox)")}
             assert "outbox_dedup_key" in indexes
+        if preexisting:
+            outbox = notification.Outbox(path)
+            watermark = "2026-01-01T00:01:00Z"
+            clock[0] = start + 119
+            assert [row["event_id"] for row in outbox.due(watermark=watermark)] == [native["event_id"]]
+            clock[0] += 1
+            assert outbox.due(watermark=watermark) == []
+            assert [row["event_id"] for row in outbox.due()] == [ordinary["event_id"]]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"question_id": "invalid; command"}, {"attempt": True}, {"attempt": 0},
+        {"revision": True}, {"schema_version": True}, {"store_commit": "A" * 40},
+        {"store_commit": 1}, {"occurred_at": "yesterday"}, {"questions": []},
+        {"run_id": "unexpected"}, {"reply_url": "http://fake"},
+    ],
+)
+def test_agent_question_event_accepts_only_strict_locator_fields(tmp_path, invalid):
+    event = notification.frontend_agent_question_payload(
+        task={"id": TASK_A, "revision": 3, "attempt": 1},
+        store_commit="b" * 40, question_id=notification.ids.ulid(),
+    )
+    notification._validate_payload(event)
+    with pytest.raises(SchemaError):
+        notification.Notifier(tmp_path, config(tmp_path)).enqueue(
+            {**event, **invalid}, url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}",
+        )
+
+
+def test_agent_question_never_uses_default_or_replacement_callback(tmp_path):
+    configured_url = f"http://127.0.0.1:9{notification.COMPLETE_PATH}"
+    replacement_url = f"http://127.0.0.1:10{notification.COMPLETE_PATH}"
+    cfg = config(tmp_path, completion_url=configured_url)
+    inbox = notification.Inbox(cfg.inbox_database)
+    task = {"id": TASK_A, "revision": 3, "attempt": 1}
+    event = notification.task_created_payload(task_id=TASK_A, revision=1, store_commit="a" * 40)
+    inbox.record(event, body=notification._json_bytes(event), client_ip="127.0.0.1")
+    event = notification.task_created_payload(
+        task_id=TASK_A, revision=1, store_commit="a" * 40, reply_url=replacement_url,
+    )
+    inbox.record(event, body=notification._json_bytes(event), client_ip="127.0.0.1")
+    assert inbox.completion_url(TASK_A) == replacement_url
+    result = notification.emit_frontend_agent_question(tmp_path, cfg, task, "b" * 40, notification.ids.ulid())
+    assert result == {"status": "disabled", "reason": "no_task_reply_url"}
+    assert notification.Notifier(tmp_path, cfg).outbox.pending_count() == 0
+
+
+def test_agent_question_waits_for_late_signed_original_callback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HANDOFF_TEST_NOTIFY_SECRET", SECRET)
+    start = notification.parse("2026-01-01T00:00:00Z").timestamp()
+    clock = [start]
+    monkeypatch.setattr(notification, "time", SimpleNamespace(time=lambda: clock[0], sleep=time.sleep))
+    deadline = "2026-01-01T00:02:00Z"
+    target = f"http://127.0.0.1:8{notification.COMPLETE_PATH}"
+    cfg = config(tmp_path, completion_url=f"http://127.0.0.1:9{notification.COMPLETE_PATH}")
+    server = notification.WakeServer(tmp_path, cfg)
+    host, port = server.start()
+    try:
+        sender = notification.Notifier(tmp_path, replace(cfg, url=f"http://{host}:{port}{notification.WAKE_PATH}"))
+        task = {"id": TASK_A, "revision": 3, "attempt": 1}
+        question_id = notification.ids.ulid()
+
+        def emit():
+            return notification.emit_frontend_agent_question(
+                tmp_path, cfg, task, "b" * 40, question_id, deadline_at=deadline,
+            )
+
+        replacement = notification.task_created_payload(
+            task_id=TASK_A, revision=2, store_commit="c" * 40, reply_url=cfg.completion_url,
+        )
+        unrelated = notification.task_created_payload(
+            task_id=TASK_B, revision=1, store_commit="a" * 40, reply_url=cfg.completion_url,
+        )
+        for event in (replacement, unrelated):
+            assert sender.send_due(event_id=sender.enqueue(event))["sent"] == 1
+        assert emit() == {"status": "awaiting_route", "reason": "missing_task_created_receipt"}
+        assert sender.outbox.pending_count() == 0
+
+        # Receive the original signed callback late; preserve the *original* deadline.
+        clock[0] = start + 110
+        original = notification.task_created_payload(
+            task_id=TASK_A, revision=1, store_commit="a" * 40, reply_url=target,
+        )
+        assert sender.send_due(event_id=sender.enqueue(original))["sent"] == 1
+        result = emit()
+        assert result["status"] == "pending"
+        row = sender.outbox.status(result["event_id"])
+        assert row["url"] == target
+        assert row["deadline_at"] == start + 120
+        assert "deadline_at" not in json.loads(row["payload"])
+        assert emit() == {**result, "duplicate": True}
+
+        clock[0] = start + 120
+        assert emit() == {"status": "expired"}
+        monkeypatch.setattr(sender, "_send", lambda *_: pytest.fail("sent an expired question"))
+        assert sender.send_due(event_id=result["event_id"]) == {
+            "sent": 0, "failed": 0, "pending": 0, "errors": [],
+        }
+        assert sender.outbox.status(result["event_id"])["delivered_at"] is None
+    finally:
+        server.stop()

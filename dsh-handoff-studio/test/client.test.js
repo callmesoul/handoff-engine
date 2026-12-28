@@ -371,6 +371,46 @@ test("task conversation history is read-only, multiline, and independent of task
   assert.doesNotMatch(history, /<script|<img|<button|<textarea/);
 });
 
+test("Studio reads native backend questions without exposing frontend answer controls", async (t) => {
+  const { watchTaskConversation } = loadModule().__test;
+  const task = { status: "in_progress", attempt: 2 };
+  const agent = { id: "agent", status: "waiting", response_mode: "agent", attempt: 2,
+    questions: [{ id: "scope", question: "处理哪些数据？ <img>", detail: "请确认范围" }] };
+  const human = { ...agent, id: "human", response_mode: "unknown", questions: [{ id: "kind", question: "请选择操作" }] };
+  const old = { ...agent, id: "prior", attempt: 1 };
+  const answered = { ...agent, id: "posted", status: "answered", answered_by: "agent",
+    answers: [{ id: "scope", selected: ["已确认"], custom: "不含 <img>" }] };
+  const expired = { ...answered, id: "expired", status: "expired" };
+  const views = [];
+  const priorFetch = globalThis.fetch;
+  let records = [agent, human, old, answered, expired, null, { id: "malformed" }];
+  globalThis.fetch = fakeFetch((url) => {
+    assert.equal(url, "/handoff-studio/panel/api/tasks/task-a/conversation");
+    return { messages: [], agent_questions: records };
+  });
+  const controller = watchTaskConversation("task-a", (view) => views.push(view));
+  t.after(() => { controller.close(); globalThis.fetch = priorFetch; });
+  await controller.refresh();
+  assert.deepEqual(views.at(-1).agentQuestions, [agent, human, old, answered, expired]);
+  const render = () => renderTestComponent("AgentQuestionHistory", { records: views.at(-1).agentQuestions, task });
+  const history = render();
+  assert.match(history, /前端 Agent 处理中/);
+  assert.match(history, /需要人工回答/);
+  assert.match(history, /已失效<\/span>/);
+  assert.match(history, /已提交回答 · 等待后端接收/);
+  assert.match(history, /已失效 · 未确认回答送达后端/);
+  assert.match(history, /回答来源：前端 Agent/);
+  assert.match(history, /已确认；不含 &lt;img&gt;/);
+  assert.doesNotMatch(history, /后端已接收|<img|<form|<button|<textarea/);
+
+  records = [{ ...answered, status: "delivered", answered_by: undefined, delivered_at: "2026-12-28T01:01:00Z" }];
+  await controller.refresh();
+  const delivered = render();
+  assert.match(delivered, /后端已接收/);
+  assert.match(delivered, /回答来源：人工/);
+  assert.doesNotMatch(delivered, /等待后端接收/);
+});
+
 test("Studio change decisions require server eligibility and keep delivery URLs safe", () => {
   const pending = { id: "c1", kind: "change", text: "Add an endpoint", status: "queued", approve_change: true, reject_change: true };
   const seen = {

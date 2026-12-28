@@ -10,7 +10,7 @@ const boot = script.lastIndexOf("\nrefreshState();");
 assert.ok(boot > 0);
 
 // Exercise the real handlers without starting unrelated task-list and health polling.
-function loadConversation(fetch) {
+function loadConversation(fetch, task = { status: "frontend_accepted" }) {
   const byId = new Map();
   const window = { addEventListener() {} };
   window.parent = window;
@@ -21,6 +21,7 @@ function loadConversation(fetch) {
       addEventListener(event, callback) { listeners.set(event, callback); },
       fire(event) { return listeners.get(event)({ target: this, preventDefault() {} }); },
       setAttribute(name, value) { this.attributes[name] = value; },
+      focus() {},
       classList: { toggle() {} },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
@@ -39,10 +40,11 @@ function loadConversation(fetch) {
   });
   const run = (code) => runInContext(code, context);
   run(script.slice(0, boot));
-  run('selectedTask = { id: "task/a", task: { status: "frontend_accepted" } };');
+  run(`selectedTask = { id: "task/a", task: ${JSON.stringify(task)} };`);
   return {
     node: get,
     refresh: () => run('refreshTaskConversation("task/a")'),
+    selectTaskState: (state) => run(`Object.assign(selectedTask.task, ${JSON.stringify(state)}); paintTaskConversation("task/a");`),
     send: () => get("conversation-form").fire("submit"),
     edit(id, value) {
       get(id).value = value;
@@ -166,6 +168,8 @@ test("frontend posts native answers once and sends free text with native single-
   };
   let saved = record;
   let finishPost;
+  let finishStaleRead;
+  let holdRead = false;
   const posts = [];
   const panel = loadConversation((url, options) => {
     if (options) {
@@ -174,11 +178,12 @@ test("frontend posts native answers once and sends free text with native single-
       posts.push(request);
       return new Promise((resolve) => { finishPost = resolve; });
     }
+    if (holdRead) return new Promise((resolve) => { finishStaleRead = resolve; });
     return response({ messages: [], agent_questions: [saved] });
-  });
+  }, { status: "in_progress", attempt: 2 });
   await panel.refresh();
   const nodes = () => flatten(panel.node("agent-question-list"));
-  assert.ok(nodes().some((node) => node.textContent === "等待回答"));
+  assert.ok(nodes().some((node) => node.textContent === "需要人工回答"));
   assert.ok(nodes().some((node) => node.textContent === "只处理已确认的订单"));
   const options = nodes().filter((node) => node.tag === "input");
   const yes = options.find((node) => node.value === "是");
@@ -205,15 +210,98 @@ test("frontend posts native answers once and sends free text with native single-
   ]);
   await form.fire("submit"); // repeat while sending is a no-op
   assert.equal(posts.length, 1);
-  saved = { ...record, status: "answered", answers: posts[0].answers, answered_at: created };
+  holdRead = true;
+  const staleRead = panel.refresh();
+  saved = { ...record, status: "answered", answered_by: "human", answers: posts[0].answers, answered_at: created };
   finishPost(response({ question: saved }));
-  for (let i = 0; i < 5; i += 1) await settle();
-  assert.ok(nodes().some((node) => node.textContent === "已回答 · 等待后端接收"));
+  await pending;
+  holdRead = false;
+  finishStaleRead(response({ messages: [], agent_questions: [record] }));
+  await staleRead;
+  assert.ok(nodes().some((node) => node.textContent === "已提交回答 · 等待后端接收"));
+  assert.ok(nodes().some((node) => node.textContent === "回答来源：人工"));
   assert.ok(nodes().some((node) => node.textContent.includes("只处理近三天")));
+  assert.ok(!nodes().some((node) => node.textContent.includes("后端已接收")));
   assert.equal(nodes().filter((node) => node.tag === "form").length, 0);
+
+  saved = { ...saved, status: "delivered", delivered_at: created };
+  await panel.refresh();
+  assert.ok(nodes().some((node) => node.textContent === "后端已接收"));
+  assert.ok(nodes().some((node) => node.textContent === "回答来源：人工"));
 });
 
-test("frontend retains an undelivered answer without claiming the backend received it", async () => {
+const waitingQuestion = {
+  id: "agent-question", task_id: "task/a", status: "waiting", response_mode: "agent", attempt: 2,
+  questions: [{ id: "scope", question: "处理哪些数据？", options: [] }],
+};
+
+test("frontend offers manual takeover without reserving the answer; an agent race refreshes the winner", async () => {
+  const posts = [];
+  let saved = waitingQuestion;
+  const panel = loadConversation((_url, options) => {
+    if (!options) return response({ messages: [], agent_questions: [saved] });
+    posts.push(JSON.parse(options.body));
+    saved = { ...waitingQuestion, status: "answered", answered_by: "agent",
+      answers: [{ id: "scope", selected: [], custom: "已确认的订单" }] };
+    return response({ error: "问题已经回答，请刷新任务对话" }, 409);
+  }, { status: "in_progress", attempt: 2 });
+  await panel.refresh();
+  const nodes = () => flatten(panel.node("agent-question-list"));
+  assert.ok(nodes().some((node) => node.textContent === "前端 Agent 处理中"));
+  assert.ok(!nodes().some((node) => node.tag === "form" || node.tag === "input" || node.tag === "textarea"));
+  const takeover = nodes().find((node) => node.tag === "button" && node.textContent === "手动接管");
+  assert.ok(takeover);
+  takeover.fire("click");
+  assert.equal(posts.length, 0, "opening a form must not submit or reserve the answer");
+  const text = nodes().find((node) => node.tag === "textarea");
+  text.value = "最近三天";
+  text.fire("input");
+  const form = nodes().find((node) => node.tag === "form");
+  await form.fire("submit");
+  await settle();
+  assert.deepEqual(posts[0].answers, [{ id: "scope", selected: [], custom: "最近三天" }]);
+  assert.ok(nodes().some((node) => node.textContent === "已提交回答 · 等待后端接收"));
+  assert.ok(nodes().some((node) => node.textContent === "回答来源：前端 Agent"));
+  assert.ok(nodes().some((node) => node.textContent === "已确认的订单"));
+  assert.ok(!nodes().some((node) => node.tag === "form" || node.textContent === "手动接管"));
+  await form.fire("submit");
+  assert.equal(posts.length, 1, "a detached form cannot submit after an agent response");
+});
+
+test("frontend exposes human fallback after refresh and never lets prior or inactive attempts be answered", async () => {
+  const old = { ...waitingQuestion, id: "prior", attempt: 1 };
+  let saved = waitingQuestion;
+  let posts = 0;
+  const panel = loadConversation((_url, options) => {
+    if (options) posts += 1;
+    return response({ messages: [], agent_questions: [old, saved] });
+  }, { status: "in_progress", attempt: 2 });
+  const card = (id) => flatten(panel.node("agent-question-list").children.find((node) => node.dataset.questionId === id));
+  await panel.refresh();
+  assert.ok(card("prior").some((node) => node.textContent === "已失效"));
+  assert.ok(!card("prior").some((node) => node.tag === "form" || node.tag === "button"));
+  assert.ok(card(saved.id).some((node) => node.textContent === "手动接管"));
+  for (const mode of ["human", "unknown_mode"]) {
+    saved = { ...waitingQuestion, response_mode: mode };
+    await panel.refresh();
+    assert.ok(card(saved.id).some((node) => node.textContent === "需要人工回答"));
+    assert.ok(card(saved.id).some((node) => node.tag === "form"));
+  }
+  const textarea = card(saved.id).find((node) => node.tag === "textarea");
+  textarea.value = "草稿";
+  textarea.fire("input");
+  const form = card(saved.id).find((node) => node.tag === "form");
+  panel.selectTaskState({ status: "claimed" });
+  assert.ok(card(saved.id).some((node) => node.textContent === "已失效"));
+  assert.ok(!card(saved.id).some((node) => node.tag === "form" || node.tag === "button"));
+  await form.fire("submit");
+  panel.selectTaskState({ status: "in_progress", attempt: 3 });
+  assert.ok(!card(saved.id).some((node) => node.tag === "form" || node.tag === "button"));
+  await form.fire("submit");
+  assert.equal(posts, 0, "task detail alone invalidates forms even with unchanged question records");
+});
+
+test("frontend retains a legacy undelivered answer without claiming the backend received it", async () => {
   const panel = loadConversation(() => response({
     messages: [],
     agent_questions: [{
@@ -224,7 +312,8 @@ test("frontend retains an undelivered answer without claiming the backend receiv
   }));
   await panel.refresh();
   const nodes = flatten(panel.node("agent-question-list"));
-  assert.ok(nodes.some((node) => node.textContent === "回答未送达后端"));
+  assert.ok(nodes.some((node) => node.textContent === "已失效 · 未确认回答送达后端"));
+  assert.ok(nodes.some((node) => node.textContent === "回答来源：人工"));
   assert.ok(nodes.some((node) => node.textContent === "只处理最近三天"));
   assert.equal(nodes.filter((node) => node.tag === "form").length, 0);
 });

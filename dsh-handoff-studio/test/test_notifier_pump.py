@@ -23,7 +23,9 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +35,9 @@ for extra in (str(ENGINE_SRC), str(ENGINE_DIR)):
     if extra not in sys.path:
         sys.path.insert(0, extra)
 
-from handoff.notification import Inbox, Notifier, task_completed_payload  # noqa: E402
+from handoff import notification, timeutil  # noqa: E402
+from handoff.errors import ExecutionError  # noqa: E402
+from handoff.notification import Notifier, task_completed_payload  # noqa: E402
 from handoff.timeutil import iso, now  # noqa: E402
 from handoff_studio import notifier as pump_mod  # noqa: E402
 from handoff_studio.notifier import NotificationPump  # noqa: E402
@@ -55,11 +59,16 @@ class FakeOutbox:
     def pending_count(self) -> int:
         return len([r for r in self.rows if r["event_id"] not in self.delivered])
 
-    def due(self, *, limit=20, event_id=None):
+    def due(self, *, limit=20, event_id=None, watermark=None):
         out = [r for r in self.rows if r["event_id"] not in self.delivered]
         if event_id:
             out = [r for r in out if r["event_id"] == event_id]
+        if watermark is not None:
+            out = [r for r in out if r["created_at"] >= watermark]
         return out[:limit]
+
+    def stale_due_count(self, watermark):
+        return sum(r["event_id"] not in self.delivered and r["created_at"] < watermark for r in self.rows)
 
     def status(self, event_id):
         row = next((r for r in self.rows if r["event_id"] == event_id), None)
@@ -93,6 +102,7 @@ def row(event_id: str, created_at: str, task_id: str = TASK_ID):
     return {
         "event_id": event_id,
         "created_at": created_at,
+        "deadline_at": None,
         "payload": json.dumps({"event_id": event_id, "task_id": task_id, "type": "task.completed"}),
         "url": "http://127.0.0.1:1/v1/handoff/completed",
     }
@@ -339,6 +349,60 @@ def test_real_outbox_is_drained_and_signed(tmp_path, monkeypatch):
         assert notifier.outbox.pending_count() == 0
     finally:
         sink.stop()
+
+
+def test_live_question_retries_after_watermark_moves_past_it(tmp_path, monkeypatch):
+    from handoff.config import NotificationConfig
+
+    monkeypatch.setenv("HANDOFF_NOTIFY_SECRET", SECRET)
+    start = timeutil.parse("2026-01-01T01:00:00Z").timestamp()
+    clock = [start - 1000]
+    monkeypatch.setattr(notification, "time", SimpleNamespace(time=lambda: clock[0], sleep=time.sleep))
+    controlled_now = lambda: datetime.fromtimestamp(clock[0], timezone.utc)
+    monkeypatch.setattr(timeutil, "now", controlled_now)
+    monkeypatch.setattr(pump_mod, "now", controlled_now)
+    config = NotificationConfig(retry_initial_seconds=30)
+    notifier = Notifier(tmp_path, config)
+    sink = "http://127.0.0.1:9/v1/handoff/completed"
+    for _ in range(201):
+        notifier.enqueue(task_completed_payload(task=_task(TASK_ID), store_commit="d" * 40), url=sink)
+
+    clock[0] = start
+    deadline = "2026-01-01T01:02:00Z"
+    question_id = notification.ids.ulid()
+    question = notification.frontend_agent_question_payload(
+        task={**_task(TASK_ID), "attempt": 1}, store_commit="c" * 40, question_id=question_id,
+    )
+    event_id, _ = notifier.enqueue_once(
+        question, url=sink, dedup_key=f"question:{question_id}", deadline_at=deadline,
+    )
+    attempts = []
+
+    def send(row, _secret):
+        attempts.append(row["event_id"])
+        if attempts == [event_id]:
+            raise ExecutionError("temporary frontend queue failure")
+
+    monkeypatch.setattr(notifier, "_send", send)
+    pump = NotificationPump(tmp_path, config, notifier_factory=lambda: notifier, watermark=iso())
+    first = pump.flush()
+    assert first["failed"] == 1
+    assert first["stale"] == 201
+    assert first["errors"][0]["retry_in_seconds"] == 5
+
+    clock[0] += 1
+    newer = notifier.enqueue(task_completed_payload(task=_task(TASK_ID), store_commit="e" * 40), url=sink)
+    assert pump.flush()["sent"] == 1
+    assert attempts == [event_id, newer]
+    assert pump.watermark > notifier.outbox.status(event_id)["created_at"]
+
+    clock[0] += 4
+    restarted = NotificationPump(tmp_path, config, notifier_factory=lambda: notifier)
+    assert restarted.watermark == pump.watermark
+    assert restarted.flush()["sent"] == 1
+    assert attempts == [event_id, newer, event_id]
+    assert notifier.outbox.status(event_id)["delivered_at"] is not None
+    assert notifier.outbox.pending_count() == 201
 
 
 # -- 服务接线 ----------------------------------------------------------------

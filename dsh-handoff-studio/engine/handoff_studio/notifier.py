@@ -36,8 +36,9 @@ outbox 里可能积着一堆历史 pending（别的进程、别的前端、更�
   * 每轮把水位推进到已见过的最新事件时间并落盘——**引擎重启不会漏发**它自己
     刚入队、还没来得及发的事件。
 
-更老的一律不动，只在状态里报数（`stale`），需要时用「重发完成通知」或
-`handoffctl notifier --once` 人工处理。
+更老的普通事件只在状态里报数（`stale`），需要时用「重发完成通知」或
+`handoffctl notifier --once` 人工处理。原生提问是例外：它只在自己的答复窗口内
+投递和重试，不受其他通知推进水位的影响。
 
 ## 不做的事
 
@@ -245,7 +246,7 @@ class NotificationPump:
 
     # -- 投递 ----------------------------------------------------------------
     def flush(self) -> dict:
-        """把「水位之后、已到期」的通知发出去；同步返回本次投递结果。
+        """投递已到重试时间的普通新事件和未过期的原生提问。
 
         结果形状沿用 `Notifier.send_due` 的 `{sent, failed, pending, errors}`，
         外加 `stale`（水位之前积压的条数）与 `idle`（没有可发的事件）。
@@ -272,10 +273,9 @@ class NotificationPump:
     def _flush_locked(self) -> dict:
         notifier = self._notifier_instance()
         pending = notifier.outbox.pending_count()
-        # 多取一些：due 里可能混着水位之前的历史积压，得过滤掉再决定发不发
-        due = list(notifier.outbox.due(limit=max(self.batch, 200)))
-        fresh = [row for row in due if _is_after(row["created_at"], self.watermark)]
-        stale = max(0, len(due) - len(fresh))
+        # Filter before the SQL LIMIT so a large stale backlog cannot hide a live retry.
+        fresh = notifier.outbox.due(limit=self.batch, watermark=self.watermark)
+        stale = notifier.outbox.stale_due_count(self.watermark)
 
         if not fresh:
             self._note(pending=pending, stale=stale, sent=0, error=None)
@@ -303,7 +303,7 @@ class NotificationPump:
         sent = 0
         failed = 0
         errors: list[dict] = []
-        for row in fresh[: self.batch]:
+        for row in fresh:
             try:
                 # 逐条按 event_id 发：send_due 只会发「到期」的，过滤不了水位，
                 # 必须精确控制「只发这一条」，免得顺手把历史积压带走。
@@ -328,7 +328,9 @@ class NotificationPump:
                 pending = int(result["pending"])
 
         # 发过（或确认无需再发）就推进水位：这些事件下一轮不该再被当成「新的」
-        last_seen = fresh[min(len(fresh), self.batch) - 1]["created_at"]
+        last_seen = next(
+            (row["created_at"] for row in reversed(fresh) if row["deadline_at"] is None), None,
+        )
         self._advance_watermark(last_seen)
         self._note(
             pending=pending,
@@ -389,6 +391,7 @@ class NotificationPump:
             row = notifier.outbox.status(payload["event_id"]) or {}
         except (HandoffError, OSError, ValueError, sqlite3.Error) as exc:
             return {"task_id": task_id, "error": f"{type(exc).__name__}: {exc}"}
+        deadline = row.get("deadline_at")
         return {
             "task_id": task_id,
             "event_id": payload["event_id"],
@@ -400,22 +403,15 @@ class NotificationPump:
             "delivered_at": row.get("delivered_at"),
             "attempts": row.get("attempts"),
             "last_error": row.get("last_error"),
-            "will_retry": bool(row.get("last_error")) and not row.get("delivered_at"),
+            "will_retry": (
+                bool(row.get("last_error")) and not row.get("delivered_at")
+                and (deadline is None or deadline > time.time())
+            ),
         }
 
 
 def _shift_iso(seconds: float) -> str:
     return iso(now() + timedelta(seconds=seconds))
-
-
-def _is_after(created_at, watermark: str) -> bool:
-    """`created_at` 是否不早于水位；解析失败按「是」处理（宁可多发一次）。"""
-    if not created_at:
-        return True
-    try:
-        return parse(str(created_at)) >= parse(watermark)
-    except (ValueError, TypeError):
-        return True
 
 
 __all__ = [

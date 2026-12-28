@@ -88,6 +88,8 @@ handoffctl --root "$HANDOFF_ROOT" notifier
 
 这些常驻进程应从引擎虚拟环境启动，但 `--root` 始终指向私有交接仓。
 
+后端原生提问也通过 `frontend-listener` 回推。前后端均须升级；新任务创建时必须已登记原会话，且后端收到带该任务回调地址的签名创建通知。原前端会话内的 `handoffctl` 要能访问同一交接仓，并能读取宿主提供的 `CODEX_THREAD_ID` 或 `DSH_SESSION_ID`。Windows DSH + WSL 工作区时，请在 WSL 运行 CLI 并确认 `WSLENV` 传递宿主会话变量，不要手动填入冒充会话的 ID。没有有效原会话、绑定已换、原 Agent 转人工或优先期结束时，在任务面板回答即可。
+
 可在私有仓的 `config/local.yaml` 中为恢复动作指定模型，两项均为可选：
 
 ```yaml
