@@ -73,9 +73,12 @@ def run(
     timeout: float = 120,
     env: dict[str, str] | None = None,
     input_text: str | None = None,
+    input_bytes: bytes | None = None,
     check_env: bool = True,
     inherit_env: bool = True,
 ) -> Result:
+    if input_text is not None and input_bytes is not None:
+        raise ValueError("input_text and input_bytes are mutually exclusive")
     if inherit_env:
         full_env = dict(os.environ)
     else:
@@ -92,17 +95,22 @@ def run(
         full_env.update(env)
     if os.path.isabs(argv[0]):
         executil.with_binary_dir(full_env, argv[0])
+    # Bytes go straight to the child, bypassing Windows text-mode stdin's LF→CRLF
+    # translation. Git plumbing indexes stdin verbatim, including with
+    # hash-object --stdin, so translating here corrupts blob bytes and digests.
+    binary_input = input_bytes is not None
     try:
         proc = subprocess.run(
             argv,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            **(
+                {"text": False, "input": input_bytes or b""}
+                if binary_input
+                else {"text": True, "encoding": "utf-8", "errors": "replace", "input": input_text}
+            ),
             timeout=timeout,
             env=full_env,
-            input=input_text,
             shell=False,
         )
     except FileNotFoundError as exc:
@@ -137,7 +145,12 @@ def run(
             args=argv,
             stderr=clean(_drain_after_kill(process, exc)),
         ) from exc
-    return Result(argv=argv, returncode=proc.returncode, stdout=proc.stdout or "", stderr=proc.stderr or "")
+    if binary_input:
+        stdout = (proc.stdout or b"").decode("utf-8", "replace")
+        stderr = (proc.stderr or b"").decode("utf-8", "replace")
+    else:
+        stdout, stderr = proc.stdout or "", proc.stderr or ""
+    return Result(argv=argv, returncode=proc.returncode, stdout=stdout, stderr=stderr)
 
 
 def _drain_after_kill(process: subprocess.Popen, exc: subprocess.TimeoutExpired) -> str:
@@ -149,9 +162,12 @@ def _drain_after_kill(process: subprocess.Popen, exc: subprocess.TimeoutExpired)
         return clean(exc.stderr)
 
 
-def git(cwd: str | Path, *args: str, timeout: float = 120, input_text: str | None = None, check: bool = False) -> Result:
+def git(
+    cwd: str | Path, *args: str, timeout: float = 120,
+    input_text: str | None = None, input_bytes: bytes | None = None, check: bool = False,
+) -> Result:
     argv = [git_binary(), *args]
-    result = run(argv, cwd=cwd, timeout=timeout, input_text=input_text)
+    result = run(argv, cwd=cwd, timeout=timeout, input_text=input_text, input_bytes=input_bytes)
     if check and not result.ok:
         raise GitError(
             f"git {' '.join(args[:3])} 失败（exit {result.returncode}）",

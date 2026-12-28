@@ -551,8 +551,8 @@ class TaskStore:
         with tempfile.TemporaryDirectory(prefix="handoff-index-") as temp:
             env = {"GIT_INDEX_FILE": str(Path(temp, "index"))}
 
-            def index_git(*args: str, input_text: str | None = None) -> str:
-                result = run([git_binary(), *args], cwd=self.root, env=env, input_text=input_text)
+            def index_git(*args: str, input_bytes: bytes | None = None) -> str:
+                result = run([git_binary(), *args], cwd=self.root, env=env, input_bytes=input_bytes)
                 if not result.ok:
                     raise GitError(
                         f"git {args[0]} 失败", stderr=clean(result.stderr), returncode=result.returncode,
@@ -565,10 +565,40 @@ class TaskStore:
                 if body is None:
                     index_entries.append(f"0 {'0' * len(base)}\t{path}\0")
                 else:
-                    blob = index_git("hash-object", "-w", "--stdin", input_text=body)
+                    # Plumbing hashes stdin as-is: do not let Windows turn LF into CRLF.
+                    blob = index_git("hash-object", "-w", "--stdin", input_bytes=body.encode("utf-8"))
                     index_entries.append(f"100644 {blob}\t{path}\0")
-            index_git("update-index", "-z", "--index-info", input_text="".join(index_entries))
-            return index_git("commit-tree", index_git("write-tree"), "-p", base, "-m", message)
+            index_git("update-index", "-z", "--index-info", input_bytes="".join(index_entries).encode("utf-8"))
+            tree = index_git("write-tree")
+            self._assert_publish_lf(base, tree)
+            return index_git("commit-tree", tree, "-p", base, "-m", message)
+
+    def _assert_publish_lf(self, base: str, target: str) -> None:
+        """Refuse any candidate/pending commit that adds or changes text with CRLF."""
+        changed = git(
+            self.root, "diff-tree", "--no-commit-id", "-r", "--numstat", "-z", "--no-renames",
+            "--diff-filter=AMT", base, target,
+        )
+        if not changed.ok:
+            raise GitError("无法校验交接仓发布内容", stderr=clean(changed.stderr), returncode=changed.returncode)
+        for record in changed.stdout.split("\0"):
+            if not record:
+                continue
+            fields = record.split("\t", 2)
+            if len(fields) != 3:
+                raise GitError("无法解析交接仓发布内容校验结果")
+            added, deleted, path = fields
+            # Git reports "-" for binary blobs. Binary attachments remain
+            # allowed; only new/changed text must use LF on every publisher.
+            if added == "-" or deleted == "-":
+                continue
+            blob = git(self.root, "cat-file", "blob", f"{target}:{path}", input_bytes=b"")
+            if not blob.ok:
+                raise GitError(
+                    "无法读取待发布的交接仓文本", stderr=clean(blob.stderr), returncode=blob.returncode,
+                )
+            if "\r\n" in blob.stdout:
+                raise GitError(f"拒绝发布含 CRLF 的文本文件，请使用 LF: {path}")
 
     def _tree_head(self) -> str:
         remote = self.config.store.remote
@@ -773,7 +803,9 @@ class TaskStore:
         commit = git(self.root, "commit", "-m", message, *commit_args)
         if not commit.ok:
             raise GitError("git commit 失败", stderr=clean(commit.stderr))
-        return git_out(self.root, "rev-parse", "HEAD")
+        sha = git_out(self.root, "rev-parse", "HEAD")
+        self._assert_publish_lf(git_out(self.root, "rev-parse", "HEAD^"), sha)
+        return sha
 
     def _push(self, *, creating: tuple[str, str] | None = None) -> None:
         """把本地提交推上远端主分支。
@@ -789,6 +821,18 @@ class TaskStore:
         remote = self.config.store.remote
         last: Result | None = None
         for attempt in range(1, self.max_retries + 1):
+            # Old writers may have left CRLF commits locally before this guard
+            # was deployed. Recheck after every rebase, before every push.
+            target = f"{remote}/{self.branch}"
+            pending = git(self.root, "rev-list", "--reverse", "--parents", f"{target}..HEAD")
+            if not pending.ok:
+                raise GitError(
+                    "无法校验待推送的交接仓提交", stderr=clean(pending.stderr), returncode=pending.returncode,
+                )
+            for line in pending.stdout.splitlines():
+                commit, *parents = line.split()
+                if parents:
+                    self._assert_publish_lf(parents[0], commit)
             res = git(self.root, "push", remote, f"HEAD:{self.branch}", timeout=120)
             if res.ok:
                 return
@@ -818,7 +862,7 @@ class TaskStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=False)
                 fh.write("\n")
                 fh.flush()
