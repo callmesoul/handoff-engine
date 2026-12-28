@@ -841,7 +841,7 @@ class StudioService(PanelService):
                     f"模型 {target_model!r} 没有可用的 provider，无法派单；"
                     "请先在面板里重新选择模型"
                 )
-        return DshAgentRunner(
+        runner = DshAgentRunner(
             bridge_url=self._require_route(),
             token=studio_token(),
             # 这一单 Agent 的时间预算：12 小时（见 _run_timeout_seconds），

@@ -749,6 +749,14 @@ def test_the_runner_is_built_with_the_fallback_chain(service, monkeypatch):
     ]
 
 
+def test_dsh_task_runner_has_a_question_bridge_to_the_shared_store(service):
+    runner = service._build_runner("dsh")
+
+    assert isinstance(runner.question_bridge, studio.AgentQuestionBridge)
+    assert runner.question_bridge.questions.store is service._store()
+    assert runner.question_bridge.emit == runner._emit
+
+
 def test_the_runner_gets_a_twelve_hour_budget_not_the_codex_one(service, monkeypatch):
     """这一单 Agent 的预算必须是 12 小时，不能沿用 codex 的 1 小时。
 
