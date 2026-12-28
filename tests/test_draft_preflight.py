@@ -81,3 +81,43 @@ def test_other_target_repo_is_not_affected():
     draft = _draft(scenarios={"small-payable": {"expected": True}}, require=True)
     draft["target"] = {"repo": "other/service"}
     assert preflight(draft) == []
+
+
+def test_bare_api_path_is_rejected():
+    draft = _draft(scenarios={}, require=False)
+    draft["requirement"] = "新增 POST /v1/spotReview/detail 接口"
+    errors = preflight(draft)
+    assert errors
+    assert "/api/v1/spotReview/detail" in errors[0]
+
+
+def test_api_prefixed_path_is_allowed():
+    draft = _draft(scenarios={}, require=False)
+    draft["requirement"] = "新增 POST /api/v1/spotReview/detail 接口"
+    draft["acceptance"]["checks"] = [{
+        "id": "contract",
+        "type": "openapi",
+        "url": "{base_url}/api/v1/spotReview/detail",
+        "expect_jsonpath": [{"path": "$.paths['/api/v1/spotReview/detail']"}],
+    }]
+    assert preflight(draft) == []
+
+
+def test_bare_api_path_in_acceptance_is_rejected():
+    draft = _draft(scenarios={}, require=False, checks=[{
+        "id": "contract",
+        "type": "openapi",
+        "expect_jsonpath": [{"path": "$.paths['/v1/spotReview/detail']"}],
+    }])
+    errors = preflight(draft)
+    assert errors
+    assert "/api/v1/spotReview/detail" in errors[0]
+
+
+def test_replacement_old_may_quote_bare_path():
+    draft = _draft(scenarios={}, require=False)
+    draft["requirement_replacements"] = [{
+        "old": "POST /v1/spotReview/detail",
+        "new": "POST /api/v1/spotReview/detail",
+    }]
+    assert preflight(draft) == []

@@ -350,7 +350,7 @@ def cmd_create(args, config: Config) -> dict:
     preflight_errors = draft_preflight.preflight(draft)
     if preflight_errors:
         raise SchemaError(
-            "发单预检未通过：可脚本化场景被误配为人工证据门禁（详见 errors）",
+            "发单预检未通过（详见 errors）",
             errors=preflight_errors,
         )
     contract_bytes = _repo_file_bytes(contract_src) if contract_src is not None else None

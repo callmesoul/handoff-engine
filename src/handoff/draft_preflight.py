@@ -1,4 +1,4 @@
-"""发单预检：拦住「可脚本化场景被写成人工证据门禁」的误配。
+"""发单预检：拦住「可脚本化场景被写成人工证据门禁」的误配，以及非 /api 接口路径。
 
 背景：dev-evidence-* 脚本已覆盖一批场景（见交接仓 config/checks.yaml 的映射
 注释）。把这类场景写成 require_business_evidence + evidence_scenarios，会让
@@ -11,8 +11,13 @@ boundary）不是脚本 check 名，不能仅凭名字断言已被脚本覆盖�
 需要此类场景时，应让脚本输出同名 check，或在草稿里直接写脚本真实的 check 名。
 """
 
+import re
+
 #: 这些脚本只属于该目标仓库；其它仓库的同名场景不适用。
 REPO = "lunaXtech/dropspot-api"
+
+#: 裸版本接口路径（不含 /api 前缀），例如 /v1/spotReview/detail。
+BARE_API_PATH = re.compile(r"(?<![\w/])/v\d+(?:\.\d+)?/[A-Za-z0-9_.\-{}$%]+(?:/[A-Za-z0-9_.\-{}$%]+)*")
 
 # 场景 ID（= 脚本 check 名）→ 已登记的 repo_script 名称。
 # 必须与交接仓 config/checks.yaml 的覆盖注释保持一致。
@@ -61,6 +66,34 @@ def _already_blocking(checks: list, script: str) -> bool:
     return False
 
 
+def _api_path_errors(draft: dict) -> list[str]:
+    """dropspot-api 契约路径必须 /api 开头；拒绝在草稿中要求新增裸 /v1/... 接口。"""
+    errors: list[str] = []
+
+    def scan(value, field: str) -> None:
+        if isinstance(value, str):
+            for hit in dict.fromkeys(BARE_API_PATH.findall(value)):
+                errors.append(
+                    f"{field} 含非 /api 开头的接口路径 {hit!r}："
+                    f"请改为 /api{hit}；禁止发单要求后端新增裸 /v1/... 接口。"
+                )
+        elif isinstance(value, list):
+            for i, item in enumerate(value):
+                scan(item, f"{field}[{i}]")
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                if k == "old":
+                    continue  # requirement_replacements.old 引用待修正的历史错误路径
+                scan(v, f"{field}.{k}")
+
+    scan(draft.get("requirement"), "requirement")
+    scan(draft.get("acceptance"), "acceptance")
+    for i, item in enumerate(draft.get("requirement_replacements") or []):
+        if isinstance(item, dict) and "new" in item:
+            scan(item["new"], f"requirement_replacements[{i}].new")
+    return errors
+
+
 def preflight(draft: dict) -> list[str]:
     """返回草稿里的误配列表；空列表表示通过。"""
     errors: list[str] = []
@@ -71,6 +104,8 @@ def preflight(draft: dict) -> list[str]:
     target_repo = ((draft.get("target") or {}).get("repo") or "").strip()
     if target_repo and target_repo != REPO:
         return errors
+
+    errors.extend(_api_path_errors(draft))
 
     acceptance = draft.get("acceptance") or {}
     checks = acceptance.get("checks") or []
