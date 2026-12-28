@@ -649,6 +649,20 @@ def test_prompt_contains_scope_and_untrusted_warning(tmp_path):
     assert "openapi: 3.0.0" in prompt
 
 
+def test_prompt_template_shows_report_body_not_null_when_evidence_required(tmp_path):
+    """模板示范 null 会被模型照抄成 report: null。
+
+    真实事故 ho-20261228-WCVHAF5J：任务要求业务证据，输出模板里却写死
+    ``"report": null``，执行器照抄，gate 以「缺少有效的本轮共享验收报告」
+    作废整轮已完成的成果。必须交报告时模板必须示范正文占位。
+    """
+    work, _config, _store, task = build(tmp_path)
+    task["require_business_evidence"] = True
+    prompt = build_prompt(task, "/tmp/wt")
+    assert '"report": null' not in prompt
+    assert "共享验收报告正文" in prompt
+
+
 def test_prompt_does_not_forbid_writing_dot_git_wholesale(tmp_path):
     """第 3 条不能再写「不要修改 .git 目录」。
 

@@ -285,6 +285,12 @@ def build_prompt(task: dict, worktree: str | Path, contract_text: str | None = N
         f"本任务必须提供共享报告，要求：{report_requirement}"
         if report_requirement else "若需求包含调查结论、复盘或验收报告，也要提供共享报告；否则填 null。"
     )
+    # 模板里的 report 占位符必须跟随要求：必须交报告时示范正文占位，
+    # 不能示范 null——模型会照抄模板，把 report 原样填成 null，
+    # 然后 gate 以「缺少有效的本轮共享验收报告」作废整轮成果（ho-20261228-WCVHAF5J）。
+    report_placeholder = (
+        '"<按上方要求写好的共享验收报告正文>"' if report_requirement else "null"
+    )
 
     contract_block = f"\n## 接口契约（原文，只读）\n\n```\n{contract_text}\n```\n" if contract_text else ""
 
@@ -334,7 +340,7 @@ ID: {task['id']}
 
 # 输出
 最后一条消息必须是符合给定 JSON Schema 的对象：
-{{"status": "completed|blocked|failed", "summary": "...", "changed_paths": [...], "tests": [{{"name": "...", "status": "passed|failed|skipped", "output": "..."}}], "migration_required": false, "risks": [...], "notes": "...", "commit_message": "...", "report": null}}
+{{"status": "completed|blocked|failed", "summary": "...", "changed_paths": [...], "tests": [{{"name": "...", "status": "passed|failed|skipped", "output": "..."}}], "migration_required": false, "risks": [...], "notes": "...", "commit_message": "...", "report": {report_placeholder}}}
 本节输出契约为任务级硬性要求，必须原样保留在上下文里直到发出最终消息：即使中途整理上下文
 （压缩/折叠历史），也不得折叠、改写或遗忘本节；最终消息必须逐字段符合上面的形状，不得自创字段。
 commit_message 写一段简洁的提交信息（中文，说明本次改动做了什么、为什么），它会被直接用作 git commit 的提交信息。
