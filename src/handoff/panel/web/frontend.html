@@ -296,6 +296,12 @@
       <div class="form-row">
         <label for="task-requirement">需求正文</label>
         <textarea id="task-requirement" rows="6" placeholder="要做什么、验收标准、不要碰什么…"></textarea>
+        <details id="task-split-options">
+          <summary>大任务不可拆？仅原子任务可豁免</summary>
+          <label for="task-split-reason">不可拆的具体理由（请勿填写敏感信息）</label>
+          <textarea id="task-split-reason" rows="2" maxlength="500"></textarea>
+          <label><input id="task-split-confirm" type="checkbox"> 我确认此任务不可拆，仍以一张单创建</label>
+        </details>
       </div>
       <div class="form-row">
         <label for="task-report">共享报告要求（可留空使用默认要求）</label>
@@ -586,7 +592,11 @@ async function api(path, body) {
   };
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({error: `HTTP ${response.status}`}));
-  if (!response.ok) throw new Error(data.error || data.message || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const message = data.error || data.message || `HTTP ${response.status}`;
+    const errors = path === "/api/tasks" && Array.isArray(data.errors) ? data.errors : [];
+    throw new Error([message, ...errors].join("："));
+  }
   return data;
 }
 
@@ -1826,6 +1836,9 @@ function openNewTask() {
   ).join("");
   byId("task-title-input").value = "";
   byId("task-requirement").value = "";
+  byId("task-split-options").open = false;
+  byId("task-split-reason").value = "";
+  byId("task-split-confirm").checked = false;
   byId("task-report").value = "";
   byId("task-out-of-scope").value = "";
   byId("task-source-sha").value = "";
@@ -1889,6 +1902,10 @@ async function submitNewTask() {
   };
   const report = byId("task-report").value.trim();
   if (report) body.report = report;
+  if (byId("task-split-confirm").checked) {
+    body.confirm_split_exception = true;
+    body.split_exception = byId("task-split-reason").value.trim();
+  }
   if (!body.title) { toast("请填写标题", true); return; }
   if (!body.requirement) { toast("请填写需求正文", true); return; }
   if (!body.scope_profile) { toast("目标仓库尚未配置 scope，不能创建任务", true); return; }

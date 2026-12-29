@@ -37,6 +37,7 @@ from .errors import (
 from .gitcmd import git, git_binary, git_out, push_rejected, run
 from .scope import resolve_scope
 from .sanitize import clean, redact_obj
+from .secrets import redact_task_secrets
 from .timeutil import iso, now, parse
 
 logger = logging.getLogger(__name__)
@@ -1042,6 +1043,7 @@ class TaskStore:
         before_write: Callable[[dict], Callable[[], None] | None] | None = None,
         regenerate_id: Callable[[], str] | None = None,
         prepare: Callable[[dict, ExitStack], list[Path]] | None = None,
+        split_exception: str | None = None,
     ) -> dict:
         """创建任务。prepare 可按候选 ID 准备附件，并登记失败时的清理动作。"""
         actor = actor or self.actor
@@ -1065,6 +1067,11 @@ class TaskStore:
                     materials = prepare(prepared, undo) if prepare else []
                     self._validate(prepared)
                     self._validate_create_materials(prepared, materials)
+                    reason = None
+                    if split_exception:
+                        reason = clean(redact_task_secrets(
+                            split_exception, self.config, prepared, include_agent_secrets=True,
+                        ), 500)
                     event = self._build_event(
                         prepared,
                         event_type="task.created",
@@ -1072,7 +1079,7 @@ class TaskStore:
                         summary=summary or f"创建任务：{prepared['title']}",
                         from_status=None,
                         to_status=prepared["status"],
-                        metadata={"target_repo": prepared["target"]["repo"]},
+                        metadata={"target_repo": prepared["target"]["repo"], "split_exception": reason},
                     )
                     if before_write is not None:
                         cleanup = before_write(prepared)

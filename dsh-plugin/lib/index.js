@@ -3,7 +3,10 @@
  *
  * DSH 没有 `codex queue --thread` 那样的 CLI，回推只能走宿主进程内的
  * `sessionController.prompt()`：它是唯一会做 requestId 幂等、按需 resume
- * 会话、并把消息当作 owner 用户消息入队的入口。
+ * 会话、并把消息当作 owner 用户消息入队的入口。由子代理路由托管的会话
+ * （`origin === "subagent"`）不在普通入口的管辖范围，`sessionController`
+ * 会以 `session/agent-busy` 拒绝；这类会话改走宿主 `subagents` 服务的
+ * `prompt()` / `selectModelByUser()`。
  *
  * 因此本插件在本地 DSH webserver 上注册两个精确路由，由 handoff 前端监听器
  * （`handoffctl frontend-listener`）用 HTTP POST 投递；插件校验令牌与来源后
@@ -206,10 +209,100 @@ function statusOfRemoteError(code) {
   if (
     code === "gateway/bad-request" ||
     code === "session/invalid-time-zone" ||
-    code === "session/model-unavailable"
+    code === "session/model-unavailable" ||
+    code === "subagent/invalid-time-zone" ||
+    code === "subagent/attachment-invalid" ||
+    code === "subagent/model-unavailable" ||
+    code === "subagent/model-selection-unavailable"
   ) return 400;
-  if (code === "session/agent-busy") return 409;
+  if (code === "subagent/unauthorized") return 403;
+  if (
+    code === "session/agent-busy" ||
+    code === "subagent/not-resumable" ||
+    code === "subagent/model-selection-unconfirmed"
+  ) return 409;
+  if (code === "subagent/delivery-unavailable" || code === "gateway/cancelled") return 503;
   return 500;
+}
+
+/**
+ * DSH refuses ordinary `sessionController` calls for sessions owned by the
+ * subagent routing with this exact reason. Recognising it is how the bridge
+ * knows to switch to the `subagents` delivery API.
+ */
+const SUBAGENT_OWNERSHIP_REASON = "use subagent delivery for this child session";
+
+/** Whether `error` is DSH's refusal to treat a subagent-owned session as ordinary. */
+function isSubagentOwnershipError(error) {
+  return error?.code === "session/agent-busy" && error?.details?.reason === SUBAGENT_OWNERSHIP_REASON;
+}
+
+/**
+ * Optional host service for subagent-owned sessions. Absent on hosts without
+ * the subagent plugin, in which case the ownership error is reported as-is.
+ */
+function subagentsOf(ctx) {
+  const service = typeof ctx.get === "function" ? ctx.get("subagents") : undefined;
+  return typeof service?.prompt === "function" ? service : undefined;
+}
+
+/**
+ * Deliver one validated prompt envelope to its session.
+ *
+ * Ordinary sessions take the original `sessionController` path unchanged.
+ * When DSH answers that the session belongs to subagent routing, the same
+ * prompt (and optional model selection) is replayed through the `subagents`
+ * service, which is the only API allowed to resume and wake such children.
+ *
+ * @param ctx - plugin context.
+ * @param envelope - normalized prompt envelope.
+ * @param signal - abort signal bounded by `promptTimeoutMs`.
+ */
+async function deliverPrompt(ctx, envelope, signal) {
+  let ownershipError;
+  try {
+    if (envelope.provider !== undefined) {
+      await ctx.sessionController.selectModel({
+        sessionId: envelope.sessionId,
+        provider: envelope.provider,
+        model: envelope.model,
+      });
+    }
+    await ctx.sessionController.prompt(
+      {
+        requestId: envelope.requestId,
+        sessionId: envelope.sessionId,
+        mode: envelope.mode,
+        content: [{ type: "text", text: envelope.text }],
+      },
+      signal,
+    );
+    return;
+  } catch (error) {
+    if (!isSubagentOwnershipError(error)) throw error;
+    ownershipError = error;
+  }
+  const subagents = subagentsOf(ctx);
+  if (subagents === undefined) throw ownershipError;
+  if (envelope.provider !== undefined) {
+    await subagents.selectModelByUser(
+      {
+        childSessionId: envelope.sessionId,
+        provider: envelope.provider,
+        model: envelope.model,
+      },
+      signal,
+    );
+  }
+  await subagents.prompt(
+    {
+      requestId: envelope.requestId,
+      childSessionId: envelope.sessionId,
+      delivery: envelope.mode,
+      content: [{ type: "text", text: envelope.text }],
+    },
+    signal,
+  );
 }
 
 /**
@@ -402,22 +495,7 @@ function apply(ctx, config) {
         sendJSON(res, 200, await startSession(envelope, controller.signal));
         return;
       }
-      if (envelope.provider !== undefined) {
-        await ctx.sessionController.selectModel({
-          sessionId: envelope.sessionId,
-          provider: envelope.provider,
-          model: envelope.model,
-        });
-      }
-      await ctx.sessionController.prompt(
-        {
-          requestId: envelope.requestId,
-          sessionId: envelope.sessionId,
-          mode: envelope.mode,
-          content: [{ type: "text", text: envelope.text }],
-        },
-        controller.signal,
-      );
+      await deliverPrompt(ctx, envelope, controller.signal);
       sendJSON(res, 200, { accepted: true, sessionId: envelope.sessionId, requestId: envelope.requestId });
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "gateway/internal";

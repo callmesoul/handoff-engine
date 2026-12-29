@@ -111,6 +111,103 @@ def test_new_frontend_handoff_persists_report_requirement(report_env, tmp_path, 
     assert current.get("require_business_evidence", False) is (mode != "default")
 
 
+def _cli_create(env, tmp_path, capsys, draft, *flags, thread="synthetic-create-session"):
+    path = tmp_path / "draft.json"
+    path.write_text(json.dumps(draft), encoding="utf-8")
+    code = cli.main([
+        "create", "--root", str(env.work), "--json", "--from-file", str(path),
+        "--source-path", str(env.frontend), "--source-thread", thread, "--no-push", *flags,
+    ])
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("creator", ["cli", "panel"])
+def test_new_task_large_guard_and_redacted_event(report_env, tmp_path, capsys, monkeypatch, creator):
+    env = report_env
+    start = git(env.work, "rev-parse", "HEAD")
+    reason = "A single database transaction must migrate both tables atomically."
+    secret = "synthetic-opaque-openapi-value"
+    monkeypatch.setenv("OPENAPI_API_KEY", secret)
+    reason_with_secret = f"{reason} Reference {secret}; token=synthetic-token-value"
+    draft = _task(env)
+    draft["requirement"] = "x" * 12000
+    # A field inside an agent-written draft doesn't substitute for the CLI flag.
+    draft["confirm_split_exception"] = True
+    panel = PanelService(env.work, env.config, role="frontend") if creator == "panel" else None
+
+    def create(split_reason, confirmed):
+        if panel is None:
+            draft["split_exception"] = split_reason
+            flags = ["--confirm-split-exception"] if confirmed is True else []
+            return _cli_create(env, tmp_path, capsys, draft, *flags)
+        try:
+            return 0, panel.create_task({
+                "repo": "org/api", "title": "Migration", "requirement": draft["requirement"],
+                "split_exception": split_reason, "confirm_split_exception": confirmed,
+            })
+        except SchemaError as exc:
+            return exc.exit_code, exc.as_dict()
+
+    try:
+        for split_reason, confirmed in [(None, False), ("ok", True), (reason, False), (reason, "true")]:
+            code, result = create(split_reason, confirmed)
+            assert code == SchemaError.exit_code, result
+            assert any("疑似大任务" in error for error in result["errors"])
+        assert git(env.work, "rev-parse", "HEAD") == start
+
+        code, created = create(reason_with_secret, True)
+        assert code == 0, created
+        task_id = created["id"]
+        assert "split_exception" not in env.store.get(task_id)
+        event_path, = env.store.event_dir(task_id).glob("*.json")
+        event = json.loads(event_path.read_text(encoding="utf-8"))
+        assert event["type"] == "task.created"
+        assert reason in event["metadata"]["split_exception"]
+        assert secret not in event["metadata"]["split_exception"]
+        assert "synthetic-token-value" not in event["metadata"]["split_exception"]
+    finally:
+        if panel:
+            panel.shutdown()
+
+
+def test_cli_requires_a_new_session_or_explicit_override(report_env, tmp_path, capsys):
+    env = report_env
+    first = _task(env)
+    second = _task(env)
+    code, result = _cli_create(env, tmp_path, capsys, first)
+    assert code == 0, result
+    start = git(env.work, "rev-parse", "HEAD")
+
+    code, result = _cli_create(env, tmp_path, capsys, second)
+    assert code == ConflictError.exit_code, result
+    assert result["task_id"] == first["id"]
+    assert "当前项目下新建会话" in result["message"]
+    assert git(env.work, "rev-parse", "HEAD") == start
+
+    code, result = _cli_create(env, tmp_path, capsys, second, "--allow-shared-session")
+    assert code == 0, result
+    assert result["id"] == second["id"]
+    code, result = _cli_create(env, tmp_path, capsys, _task(env), thread="new-same-project-session")
+    assert code == 0, result
+
+
+def test_cli_can_retry_in_same_session_after_secret_preflight_failure(report_env, tmp_path, capsys, monkeypatch):
+    env = report_env
+
+    def fail_preflight(*args, **kwargs):
+        raise SchemaError("synthetic preflight failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.notification, "preflight_secrets", fail_preflight)
+        code, result = _cli_create(env, tmp_path, capsys, _task(env))
+        assert code == SchemaError.exit_code, result
+        assert result["message"] == "synthetic preflight failure"
+
+    # A different task ID must not find a stale binding from the failed create.
+    code, result = _cli_create(env, tmp_path, capsys, _task(env))
+    assert code == 0, result
+
+
 @pytest.mark.parametrize("status", ["delivered", "verifying"])
 def test_report_requirement_gates_delivery_but_legacy_snapshot_is_compatible(report_env, status):
     task = _task(report_env)

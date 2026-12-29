@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-from .. import acceptance_report, frontend_session, ids, notification, secrets as secret_files
+from .. import acceptance_report, draft_preflight, frontend_session, ids, notification, secrets as secret_files
 from ..codex_runner import (
     CODEX_SANDBOX_MODES,
     CodexRunner,
@@ -2230,11 +2230,16 @@ class PanelService:
         }
         if "require_business_evidence" in payload:
             task["require_business_evidence"] = payload["require_business_evidence"]
+        split_exception = draft_preflight.validate_create(
+            {**task, "split_exception": payload.get("split_exception")},
+            split_exception_confirmed=payload.get("confirm_split_exception") is True,
+        )
         return self._shared_store.create(
             task,
             summary=f"面板创建任务：{title[:60]}",
             actor=self.PANEL_ACTOR,
             regenerate_id=self._shared_store.new_task_id,
+            split_exception=split_exception,
         )
 
     def _reclaim_stale_leases(self) -> None:

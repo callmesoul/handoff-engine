@@ -96,7 +96,7 @@ python "$HANDOFF_ROOT/config/preflight_draft.py" /tmp/handoff-draft.json
 2. 有依赖的后续单先保留为拆分计划，不调用 `create`。待前置任务完成后，用 `$CTL show <id> --json` 及交付报告核实状态和产出，确认调查结论、接口契约或已验收的基础能力等实际前提已满足，再补齐后续单的草稿并走 preflight + create。前置任务未完成、失败或产出尚未确认时，不发依赖它的任务；不能用需求正文里的「等待前置单」代替发单条件。
 3. 每张实际发出的单必须自包含：需求、契约、数据/授权安排和门禁写全，不写「等另一张单完成后再补」；同一断言不重复写进多张单，也不把同一功能的实现与验收割裂。拆完每张单都应能单独走完 `deliver` 到 `verified` / `frontend_accepted`。
 4. 先简要告知用户拆分方案，再按下面的会话规则发出当前已满足条件的任务；用户已明确要求直接发时不必等待二次确认，但仍须遵守前置依赖与会话规则。每张实际发出的单均走完整 preflight + create，最后分别回报已创建的任务 ID、待前置完成的计划和待新会话发出的任务，不把计划说成已创建。
-5. 确实拆不开（如原子性迁移或强耦合事务）时保留一张单，并在回报中说明不可拆的理由。
+5. 预检会拦下明显的大任务：`acceptance.evidence_scenarios` 达到 8 个、requirement 达到 12000 字、或达到 8000 字且至少有 8 个 `## ` 章节。命中时先判断能否拆分，不得删验收场景来绕过。确属不可拆的原子任务时，先让用户明确确认保留一张单，在草稿顶层用 `split_exception` 写明具体理由（至少 12 个文字或数字、最多 500 字符，不含敏感信息），然后在 `create` 加 `--confirm-split-exception`。草稿预检通过不代表已确认建单；理由脱敏后记在 `task.created` 事件，不写进任务正文。
 
 ### 一会话一任务
 
@@ -104,7 +104,7 @@ python "$HANDOFF_ROOT/config/preflight_draft.py" /tmp/handoff-draft.json
 
 1. 本会话发第 1 张单后，后续任务（包括大任务拆出的第 2..N 张）默认都要**先在当前项目下新建会话**，再在新会话里执行该任务的 `$CTL create`。新会话沿用当前项目的工作目录/工作区、同一个前端仓库（`--source-path`）和同一套 `HANDOFF_ROOT` / `$CTL` 解析方式，不切到别的项目；在新会话执行 `create` 时自动登记它自己的会话 id，完成通知才会回到对应会话。
 2. 新建会话的做法：把该任务的完整草稿路径、需求摘要、发单命令（含 `--source-path`、必要的 `--contract` / `--attachment`）、验收要点与已核实的前置结果整理成独立的 UTF-8 发单说明文件，要求新会话只处理这一张单、按本 skill 走 preflight + create。**DSH 中优先调用下方 `start-session` 自动交接**；Codex 仍需宿主支持同项目新开 thread，不用 DSH 接口冒充 Codex 会话。无此能力或调用失败时先停下，不得静默在旧会话续发；只有确定尚未交接时才提供人工「新建会话 + 发单说明」。超时等结果不明的情况按下方重试规则核实，不能直接另建会话人工执行。
-3. 唯一的同会话续发例外是**用户明确要求留在当前会话发新任务**。环境无法新建会话本身不构成例外，用户要求「直接发」也不等于同意在原会话续发。确实在原会话创建第 2 张不同任务后，须提醒「本会话已关联多张任务，后续完成通知会回到同一会话」；以后新任务仍默认使用新会话。
+3. `create` 默认拒绝同会话续发。只有**用户明确要求留在当前会话发新任务**，才加 `--allow-shared-session`。环境无法新建会话或用户要求「直接发」都不算授权。确实在原会话创建第 2 张不同任务后，须提醒「本会话已关联多张任务，后续完成通知会回到同一会话」；以后新任务仍默认使用新会话。
 4. 对**同一张任务**做 `amend` / `reverify` / 补证不属于发起新任务，继续在原会话处理即可，不触发新会话要求，也不因此报告多任务关联。
 5. 不要用 `--no-session-register`、伪造 `--source-thread` 或未经用户明确要求在同一会话续发新任务来规避上述规则。
 
@@ -233,6 +233,21 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 - 想把一句话推回某个还在运行的 Codex 会话：`$CTL notify --thread <id> --message "..."`（需要同一台机器的 app-server）。`notify` 只支持 Codex；DSH 会话的回推走 `dsh-handoff-bridge` 插件，由 `frontend-listener` 自动完成，没有手敲命令。桥接地址由插件自己公布到 `$DSH_HOME/handoff-bridge.json`，**不要手写 `notifications.dsh_bridge_url`**——DSH 端口每次重启都变，写死会失效。回推不工作时先跑 `$CTL doctor --role frontend`，看 `dsh:bridge` / `dsh:bridge-token` / `dsh:bridge-live` 三条。
 
 验收标准本身写错时，可对 `deployed` 或 `failed` 且 `failure.stage=verification` 的任务使用 `amend`。修订文件必须给出完整 `acceptance`，requirement 文案变化用精确的 `requirement_replacements`，附带契约变化用 `--contract`；它不能补开顶层 `require_business_evidence` 或新增/修改共享报告要求。随后调用 `reverify`，它保留 merge SHA 和 attempt，不会重新运行实现。
+
+## 与原后端会话互相提问
+
+前后端可以在各自原会话中直接澄清，不靠人工来回转述：
+
+- **后端 → 前端**：后端 Agent 可通过原生 `ask_user_question` 把问题回推到本会话（120 秒 Agent 优先期内优先由本会话作答）。收到后先按最新任务事实回答；无法可靠回答时用 `$CTL agent-question <id> <question-id> --human` 转面板人工回答，不要臆造数据或替人授权。用 `$CTL agent-question <id> <question-id>` 查看后端待答问题。
+- **前端 → 后端**：需求、字段、验收口径或证据归属需要后端澄清时，在原前端会话写 UTF-8 问题文件并发送只读追问：
+
+  ```bash
+  echo '问题正文' > /tmp/handoff-question.txt
+  $CTL conversation <id> --request-id <唯一ID> --from-file /tmp/handoff-question.txt --json
+  ```
+
+  `--request-id` 对每条问题唯一，重试必须复用；默认 `--kind question` 为只读追问，后端仅基于已有上下文答复，不调用工具或改代码。`--kind change` 需要 `panel.conversation_changes: true` 且由后端人工审批，不会自动合并或部署。
+- 后端会话进入 `verified` / `failed` 后，完成通知仍回到创建本任务的原会话；提问不改变会话绑定和验收状态。若原会话未恢复，先按上文核对 `$CTL show <id> --json` 与 `$CTL doctor --role frontend`，不要伪造会话 ID。
 
 ## 不要
 
