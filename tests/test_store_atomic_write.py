@@ -54,3 +54,36 @@ def test_replace_retry_gives_up_and_raises(monkeypatch, tmp_path: Path):
     store = object.__new__(TaskStore)
     with pytest.raises(PermissionError):
         store._replace_with_retry(str(src), dst, attempts=3, base_delay=0.001)
+
+def test_release_lease_is_idempotent_for_open_with_stale_claim(tmp_path):
+    """open 状态下清残留租约不能被"状态没有变化"挡住（Z1J1277Z attempt 5 教训）。"""
+    from handoff.store import TaskStore
+
+    store = object.__new__(TaskStore)
+    current = {"id": "t1", "status": "open", "revision": 7, "claim": None}
+    store.get = lambda task_id, sync=True: dict(current)
+
+    # 场景一：open 且无租约 → 幂等返回，绝不触发写
+    def no_write(task_id, apply, **kw):
+        raise AssertionError("无租约可释放时不应写盘")
+
+    store._write = no_write
+    out = store.release_lease("t1", actor="lead", reason="x", sync=False)
+    assert out["status"] == "open"
+
+    # 场景二：open 但挂着未过期残留租约 → 走写盘清 claim（open→open 合法）
+    current["claim"] = {"worker_id": "handoff-panel",
+                        "claimed_at": "2026-12-29T00:07:04Z",
+                        "lease_expires_at": "2999-01-01T00:00:00Z",
+                        "heartbeat_at": "2026-12-29T00:52:02Z"}
+    written = {}
+
+    def fake_write(task_id, apply, **kw):
+        apply(current)
+        written.update(current)
+        return dict(current)
+
+    store._write = fake_write
+    out2 = store.release_lease("t1", actor="lead", reason="x", sync=False)
+    assert out2["claim"] is None and out2["status"] == "open"
+    assert written["claim"] is None

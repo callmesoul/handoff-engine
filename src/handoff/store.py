@@ -1435,6 +1435,12 @@ class TaskStore:
         def apply(task: dict) -> None:
             state.assert_transition(task["status"], to_status, task_id)
             task["status"] = to_status
+            if to_status == "open" and task.get("claim"):
+                # 重新入队（failed→open 等）必须清掉上一轮残留的租约。
+                # worker 失败只写 failed、claim 留着（租约可能被心跳续到一小时后）；
+                # 不清的话任务虽是 open，claim() 却按"租约未过期"拒绝认领，
+                # 任务假性可领、实际永远跑不起来（ho-20261228-Z1J1277Z attempt 5）。
+                task["claim"] = None
             if mutate:
                 mutate(task)
 
@@ -1802,9 +1808,18 @@ class TaskStore:
         sync: bool = True,
     ) -> dict:
         task = self.get(task_id, sync=sync)
+        # 幂等：任务已是 open 且没有租约，就没有任何可释放的东西。
+        # 之前这里对 open→open 直接 assert_transition 报"状态没有变化"，
+        # 面板执行前的 _release_stale_claim 吞掉该错误后，attempt 残留的
+        # 未过期租约（worker 心跳续到 1 小时后）就一直占着任务，
+        # 之后每次 claim 都撞 lease_lost（ho-20261228-Z1J1277Z attempt 5）。
+        if not task.get("claim") and task["status"] == "open":
+            return task
 
         def apply(t: dict) -> None:
-            state.assert_transition(t["status"], "open", task_id)
+            if t["status"] != "open":
+                state.assert_transition(t["status"], "open", task_id)
+            # open→open 允许：这次调用的目的是清残留租约，不是改状态
             t["status"] = "open"
             t["claim"] = None
 
