@@ -1,4 +1,4 @@
-"""发单预检：拦住「可脚本化场景被写成人工证据门禁」的误配，以及非 /api 接口路径。
+"""发单预检：拦住明显大任务、可脚本化场景误配人工证据门禁，以及非 /api 接口路径。
 
 背景：dev-evidence-* 脚本已覆盖一批场景（见交接仓 config/checks.yaml 的映射
 注释）。把这类场景写成 require_business_evidence + evidence_scenarios，会让
@@ -18,6 +18,13 @@ REPO = "lunaXtech/dropspot-api"
 
 #: 裸版本接口路径（不含 /api 前缀），例如 /v1/spotReview/detail。
 BARE_API_PATH = re.compile(r"(?<![\w/])/v\d+(?:\.\d+)?/[A-Za-z0-9_.\-{}$%]+(?:/[A-Za-z0-9_.\-{}$%]+)*")
+
+#: 明显大任务的保守阈值；命中后拦在 create 之前，避免只依赖代理记住 skill 提示词。
+#: 这里只兜底「一眼超大」的草稿，不能替代发单前的语义判断与大任务拆分。
+LARGE_TASK_CHARS = 12000
+LARGE_TASK_HEADING_CHARS = 8000
+LARGE_TASK_HEADINGS = 8
+LARGE_TASK_SCENARIOS = 8
 
 # 场景 ID（= 脚本 check 名）→ 已登记的 repo_script 名称。
 # 必须与交接仓 config/checks.yaml 的覆盖注释保持一致。
@@ -94,11 +101,46 @@ def _api_path_errors(draft: dict) -> list[str]:
     return errors
 
 
+def _large_task_errors(draft: dict) -> list[str]:
+    """草稿看起来是明显超大任务时给出可执行的拆分提示。
+
+    代理是否加载最新 skill、是否严格遵守提示词都不可靠，所以 create 前还要有
+    机械兜底。阈值刻意保守，只拦 requirements 很长的多场景草稿；语义判断仍由
+    发单方和人工负责。确实不可拆的原子任务用非空 `split_exception` 显式豁免。
+    """
+    exception = draft.get("split_exception")
+    if isinstance(exception, str) and exception.strip():
+        return []
+    requirement = draft.get("requirement")
+    text = requirement if isinstance(requirement, str) else ""
+    heading_count = sum(
+        1 for line in text.splitlines() if line.startswith("## ")
+    )
+    acceptance = draft.get("acceptance")
+    scenarios = acceptance.get("evidence_scenarios") if isinstance(acceptance, dict) else None
+    scenario_count = len(scenarios) if isinstance(scenarios, dict) else 0
+    if not (
+        scenario_count >= LARGE_TASK_SCENARIOS
+        or len(text) >= LARGE_TASK_CHARS
+        or (len(text) >= LARGE_TASK_HEADING_CHARS and heading_count >= LARGE_TASK_HEADINGS)
+    ):
+        return []
+    return [
+        "疑似大任务（requirement "
+        f"{len(text)} 字、{heading_count} 个二级章节、{scenario_count} 个业务证据场景）："
+        "发单前必须按 handoff skill「大任务拆分与会话分配」判断并拆成多个可独立验收的小任务，"
+        "按依赖分别 preflight + create。确属不可拆的原子任务时，请先在草稿顶层写非空 "
+        "`split_exception` 说明不可拆的具体理由；不要删验收场景来绕过此检查。"
+    ]
+
+
 def preflight(draft: dict) -> list[str]:
     """返回草稿里的误配列表；空列表表示通过。"""
     errors: list[str] = []
     if not isinstance(draft, dict):
         return ["草稿顶层必须是 JSON 对象"]
+
+    errors.extend(_large_task_errors(draft))
 
     # 覆盖表只对 lunaXtech/dropspot-api 有效，别误伤其它仓库的同名场景。
     target_repo = ((draft.get("target") or {}).get("repo") or "").strip()

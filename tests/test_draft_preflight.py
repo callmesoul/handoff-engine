@@ -121,3 +121,52 @@ def test_replacement_old_may_quote_bare_path():
         "new": "POST /api/v1/spotReview/detail",
     }]
     assert preflight(draft) == []
+
+
+def _large_draft() -> dict:
+    draft = _draft(scenarios={}, require=False)
+    draft["requirement"] = "\n\n".join(
+        f"## {i}. 独立业务目标{i}\n" + "要求 " * 600 for i in range(1, 9)
+    )
+    return draft
+
+
+def test_obvious_large_task_is_rejected_with_split_guidance():
+    draft = _large_draft()
+    errors = preflight(draft)
+    assert errors
+    assert "疑似大任务" in errors[0]
+    assert "拆成多个可独立验收的小任务" in errors[0]
+    assert "split_exception" in errors[0]
+
+
+def test_large_task_many_manual_scenarios_is_rejected():
+    draft = _large_draft()
+    draft["requirement"] = "较短需求"
+    draft["require_business_evidence"] = True
+    draft["acceptance"]["evidence_scenarios"] = {
+        f"scenario-{i}": {"owner": "backend", "expected": True} for i in range(8)
+    }
+    errors = preflight(draft)
+    assert errors
+    assert "疑似大任务" in errors[0]
+
+
+def test_explicit_atomic_exception_allows_large_draft():
+    draft = _large_draft()
+    draft["split_exception"] = "单个数据库原子迁移，无法拆成可独立验收的子单"
+    assert preflight(draft) == []
+
+
+def test_blank_atomic_exception_does_not_bypass_large_task_check():
+    draft = _large_draft()
+    draft["split_exception"] = "  "
+    assert preflight(draft)
+
+
+def test_large_task_gate_applies_to_other_target_repos():
+    draft = _large_draft()
+    draft["target"] = {"repo": "other/service"}
+    errors = preflight(draft)
+    assert errors
+    assert "疑似大任务" in errors[0]
