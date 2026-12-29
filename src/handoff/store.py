@@ -874,10 +874,30 @@ class TaskStore:
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, path)
+            self._replace_with_retry(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+    @staticmethod
+    def _replace_with_retry(src: str, dst: Path, *, attempts: int = 6, base_delay: float = 0.05) -> None:
+        """os.replace 的 Windows 加固。
+
+        Windows 上目标文件被任何进程打开（哪怕只是读）时 os.replace 会抛
+        PermissionError [WinError 5]：CLI 的 show/list、面板轮询 peek、杀毒软件
+        扫描 .tmp-*.json 都可能恰好撞上。这些占用都是毫秒级的瞬态，重试就能
+        过去；不重试则整个 attempt 被 internal 失败判死
+        （ho-20261228-Z1J1277Z attempt 4 就是这样折掉的）。
+        """
+        last_exc: Exception | None = None
+        for i in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(base_delay * (2 ** i))
+        raise last_exc  # type: ignore[misc]
 
     # -- 读取 --------------------------------------------------------------
     def _read(self, task_id: str) -> dict:
