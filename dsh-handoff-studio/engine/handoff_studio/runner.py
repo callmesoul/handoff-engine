@@ -912,6 +912,36 @@ class DshAgentRunner:
             message = "DSH Agent 最终消息里没有结构化 JSON 结果"
             if failure:
                 message = f"{message}（模型失败：{describe_failure(failure)}）"
+            # 形状不对能修（下面的 errs 路径），最终消息里**连 JSON 都没有**
+            # 也得能修：真实事故 ho-20261228-Z1J1277Z attempt 10——agent 干了
+            # 74 分钟真活，最终消息却是空/纯文本，整轮成果因这一条被判
+            # invalid_output 作废，随后整单从头重跑。同样是「只重发结果、
+            # 不重做工作」的续聊：仅一次；模型级失败或没有可续会话时不修；
+            # 预算不够时不修（护栏与形状修复完全一致）。
+            if (
+                not failure
+                and not result_repair_used
+                and not self.strict_resume
+                and bool(session_id)
+                and time.monotonic() + _RESULT_REPAIR_MIN_REMAINING_SECONDS < deadline
+            ):
+                line = "⚠ 最终消息里没有 JSON：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
+                logs.append(line)
+                self._emit(line)
+                repair_outcome, repair_failure, repair_logs = self._run_once(
+                    worktree,
+                    self._result_missing_prompt(),
+                    task_id=task_id,
+                    attempt=attempt,
+                    cancel_event=cancel_event,
+                    target=target,
+                    deadline=deadline,
+                    allow_resume=True,
+                    resume_session=session_id,
+                    request_id_suffix="-repair",
+                    result_repair_used=True,
+                )
+                return repair_outcome, repair_failure, logs + repair_logs
             return (CodexOutcome(status="invalid_output", result=None, message=message, **common), failure, logs)
         errs = schema.errors_for("codex-result", parsed)
         if errs:
@@ -986,6 +1016,28 @@ class DshAgentRunner:
             "status/summary/changed_paths/tests/migration_required/risks/notes/"
             "commit_message/report 全部必填，不得增加任何其他顶层字段；"
             "没有报告时 report 写 null；status 按真实完成情况取 completed/blocked/failed。"
+            "除此之外不要输出任何别的文字。"
+        )
+
+    def _result_missing_prompt(self) -> str:
+        """最终消息里没有任何 JSON 时的契约修复续聊 prompt。"""
+        shape = (
+            '{"status": "completed|blocked|failed", "summary": "...", '
+            '"changed_paths": [...], "tests": [{"name": "...", '
+            '"status": "passed|failed|skipped", "output": "..."}], '
+            '"migration_required": false, "risks": [...], "notes": "...", '
+            '"commit_message": "...", "report": null}'
+        )
+        return (
+            "你刚刚结束了一轮工作，但最终消息里没有任何结构化 JSON，"
+            "整轮成果将被作废。不要重做任何工作、不要改动任何文件，"
+            "根据你刚刚完成的工作按下面的字段输出结果 JSON。\n\n"
+            "唯一要求：只回复一条消息，内容是一个 JSON 代码块，对象字段固定为：\n"
+            + shape + "\n\n"
+            "status/summary/changed_paths/tests/migration_required/risks/notes/"
+            "commit_message/report 全部必填，不得增加任何其他顶层字段；"
+            "没有报告时 report 写 null；status 按真实完成情况取 completed/blocked/failed；"
+            "测试没跑过就如实写 skipped 并在 notes 说明。"
             "除此之外不要输出任何别的文字。"
         )
 
