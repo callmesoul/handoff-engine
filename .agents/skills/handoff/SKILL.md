@@ -234,6 +234,21 @@ CLI 会同步远端、提交并推送删除，同时清理本机这些任务的�
 
 验收标准本身写错时，可对 `deployed` 或 `failed` 且 `failure.stage=verification` 的任务使用 `amend`。修订文件必须给出完整 `acceptance`，requirement 文案变化用精确的 `requirement_replacements`，附带契约变化用 `--contract`；它不能补开顶层 `require_business_evidence` 或新增/修改共享报告要求。随后调用 `reverify`，它保留 merge SHA 和 attempt，不会重新运行实现。
 
+## 与原后端会话互相提问
+
+前后端可以在各自原会话中直接澄清，不靠人工来回转述：
+
+- **后端 → 前端**：后端 Agent 可通过原生 `ask_user_question` 把问题回推到本会话（120 秒 Agent 优先期内优先由本会话作答）。收到后先按最新任务事实回答；无法可靠回答时用 `$CTL agent-question <id> <question-id> --human` 转面板人工回答，不要臆造数据或替人授权。用 `$CTL agent-question <id> <question-id>` 查看后端待答问题。
+- **前端 → 后端**：需求、字段、验收口径或证据归属需要后端澄清时，在原前端会话写 UTF-8 问题文件并发送只读追问：
+
+  ```bash
+  echo '问题正文' > /tmp/handoff-question.txt
+  $CTL conversation <id> --request-id <唯一ID> --from-file /tmp/handoff-question.txt --json
+  ```
+
+  `--request-id` 对每条问题唯一，重试必须复用；默认 `--kind question` 为只读追问，后端仅基于已有上下文答复，不调用工具或改代码。`--kind change` 需要 `panel.conversation_changes: true` 且由后端人工审批，不会自动合并或部署。
+- 后端会话进入 `verified` / `failed` 后，完成通知仍回到创建本任务的原会话；提问不改变会话绑定和验收状态。若原会话未恢复，先按上文核对 `$CTL show <id> --json` 与 `$CTL doctor --role frontend`，不要伪造会话 ID。
+
 ## 不要
 
 - 不要塞整段会话。只要契约和事实。
