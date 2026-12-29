@@ -1006,7 +1006,7 @@ def test_outbox_initialization_serializes_dedup_key_migration(tmp_path, preexist
         assert errors == []
 
         with sqlite3.connect(path) as conn:
-            assert {"dedup_key", "deadline_at"} <= {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
+            assert {"dedup_key", "deadline_at", "studio_admitted"} <= {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(outbox)")}
             assert "outbox_dedup_key" in indexes
         if preexisting:

@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from handoff.errors import ExecutionError
-from handoff.git_host import GitHubHost
+from handoff.git_host import GitHubHost, MergeRejected
 
 
 class Recorder(GitHubHost):
@@ -24,7 +24,11 @@ class Recorder(GitHubHost):
         self.calls.append(list(args))
         joined = " ".join(args)
         if any(marker in joined for marker in self.fail):
-            raise ExecutionError(f"gh {args[0]} {args[1]} 失败")
+            if "--auto" in args:
+                message = "Auto-merge is not allowed for this repository"
+            else:
+                message = "Base branch policy prohibits the merge"
+            raise ExecutionError(f"gh {args[0]} {args[1]} 失败", stderr=f"GraphQL: {message}")
         return ""
 
 
@@ -52,7 +56,7 @@ def test_a_repo_without_auto_merge_falls_back_to_a_direct_merge():
 def test_both_paths_failing_reports_both_reasons():
     """自动与直接合并都失败时，两段原因都要带出来，否则人只能看到一个笼统的失败。"""
     host = Recorder(fail={"pr merge"})
-    with pytest.raises(ExecutionError) as exc:
+    with pytest.raises(MergeRejected) as exc:
         host.enable_auto_merge("org/api", 7)
     assert "自动合并与直接合并都失败" in exc.value.message
 
@@ -161,3 +165,33 @@ def test_create_pr_is_never_retried(monkeypatch, no_gh_binary):
 
     create_calls = [c for c in stub.calls if "create" in c]
     assert len(create_calls) == 1, "pr create 绝不能重试"
+
+
+def test_ambiguous_auto_merge_failure_never_dispatches_direct_merge(monkeypatch, no_gh_binary):
+    stub = RunStub([_Res(1, stderr="connection reset by peer")])
+    monkeypatch.setattr(ghmod, "run", stub)
+    with pytest.raises(ExecutionError) as exc:
+        GitHubHost().enable_auto_merge("org/api", 7)
+    assert not isinstance(exc.value, MergeRejected)
+    assert len(stub.calls) == 1
+    assert "--auto" in stub.calls[0]
+
+
+def test_ambiguous_direct_merge_after_unsupported_auto_is_not_a_rejection(monkeypatch, no_gh_binary):
+    stub = RunStub([
+        _Res(1, stderr="GraphQL: Auto-merge is not allowed for this repository"),
+        _Res(1, stderr="connection reset by peer"),
+    ])
+    monkeypatch.setattr(ghmod, "run", stub)
+    with pytest.raises(ExecutionError) as exc:
+        GitHubHost().enable_auto_merge("org/api", 7)
+    assert not isinstance(exc.value, MergeRejected)
+    assert len(stub.calls) == 2
+
+
+def test_definite_policy_rejection_does_not_dispatch_direct_merge(monkeypatch, no_gh_binary):
+    stub = RunStub([_Res(1, stderr="GraphQL: Base branch policy prohibits the merge")])
+    monkeypatch.setattr(ghmod, "run", stub)
+    with pytest.raises(MergeRejected):
+        GitHubHost().enable_auto_merge("org/api", 7)
+    assert len(stub.calls) == 1

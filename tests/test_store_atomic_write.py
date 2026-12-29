@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from handoff.errors import ConflictError
 from handoff.store import TaskStore
 
 
@@ -50,10 +51,12 @@ def test_replace_retry_gives_up_and_raises(monkeypatch, tmp_path: Path):
         raise PermissionError(5, "拒绝访问。")
 
     monkeypatch.setattr(os, "replace", always_denied)
-    monkeypatch.setattr("time.sleep", lambda s: None)
+    slept = []
+    monkeypatch.setattr("time.sleep", slept.append)
     store = object.__new__(TaskStore)
     with pytest.raises(PermissionError):
         store._replace_with_retry(str(src), dst, attempts=3, base_delay=0.001)
+    assert slept == [0.001, 0.002]
 
 def test_release_lease_is_idempotent_for_open_with_stale_claim(tmp_path):
     """open 状态下清残留租约不能被"状态没有变化"挡住（Z1J1277Z attempt 5 教训）。"""
@@ -70,6 +73,8 @@ def test_release_lease_is_idempotent_for_open_with_stale_claim(tmp_path):
     store._write = no_write
     out = store.release_lease("t1", actor="lead", reason="x", sync=False)
     assert out["status"] == "open"
+    with pytest.raises(ConflictError, match="revision"):
+        store.release_lease("t1", actor="lead", reason="x", expected_revision=6, sync=False)
 
     # 场景二：open 但挂着未过期残留租约 → 走写盘清 claim（open→open 合法）
     current["claim"] = {"worker_id": "handoff-panel",

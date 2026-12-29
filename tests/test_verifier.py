@@ -22,7 +22,6 @@ from handoff.verifier import (
     Verifier,
     _display_url,
     _resolve_env,
-    _schema_props,
     _substitute,
     diff_specs,
     jsonpath_get,
@@ -420,25 +419,61 @@ def test_openapi_diff_detects_missing_request_field():
     assert any("请求缺少字段 orderId" in p for p in problems), problems
 
 
-def test_schema_props_collects_allof_wrapped_fields():
-    """统一响应壳（allOf: [$ref, {properties: {data}}]）里的字段不能漏。"""
-    op = {
-        "responses": {
-            "200": {
-                "content": {
-                    "application/json": {
-                        "schema": {
-                            "allOf": [
-                                {"$ref": "#/components/schemas/ApiResponse"},
-                                {"type": "object", "properties": {"data": {"type": "object"}}},
-                            ]
-                        }
-                    }
-                }
-            }
+def test_openapi_diff_keeps_response_statuses_and_media_separate():
+    def response(**content):
+        return {"content": content}
+
+    with_id = {"schema": {"properties": {"orderId": {"type": "integer"}}}}
+    without_id = {"schema": {"type": "object"}}
+    expected = {"paths": {"/orders": {"get": {"responses": {
+        # YAML can parse this status key as an integer.
+        200: response(**{"application/json": with_id}),
+    }}}}}
+    actual = {"paths": {"/orders": {"get": {"responses": {
+        "200": response(**{"application/json": without_id, "application/xml": with_id}),
+        "400": response(**{"application/json": with_id}),
+        "2XX": response(**{"application/json": with_id}),
+        "default": response(**{"application/json": with_id}),
+    }}}}}
+    assert diff_specs(expected, actual) == ["GET /orders 响应缺少字段 orderId（200 application/json）"]
+
+    responses = actual["paths"]["/orders"]["get"]["responses"]
+    del responses["200"]["content"]["application/json"]
+    assert diff_specs(expected, actual) == ["GET /orders 响应 200 缺少媒体类型 application/json"]
+    del responses["200"]
+    assert diff_specs(expected, actual) == ["GET /orders 缺少响应码 200"]
+
+
+def test_openapi_diff_resolves_response_objects_and_nested_schema_refs():
+    def spec(response_name, schema_name, envelope):
+        return {
+            "paths": {"/orders": {"get": {"responses": {"200": {
+                "$ref": f"#/components/responses/{response_name}",
+            }}}}},
+            "components": {
+                "responses": {response_name: {"content": {"application/json": {"schema": {
+                    "allOf": [{"$ref": f"#/components/schemas/{schema_name}"}],
+                }}}}},
+                "schemas": {schema_name: envelope},
+            },
         }
-    }
-    assert _schema_props(op) == {"data"}
+
+    fields = {"properties": {"data": {"properties": {"orderId": {"type": "integer"}}}}}
+    expected = spec("ExpectedResponse", "ExpectedSchema", fields)
+    actual = spec("ActualResponse", "ActualSchema", fields)
+    assert diff_specs(expected, actual) == []
+    actual["components"]["schemas"]["ActualSchema"] = {"properties": {"data": {}}}
+    assert diff_specs(expected, actual) == ["GET /orders 响应缺少字段 data.orderId（200 application/json）"]
+
+
+def test_openapi_diff_keeps_request_media_separate():
+    json_body = {"schema": {"properties": {"orderId": {"type": "integer"}}}}
+    expected = {"paths": {"/orders": {"post": {"requestBody": {"content": {"application/json": json_body}}}}}}
+    actual = {"paths": {"/orders": {"post": {"requestBody": {"content": {
+        "application/json": {"schema": {"type": "object"}},
+        "application/xml": json_body,
+    }}}}}}
+    assert diff_specs(expected, actual) == ["POST /orders 请求缺少字段 orderId（application/json）"]
 
 
 def test_env_placeholder_resolved_but_never_displayed(monkeypatch):

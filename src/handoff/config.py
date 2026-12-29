@@ -461,7 +461,7 @@ class GateConfig:
     high_risk_paths: tuple[str, ...] = ()
     # 高风险路径命中的默认行为是「自动合并关闭，留给人」。单人值守/自用仓库
     # 里这等于永久卡死（人就是发单方自己），提供显式放行开关：打开后命中
-    # 仍然记录在案（写进 merge.blocked 的通过说明），但不再阻止自动合并。
+    # 仍然记录在案（写进 pr.checks_updated 审计事件），但不再阻止自动合并。
     # 默认 false，保持「命中即留给人」的原语义。
     allow_high_risk_auto_merge: bool = False
     # 交接范围只到 develop 分支的代码交付，不包含数据库迁移，
@@ -1048,10 +1048,13 @@ class Config:
             for name, spec in (raw_checks.get("repo_scripts") or {}).items()
         }
         gate_raw = raw_checks.get("gate") or {}
+        allow_high_risk = gate_raw.get("allow_high_risk_auto_merge", False)
+        if not isinstance(allow_high_risk, bool):
+            raise ConfigError("checks.yaml: gate.allow_high_risk_auto_merge 必须是布尔值 true 或 false，不能加引号")
         gate = GateConfig(
             required_checks=tuple(gate_raw.get("required_checks") or ()),
             high_risk_paths=tuple(gate_raw.get("high_risk_paths") or ()),
-            allow_high_risk_auto_merge=bool(gate_raw.get("allow_high_risk_auto_merge", False)),
+            allow_high_risk_auto_merge=allow_high_risk,
             deny_auto_merge_if_migration_required=bool(gate_raw.get("deny_auto_merge_if_migration_required", False)),
             max_changed_files=int(gate_raw.get("max_changed_files", 400)),
             max_file_bytes=int(gate_raw.get("max_file_bytes", 2 * 1024 * 1024)),

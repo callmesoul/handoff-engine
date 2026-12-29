@@ -105,6 +105,7 @@ class FakeBridge:
         self.starts.append(
             {
                 "request_id": request_id,
+                "prompt": prompt,
                 "model": target.get("model") if target else None,
                 "provider": target.get("provider") if target else None,
                 "effort": target.get("effort") if target else None,
@@ -768,4 +769,73 @@ def test_result_repair_needs_budget_headroom():
     outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
 
     assert outcome.status == "invalid_output"
+    assert len(bridge.starts) == 1
+
+
+@pytest.mark.parametrize("final_text", ["", "已经处理完毕。"])
+def test_empty_or_prose_reply_repairs_in_the_same_session(final_text):
+    bridge = FakeBridge([{"text": final_text}, {"text": COMPLETED}])
+    runner = make_runner(bridge, fallbacks=[{"provider": "p2", "model": "m2"}])
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert [call["model"] for call in bridge.starts] == ["m1", "m1"]
+    assert bridge.resume_ids == [None, "session-1"]
+    assert bridge.starts[1]["request_id"] == "handoff-ho-1-1-repair"
+    assert "不要重做任何工作" in bridge.starts[1]["prompt"]
+    assert "Implement feature" not in bridge.starts[1]["prompt"]
+
+
+@pytest.mark.parametrize("repair_response", [
+    {"text": ""},
+    {"text": "", "failure": {"code": "RATE_LIMIT", "message": "too fast"}},
+    {"text": "", "failure": {"code": "UNSUPPORTED_REASONING_EFFORT", "message": "not allowed"}},
+])
+def test_failed_result_repair_never_replays_implementation_or_uses_another_model(repair_response):
+    bridge = FakeBridge([{"text": "already implemented"}, repair_response, {"text": COMPLETED}])
+    runner = make_runner(bridge, effort="high", fallbacks=[{"provider": "p2", "model": "m2"}])
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert outcome.failure is None  # Do not auto-requeue the implementation over a repair error.
+    assert "不重新执行原任务" in outcome.message
+    assert [call["model"] for call in bridge.starts] == ["m1", "m1"]
+    assert bridge.resume_ids == [None, "session-1"]
+    assert len(bridge.script) == 1
+
+
+def test_repair_after_fallback_does_not_surface_an_earlier_quota_failure_for_retry():
+    bridge = FakeBridge([
+        {"text": "", "failure": {"code": "QUOTA", "message": "no balance"}},
+        {"text": "already implemented"},
+        {"text": ""},
+    ])
+    runner = make_runner(bridge, fallbacks=[{"provider": "p2", "model": "m2"}])
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert outcome.failure is None
+    assert [call["model"] for call in bridge.starts] == ["m1", "m2", "m2"]
+    assert bridge.resume_ids == [None, "session-1", "session-1"]
+    assert [call["request_id"].endswith("-repair") for call in bridge.starts] == [False, False, True]
+
+
+@pytest.mark.parametrize("final_text", ["", SCHEMA_INVALID])
+def test_cancelled_before_result_repair_does_not_dispatch(final_text):
+    bridge = FakeBridge([{"text": final_text}, {"text": COMPLETED}])
+    runner = make_runner(bridge, fallbacks=[{"provider": "p2", "model": "m2"}])
+    runner.timeout_seconds = 3600
+    cancel = threading.Event()
+
+    def on_event(line):
+        if "要求按契约重发结果" in line:
+            cancel.set()
+
+    runner.on_event = on_event
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1, cancel_event=cancel)
+    assert outcome.status == "failed"
+    assert "已取消" in outcome.message
     assert len(bridge.starts) == 1

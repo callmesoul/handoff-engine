@@ -26,8 +26,8 @@
  * @module dsh-handoff-studio
  */
 
-import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
@@ -51,19 +51,8 @@ const name = "dsh-handoff-studio";
  */
 const PACKAGE_VERSION = "0.2.0";
 
-const execFileAsync = promisify(execFile);
-
-/** engineAlive 探测超时（毫秒）。 */
 const ENGINE_PROBE_TIMEOUT_MS = 1200;
-
-/**
- * Windows 上 `venv/Scripts/python.exe` 会把真正的解释器再 exec 一层：
- * 外层 wrapper 退出后，监听端口的是内层进程。`netstat /taskkill` 都按 pid 走，
- * 所以必须知道这个「监听 pid」才能可靠释放端口。
- *
- * 这些是可调常量，测试里可以缩短等待时间。
- */
-const ENGINE_PROBE_INTERVAL_MS = 50;
+const ENGINE_START_TIMEOUT_MS = 4000;
 const ENGINE_STOP_TIMEOUT_MS = 3000;
 
 /**
@@ -1106,6 +1095,7 @@ function apply(ctx, config) {
   const retained = new Map();
   let tokenPromise;
   let engine = null;
+  let engineDisposed = false;
 
   /**
    * 任务会话的 Agent 该由哪个 Cordis 上下文持有。
@@ -2507,80 +2497,79 @@ function apply(ctx, config) {
     };
   }
 
-  /** Is something already answering as a studio engine on this port? */
-  async function engineAlive(port, timeoutMs = ENGINE_PROBE_TIMEOUT_MS) {
+  /** Identify an existing Studio engine, not an arbitrary JSON service. */
+  async function engineAlive(port) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/api/studio/models`, {
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(ENGINE_PROBE_TIMEOUT_MS),
         headers: { accept: "application/json" },
+        redirect: "error",
       });
-      if (!response.ok) return false;
+      if (!response.ok || !/^handoff-studio\//i.test(response.headers.get("server") || "")) {
+        await response.body?.cancel();
+        return false;
+      }
       const body = await response.json();
-      return typeof body === "object" && body !== null;
+      return Array.isArray(body?.models);
     } catch {
       return false;
     }
   }
 
-  /** Which pid is listening on a loopback TCP port?  `[]` when nobody is. */
-  async function portOwnerPids(port) {
-    if (process.platform !== "win32") return [];
+  function enginePortOccupied(port) {
+    // A loopback connection can time out even when the port is available.
+    // Check by binding, and close before launching the real server. Only
+    // EADDRINUSE is a proven conflict; let Python report other bind errors.
+    return new Promise((resolve) => {
+      const probe = createServer((socket) => socket.destroy());
+      probe.once("error", (error) => resolve(error.code === "EADDRINUSE"));
+      probe.listen({ host: "127.0.0.1", port, exclusive: true }, () => {
+        probe.close(() => resolve(false));
+      });
+    });
+  }
+
+  function portInUse(port) {
+    return {
+      ok: false,
+      error: `studio 引擎启动失败：端口 ${port} 已被占用，未终止现有进程。` +
+        "请关闭占用程序，或在插件配置中改用其它 enginePort。",
+    };
+  }
+
+  async function waitForEngineExit(record, timeoutMs) {
+    let timer;
     try {
-      const { stdout } = await execFileAsync(
-        "netstat",
-        ["-ano", "-p", "TCP"],
-        { windowsHide: true, timeout: ENGINE_PROBE_TIMEOUT_MS, encoding: "utf8" },
-      );
-      const pids = new Set();
-      for (const line of stdout.split(/\r?\n/)) {
-        if (!/LISTENING/i.test(line)) continue;
-        const cells = line.trim().split(/\s+/);
-        // IPv4: TCP  127.0.0.1:8791  0.0.0.0:0  LISTENING  1234
-        // IPv6: TCP  [::1]:8791      [::]:0     LISTENING  1234
-        const local = cells[1] ?? "";
-        const pid = Number(cells.at(-1));
-        if (!Number.isInteger(pid) || pid <= 0) continue;
-        if (/^127\.0\.0\.1:/.test(local) || /^\[::1\]:/.test(local)) {
-          if (Number(local.replace(/^.*:/, "")) === port) pids.add(pid);
-        }
-      }
-      return [...pids];
-    } catch {
-      return [];
+      return await Promise.race([
+        record.closed.then(() => true),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  /**
-   * Wait for the port to be free, killing any listener we find.
-   * The venv python re-execs a base interpreter, so the pid we spawned is only
-   * a wrapper — the real listener must be found by port and killed too.
-   * Returns `{ ok, pids }`; `ok: false` means a foreign process refused to die.
-   */
-  async function freePort(port, timeoutMs = ENGINE_STOP_TIMEOUT_MS) {
-    const deadline = Date.now() + timeoutMs;
-    const killed = new Set();
-    while (Date.now() < deadline) {
-      const pids = (await portOwnerPids(port)).filter((pid) => pid !== process.pid);
-      if (pids.length === 0) return { ok: true, pids: [...killed] };
-      for (const pid of pids) {
-        if (killed.has(pid)) continue;
-        killed.add(pid);
-        try {
-          process.kill(pid, "SIGKILL");
-          ctx.logger?.info?.(`handoff studio: killed stale engine pid ${pid} on port ${port}`);
-        } catch {
-          // 进程可能刚好自己退了，下一轮探测会确认
+  function stopOwnedEngine(record) {
+    if (!record?.child) return;
+    if (!record.stopping) {
+      record.stopping = (async () => {
+        const { child } = record;
+        // The real Python interpreter inherits this pipe even if launched via
+        // a Windows venv wrapper. EOF asks it to shut down cooperatively.
+        child.stdin?.end();
+        if (await waitForEngineExit(record, ENGINE_STOP_TIMEOUT_MS)) return;
+        // Last resort: signal only this ChildProcess, never a PID found by port.
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        if (!await waitForEngineExit(record, 500)) {
+          ctx.logger?.warn?.("handoff studio: owned engine did not exit after shutdown");
         }
-      }
-      await sleep(ENGINE_PROBE_INTERVAL_MS);
+      })();
     }
-    const remaining = (await portOwnerPids(port)).filter((pid) => pid !== process.pid);
-    return { ok: remaining.length === 0, pids: [...killed] };
+    return record.stopping;
   }
 
   function ensureEngine() {
+    if (engineDisposed) return Promise.resolve({ ok: false, error: "Studio 插件已卸载。" });
     // 无论成功与否，都复用同一条 in-flight promise：
     // 否则并发的面板请求会在 engineAlive 的时间窗里各自 spawn 一个引擎，
     // 第二个 bind 8791 就得到 WinError 10048。
@@ -2603,31 +2592,30 @@ function apply(ctx, config) {
       // 的成因。引擎侧把它当作可覆盖的默认值（见 _run_timeout_seconds）。
       HANDOFF_STUDIO_RUN_TIMEOUT: String(Math.round(config.runTimeoutMs / 1000)),
     };
-    const args = ["-m", "handoff_studio", "--port", String(port)];
+    const args = ["-m", "handoff_studio", "--port", String(port), "--parent-stdin"];
     if (paths.root) args.push("--root", paths.root);
 
-    const record = { child: null, port, ready: null };
+    const record = { child: null, ready: null, closed: null, stopping: null };
     engine = record;
     record.ready = (async () => {
       if (await engineAlive(port)) {
+        if (engineDisposed) return { ok: false, error: "Studio 插件已卸载。" };
         ctx.logger?.info?.(`handoff studio: reusing the engine already listening on ${port}`);
-        return { ok: true, port, reused: true };
+        return { ok: true, port };
       }
-      // 有进程占着端口但不是健康引擎（半死不活的旧实例）：先清掉再拉新的。
-      const freed = await freePort(port);
-      if (!freed.ok) {
-        return {
-          ok: false,
-          error:
-            `端口 ${port} 被占用且无法释放（pid ${(await portOwnerPids(port)).join(", ")}）。` +
-            "关闭占用程序或改用其它 enginePort 后重启 DSH。",
-        };
-      }
+      const occupied = await enginePortOccupied(port);
+      if (engineDisposed) return { ok: false, error: "Studio 插件已卸载。" };
+      if (occupied) return portInUse(port);
       return await spawnEngine(paths, port, env, args, record);
-    })().then((result) => {
-      // 失败的 ready 不能永久缓存：否则一次超时/启动错误会让面板 forever 503，
-      // 后续请求再也没有重试机会。清掉 record，下一条请求重新探测并拉起。
-      if (!result?.ok && engine === record) engine = null;
+    })().then(async (result) => {
+      // Stop an unsuccessful launch before allowing another to start.
+      if (!result.ok) {
+        try {
+          await stopOwnedEngine(record);
+        } finally {
+          if (engine === record) engine = null;
+        }
+      }
       return result;
     });
     return record.ready;
@@ -2636,89 +2624,72 @@ function apply(ctx, config) {
   function spawnEngine(paths, port, env, args, record) {
     const child = spawn(paths.python, args, {
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
     record.child = child;
+    record.closed = new Promise((resolve) => child.once("close", resolve));
+    child.stdin?.on("error", () => {}); // Child may have exited before we send EOF.
     return new Promise((resolve) => {
       let settled = false;
-      // 引擎把真正的失败原因写在 stderr（比如缺 handoff 包、config 加载失败）。
-      // 只报 "exited (1)" 等于让人猜，所以把尾巴留着一起返回。
+      // Preserve the actual startup error (missing modules/configuration, etc.).
       let stderrTail = "";
-      const done = (ok, result) => {
+      const done = (result) => {
         if (settled) return;
         settled = true;
-        resolve(result !== undefined ? result : { ok, port });
+        clearTimeout(timer);
+        resolve(result);
       };
+      const details = () => stderrTail.trim().split("\n").slice(-6).join(" | ");
+      const pathsHint = `检查 pythonPath=${paths.python}、engineModulePath=${paths.modulePath || "(空)"}、engineRoot=${paths.root || "(空)"}。`;
+      const timer = setTimeout(() => {
+        // The known child's readiness banner is authoritative. A response on
+        // this port alone might come from a different process that won the bind.
+        const detail = details();
+        done({
+          ok: false,
+          error: `studio 引擎启动超时（4s）${detail ? `：${detail}` : ""}。${pathsHint}`,
+        });
+      }, ENGINE_START_TIMEOUT_MS);
       child.stdout?.on("data", () => {});
       child.stderr?.on("data", (chunk) => {
         const text = String(chunk);
         stderrTail = `${stderrTail}${text}`.slice(-1200);
         ctx.logger?.debug?.(`studio engine: ${text.trim()}`);
-        if (text.includes("studio 引擎已启动")) done(true);
+        if (!engineDisposed && stderrTail.includes("studio 引擎已启动")) done({ ok: true, port });
       });
-      child.on("error", (error) => {
-        done(
-          false,
-          {
-            ok: false,
-            error:
-              `无法启动 studio 引擎（${paths.python}）：${error?.message ?? String(error)}。` +
-              "在插件配置里设 pythonPath 指向一个能 import handoff 的解释器。",
-          },
-        );
+      child.once("error", (error) => {
+        done({
+          ok: false,
+          error: `无法启动 studio 引擎（${paths.python}）：${error?.message ?? String(error)}。` +
+            "在插件配置里设 pythonPath 指向一个能 import handoff 的解释器。",
+        });
       });
-      child.on("exit", (code) => {
-        const detail = stderrTail.trim().split("\n").slice(-6).join(" | ");
-        // WinError 10048 是端口冲突：按错误码精确识别，换成可操作的提示，
-        // 不再把 pythonPath / engineModulePath / engineRoot 一并倒给用户（它们与冲突无关）。
-        const bindFailure = code === 1 && detail.includes("WinError 10048");
-        const error = bindFailure
-          ? `studio 引擎启动失败：端口 ${port} 已被占用（WinError 10048）。` +
-            "通常是上一次的引擎进程还没退出（venv python 会再 exec 一层基础解释器，外层被杀掉后内层仍占着端口）。" +
-            "请在 DSH 里重载/禁用再启用本插件以释放旧引擎，或改用其它 enginePort 后重启 DSH。"
-          : `studio 引擎退出（code ${code}）${detail ? `：${detail}` : ""}。` +
-            `检查 pythonPath=${paths.python}、engineModulePath=${paths.modulePath || "(空)"}、engineRoot=${paths.root || "(空)"}。`;
-        done(false, { ok: false, error });
+      child.once("close", (code) => {
+        const detail = details();
+        // A different listener may bind between the preflight check and spawn.
+        done(/(?:WinError 10048|Errno (?:48|98)|EADDRINUSE)/i.test(detail)
+          ? portInUse(port)
+          : { ok: false, error: `studio 引擎退出（code ${code}）${detail ? `：${detail}` : ""}。${pathsHint}` });
         if (engine === record) engine = null;
       });
-      // 等不到横幅也别一直挂着：端口可能已经能连（横幅被缓存/丢失），
-      // 但要先确认真的连得上，避免把失败当成成功而静默挂掉。
-      setTimeout(async () => {
-        const alive = await engineAlive(port, 600);
-        if (alive) done(true);
-        else if (!settled) {
-          const detail = stderrTail.trim().split("\n").slice(-6).join(" | ");
-          done(false, {
-            ok: false,
-            error:
-              `studio 引擎启动超时（4s）且端口 ${port} 无响应${detail ? `：${detail}` : ""}。` +
-              `检查 pythonPath=${paths.python}、engineModulePath=${paths.modulePath || "(空)"}、engineRoot=${paths.root || "(空)"}。`,
-          });
-        }
-      }, 4000).unref?.();
     });
   }
 
   async function ensureEngineAlive() {
     const status = await ensureEngine();
-    if (!status.ok) throw Object.assign(new Error(status.error), { status: 503 });
+    if (engineDisposed || !status.ok) {
+      throw Object.assign(new Error(engineDisposed ? "Studio 插件已卸载。" : status.error), { status: 503 });
+    }
     return status.port;
   }
 
   async function stopEngine() {
+    engineDisposed = true;
     const record = engine;
     engine = null;
-    // 先杀 wrapper；venv python 会再 exec 一层基础解释器，真正的监听 pid
-    // 只能按端口找到，所以随后用 freePort 把它一起收掉。
-    if (record?.child) {
-      try {
-        record.child.kill();
-      } catch {
-        // 已经退出
-      }
-    }
-    if (record?.port) await freePort(record.port);
+    // Reused engines have no child handle; they belong to their original owner.
+    await stopOwnedEngine(record);
   }
 
   /** Proxy one panel request to the studio engine, same origin, no CORS. */

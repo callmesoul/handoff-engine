@@ -158,12 +158,12 @@ function payloadFor(url) {
 }
 
 /** 取到注册的 factory 并执行，拿到 exports。 */
-function loadModule() {
+function loadModule(react = React) {
   assert.equal(registered.length, 1, "client must register exactly one module");
   const definition = registered[0];
   assert.equal(definition.id, "dsh-handoff-studio");
   const require = (name) => {
-    if (name === "react") return React;
+    if (name === "react") return react;
     throw new Error(`unexpected module request: ${name}`);
   };  return definition.factory(require);
 }
@@ -1609,6 +1609,93 @@ test("the workbench can switch which running task the banner follows", () => {
     /watchedTaskId[\s\S]{0,200}?log_total/,
     "自动滚动必须依赖钉住那单的 log_total",
   );
+});
+
+test("steering uses the displayed run for button and Enter, and keeps other drafts", async (t) => {
+  const cells = [];
+  let cursor = 0;
+  let effects = [];
+  function cell(make) {
+    const index = cursor++;
+    if (!cells[index]) cells[index] = { value: make() };
+    return cells[index];
+  }
+  const react = {
+    ...React,
+    useState(initial) {
+      const slot = cell(() => typeof initial === "function" ? initial() : initial);
+      return [slot.value, (value) => { slot.value = typeof value === "function" ? value(slot.value) : value; }];
+    },
+    useCallback: (fn) => fn,
+    useEffect: (fn) => { effects.push(fn); },
+    useRef: (initial) => cell(() => ({ current: initial })).value,
+  };
+  const slots = [];
+  loadModule(react).apply({ slots: {
+    inject: (_, install) => install(),
+    register: (options, component) => { slots.push({ options, component }); return () => {}; },
+  } });
+  const Panel = slots.find((row) => row.options.name === "main").component;
+  function render() {
+    cursor = 0;
+    effects = [];
+    return Panel({});
+  }
+  function find(node, predicate) {
+    if (!node || typeof node !== "object") return;
+    if (predicate(node)) return node;
+    for (const child of node.children || []) {
+      const hit = find(child, predicate);
+      if (hit) return hit;
+    }
+  }
+  const button = (tree, title) => find(tree, (node) => node.type === "button" && node.children[0] === title);
+  const input = (tree) => find(tree, (node) => node.type === "input" && node.props.placeholder?.startsWith("要纠偏"));
+  const runA = { task_id: "task-A", phase: "running", executor: "dsh", logs: [] };
+  const runB = { ...runA, task_id: "task-B" };
+  const concurrent = { ...STATE, active: runB, runs: [runA, runB], concurrency: { effective: 2 } };
+  const response = (body) => ({ ok: true, json: async () => body });
+  const starts = [];
+  const steerResponses = [];
+  const stateResponses = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  let poll;
+  t.mock.method(globalThis, "setInterval", (fn) => { poll = fn; return 0; });
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    if (url.endsWith("/api/runs/steer")) {
+      starts.push(JSON.parse(init.body));
+      return new Promise((resolve) => steerResponses.push(() => resolve(response({ ok: true }))));
+    }
+    if (url.endsWith("/api/state") && stateResponses.length < 2) {
+      return new Promise((resolve) => stateResponses.push((body) => resolve(response(body))));
+    }
+    return Promise.resolve(response(url.endsWith("/api/state") ? concurrent : payloadFor(url)));
+  });
+
+  render();
+  const cleanup = effects[0]();
+  t.after(cleanup);
+  poll();
+  stateResponses[1](concurrent);
+  await settle();
+  stateResponses[0](STATE);
+  await settle();
+  button(render(), "task-A").props.onClick(); // Recent run is B, banner is pinned to A.
+  input(render()).props.onChange({ target: { value: "for A" } });
+  const submittedA = button(render(), "⏸ 打断并补一句").props.onClick();
+  assert.deepEqual(starts, [{ task_id: "task-A", text: "for A" }]);
+
+  button(render(), "task-B").props.onClick();
+  assert.equal(input(render()).props.value, "");
+  input(render()).props.onChange({ target: { value: "for B" } });
+  steerResponses[0]();
+  await submittedA;
+  assert.equal(input(render()).props.value, "for B", "A's response must not clear B's draft");
+  const submittedB = input(render()).props.onKeyDown({ key: "Enter" });
+  assert.deepEqual(starts[1], { task_id: "task-B", text: "for B" });
+  steerResponses[1]();
+  await submittedB;
+  assert.equal(input(render()).props.value, "");
 });
 
 // -- 任务 ID 搜索 -------------------------------------------------------------

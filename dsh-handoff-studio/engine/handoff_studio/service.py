@@ -39,6 +39,7 @@ from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
 from handoff.agent_questions import AgentQuestionBridge
 from handoff.conversation import public_message
+from handoff.deployment_evidence import require_snapshot
 from handoff.notification import emit_frontend_agent_question
 from handoff.worker import Worker, WorkerOptions
 from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
@@ -2639,11 +2640,13 @@ class StudioService(PanelService):
         对齐，检查结论仍由真实检查决定。需要补业务证据的任务必须先有交付轮次，
         且验收结果仍由 cmd_deliver 根据本轮证据决定。
         """
-        if force:
-            self._force_to_deliverable(task_id)
         result = super().deliver(task_id, force=force)
         self._watch_deliver(task_id)
         return result
+
+    def _prepare_deliver(self, task_id: str, force: bool) -> None:
+        if force:
+            self._force_to_deliverable(task_id)
 
     # cmd_deliver 接受的状态；目录模式没有合并环节，delivered/awaiting_merge
     # 且带 PR 的任务会被它要求先合并，这里直接归一到 merged。
@@ -2652,7 +2655,7 @@ class StudioService(PanelService):
     # in_progress / failed 这类「还没交付」的任务也允许——人点强制就是明确要
     # 越过交付链路直接验；但归一到哪个状态由交付证据决定（见
     # _force_target_status），之后仍由 cmd_deliver 的部署对齐 + 检查决定成败，
-    # 不会伪造通过；没有可部署的目标时直接拒绝，而不是硬写一个 merged。
+    # 不会伪造通过；没有可部署的目标时由 cmd_deliver 探测环境版本，不硬写 merged。
     _FORCE_ACCEPTABLE = frozenset(
         {
             "open", "claimed", "in_progress", "failed",
@@ -2683,46 +2686,48 @@ class StudioService(PanelService):
         的手法），只改 status、记录一条事件；不动代码、不动 result。写入若仍被
         校验拒绝，把校验原因原样带出来，不留给面板一句天书。
         """
-        with self._lock:
-            if self._deliver_is_active(self._deliver):
-                raise HandoffError(
-                    f"已有验收在进行: {self._deliver.get('task_id')}，稍后再直接验收"
-                )
-            store = self._store(push=True)
-            task = store.peek(task_id)
-            if task.get("require_business_evidence") is True and task["attempt"] < 1:
-                raise ConflictError("要求业务证据的任务必须先由交付方认领，才能开始验收")
-            status = task.get("status")
-            if status in self._DELIVERABLE:
-                return
-            if status not in self._FORCE_ACCEPTABLE:
-                raise HandoffError(
-                    f"任务状态 {status!r} 无法直接进入验收"
-                    f"（允许 {', '.join(sorted(self._FORCE_ACCEPTABLE))}）"
-                )
-            if status in ("delivered", "awaiting_merge") and not (task.get("result") or {}).get(
-                "pr_number"
-            ):
-                return
-            target = self._force_target_status(task)
-            if target is None:
-                # 没有可对齐的交付物：留给 cmd_deliver 的 force-no-target 分支处理。
-                return
-            try:
-                store.update(
-                    task_id,
-                    expected_revision=task["revision"],
-                    mutate=lambda t: t.update(status=target),
-                    event_type="task.status_changed",
-                    summary=f"面板：直接进入验收（强制归一到 {target}）",
-                    actor=self.PANEL_ACTOR,
-                    metadata={"force": True, "from_status": status, "to_status": target},
-                )
-            except SchemaError as exc:
-                reasons = "；".join(exc.errors or [])
-                raise ConflictError(
-                    f"任务无法归一到可验收状态（{target}）：{reasons or exc.message}"
-                ) from exc
+        store = self._store(push=True)
+        task = store.peek(task_id)
+        if task.get("require_business_evidence") is True and task["attempt"] < 1:
+            raise ConflictError("要求业务证据的任务必须先由交付方认领，才能开始验收")
+        status = task.get("status")
+        if status in self._DELIVERABLE:
+            return
+        if status not in self._FORCE_ACCEPTABLE:
+            raise HandoffError(
+                f"任务状态 {status!r} 无法直接进入验收"
+                f"（允许 {', '.join(sorted(self._FORCE_ACCEPTABLE))}）"
+            )
+        if status in ("delivered", "awaiting_merge") and not (task.get("result") or {}).get(
+            "pr_number"
+        ):
+            return
+        target = self._force_target_status(task)
+        if target is None:
+            # 没有可对齐的交付物：留给 cmd_deliver 的 force-no-target 分支处理。
+            return
+
+        def normalize(current: dict) -> None:
+            if current["status"] == "cancelled":
+                raise ConflictError(f"{task_id}: 已取消的任务无法直接进入验收")
+            require_snapshot(current, task)
+            current["status"] = target
+
+        try:
+            store.update(
+                task_id,
+                expected_revision=task["revision"],
+                mutate=normalize,
+                event_type="task.status_changed",
+                summary=f"面板：直接进入验收（强制归一到 {target}）",
+                actor=self.PANEL_ACTOR,
+                metadata={"force": True, "from_status": status, "to_status": target},
+            )
+        except SchemaError as exc:
+            reasons = "；".join(exc.errors or [])
+            raise ConflictError(
+                f"任务无法归一到可验收状态（{target}）：{reasons or exc.message}"
+            ) from exc
 
     @staticmethod
     def _force_target_status(task: dict) -> str | None:

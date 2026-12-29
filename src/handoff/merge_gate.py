@@ -22,6 +22,7 @@ class GateDecision:
     ok: bool
     reasons: list[str] = field(default_factory=list)
     passed: list[str] = field(default_factory=list)
+    high_risk_overrides: tuple[str, ...] = ()
 
 
 def _manual_approval_reason(migration: dict) -> str:
@@ -138,7 +139,8 @@ def evaluate(task: dict, pr: PRState, checks: ChecksConfig) -> GateDecision:
         else:
             passed.append(
                 f"迁移向后兼容且由部署启动流程（--migrate，{migration.get('order')}）执行，允许自动合并"
-            )    # 高风险路径是兜底网，不该和上面已经判过的迁移规则重复罚一次：任务如果把
+            )
+    # 高风险路径是兜底网，不该和上面已经判过的迁移规则重复罚一次：任务如果把
     # migration 声明清楚（required/兼容性/执行位置都写了），命中 migrations/**
     # 就是预期内的，不额外拦。真正要拦的是「改了迁移文件却声明不需要迁移」——
     # 那时候没人执行迁移，硬合并等于把库结构留在半截。
@@ -146,11 +148,12 @@ def evaluate(task: dict, pr: PRState, checks: ChecksConfig) -> GateDecision:
     unexpected = [
         hit for hit in risky if not _is_declared_migration_hit(hit, migration_declared)
     ]
-    if unexpected and gate.allow_high_risk_auto_merge:
+    overrides = tuple(unexpected) if gate.allow_high_risk_auto_merge is True else ()
+    if overrides:
         # 配置显式放行：命中仍要留痕（通过说明里写清命中了什么），但不拦。
         passed.append(
             "高风险命中已由 gate.allow_high_risk_auto_merge 显式放行："
-            + "；".join(unexpected)
+            + "；".join(overrides)
         )
     elif unexpected:
         reasons.extend(unexpected)
@@ -159,7 +162,7 @@ def evaluate(task: dict, pr: PRState, checks: ChecksConfig) -> GateDecision:
     if not risky:
         passed.append("改动路径未命中高风险规则")
 
-    return GateDecision(ok=not reasons, reasons=reasons, passed=passed)
+    return GateDecision(ok=not reasons, reasons=reasons, passed=passed, high_risk_overrides=overrides)
 
 
 def wait_for_merge(

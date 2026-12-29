@@ -32,9 +32,9 @@ outbox 里可能积着一堆历史 pending（别的进程、别的前端、更�
 所以这里维护一个水位（watermark）：
 
   * 启动时取 `max(上次持久化的水位, 现在 - grace)`；
-  * 只自动投递 `created_at >= 水位` 的事件；
-  * 每轮把水位推进到已见过的最新事件时间并落盘——**引擎重启不会漏发**它自己
-    刚入队、还没来得及发的事件。
+  * 只自动投递 `created_at >= 水位` 或已被 Studio 纳入投递的事件；
+  * 水位推进前，在 outbox 里持久标记这次跨过的待发事件。即使它们还在退避或
+    引擎重启，也按原来的到期时间重试；不纳入水位之前的历史积压。
 
 更老的普通事件只在状态里报数（`stale`），需要时用「重发完成通知」或
 `handoffctl notifier --once` 人工处理。原生提问是例外：它只在自己的答复窗口内
@@ -42,8 +42,8 @@ outbox 里可能积着一堆历史 pending（别的进程、别的前端、更�
 
 ## 不做的事
 
-- **不改** outbox / 签名 / 退避语义：发不发、怎么重试全在 `handoff.notification` 里，
-  这里只负责「把该发的发出去」。
+- **不改**签名 / 退避语义：怎么重试全在 `handoff.notification` 里，这里只选择
+  哪些事件应该交给它投递。
 - **不把密钥写进任何地方**：`load_secret()` 原来的路径照旧，密钥由 `secrets_bridge`
   在服务构造时补进环境。
 """
@@ -113,7 +113,7 @@ class NotificationPump:
         self._watermark_path = (
             Path(watermark_path) if watermark_path is not None else self.root / WATERMARK_FILE
         )
-        #: 自动投递的下界：比它更老的事件只报数，不擅自重发。
+        #: 未加入投递的普通事件的下界：比它更老的只报数，不擅自重发。
         self.watermark = watermark or self._initial_watermark()
         self._state = {
             "running": False,
@@ -180,8 +180,7 @@ class NotificationPump:
     def _advance_watermark(self, created_at: str | None) -> None:
         """把水位推进到已见过的最新事件时间，只前进不后退。
 
-        比较用「不早于」：已发出去的那条事件的 `created_at` 本身就在水位上，
-        下一轮不该再被算成新的。相等时也落一次盘，这样重启后水位文件一定存在。
+        已送达的事件由 outbox 排除；相等时也落一次盘，确保重启能读到水位文件。
         """
         if not created_at:
             return
@@ -300,6 +299,12 @@ class NotificationPump:
                 "error": self._state["last_error"],
             }
 
+        latest = max((row["created_at"] for row in fresh if row["deadline_at"] is None), default=None)
+        if latest is not None and parse(latest) >= parse(self.watermark):
+            # Persist eligibility before sending or saving the newer cutoff. The entire
+            # crossed range matters: another row might be waiting for its retry time.
+            notifier.outbox.admit_studio_through(self.watermark, latest)
+
         sent = 0
         failed = 0
         errors: list[dict] = []
@@ -327,11 +332,7 @@ class NotificationPump:
             if result.get("pending") is not None:
                 pending = int(result["pending"])
 
-        # 发过（或确认无需再发）就推进水位：这些事件下一轮不该再被当成「新的」
-        last_seen = next(
-            (row["created_at"] for row in reversed(fresh) if row["deadline_at"] is None), None,
-        )
-        self._advance_watermark(last_seen)
+        self._advance_watermark(latest)
         self._note(
             pending=pending,
             stale=stale,

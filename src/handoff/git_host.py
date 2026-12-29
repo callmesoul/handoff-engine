@@ -53,6 +53,10 @@ class PRState:
         return self.state.upper() == "MERGED" and bool(self.merge_commit_sha)
 
 
+class MergeRejected(ExecutionError):
+    """The platform definitively rejected this merge request (nothing enqueued)."""
+
+
 class GitHost(Protocol):
     def create_pr(self, repo: str, *, head: str, base: str, title: str, body: str) -> PRState: ...
     def get_pr(self, repo: str, number: int) -> PRState: ...
@@ -100,6 +104,29 @@ def _gh_failure_is_retryable(res, stderr: str) -> bool:
     """
     text = f"{stderr} {getattr(res, 'stdout', '') or ''}".lower()
     return any(marker in text for marker in _RETRYABLE_GH_MARKERS)
+
+
+_AUTO_MERGE_UNSUPPORTED = (
+    "auto-merge is not allowed for this repository",
+    "auto-merge is not allowed for this pull request",
+)
+_MERGE_REJECTIONS = _AUTO_MERGE_UNSUPPORTED + (
+    "pull request is not mergeable",
+    "base branch policy prohibits the merge",
+    "protected branch hook declined",
+    "repository rule violations found",
+    "merge commits are not allowed on this repository",
+    "squash merging is not allowed on this repository",
+    "rebase merging is not allowed on this repository",
+    "resource not accessible by personal access token",
+    "resource not accessible by integration",
+)
+
+
+def _known_merge_response(exc: ExecutionError, markers: tuple[str, ...]) -> bool:
+    text = f"{exc.message}\n{exc.context.get('stderr') or ''}".lower()
+    # A broken connection or unknown output is NOT an acknowledgement.
+    return not _gh_failure_is_retryable(None, text) and any(marker in text for marker in markers)
 
 
 class GitHubHost:
@@ -261,13 +288,20 @@ class GitHubHost:
             self._gh(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--auto"])
             return
         except ExecutionError as auto_error:
+            if not _known_merge_response(auto_error, _AUTO_MERGE_UNSUPPORTED):
+                if _known_merge_response(auto_error, _MERGE_REJECTIONS):
+                    detail = clean(auto_error.context.get("stderr") or auto_error.message, 500)
+                    raise MergeRejected(f"PR #{number} 平台拒绝合并：{detail}") from auto_error
+                raise
             try:
                 # 不用 --delete-branch：删分支是人的决定，交付链路不替人做。
                 self._gh(["pr", "merge", str(number), "--repo", repo, f"--{method}"])
             except ExecutionError as merge_error:
-                raise ExecutionError(
-                    f"PR #{number} 自动合并与直接合并都失败："
-                    f"{auto_error.message}；{merge_error.message}"
+                kind = MergeRejected if _known_merge_response(merge_error, _MERGE_REJECTIONS) else ExecutionError
+                auto_detail = clean(auto_error.context.get("stderr") or auto_error.message, 500)
+                merge_detail = clean(merge_error.context.get("stderr") or merge_error.message, 500)
+                raise kind(
+                    f"PR #{number} 自动合并与直接合并都失败：{auto_detail}；{merge_detail}"
                 ) from merge_error
 
     def close_pr(self, repo: str, number: int) -> None:
@@ -284,7 +318,7 @@ class NullHost:
         raise ExecutionError("未配置 Git 托管凭据（gh），无法查询 PR")
 
     def enable_auto_merge(self, *args, **kwargs) -> None:
-        raise ExecutionError("未配置 Git 托管凭据（gh），无法开启自动合并")
+        raise MergeRejected("未配置 Git 托管凭据（gh），无法开启自动合并")
 
     def close_pr(self, *args, **kwargs) -> None:
         raise ExecutionError("未配置 Git 托管凭据（gh），无法关闭 PR")
@@ -342,7 +376,7 @@ class LocalHost:
         )
 
     def enable_auto_merge(self, repo: str, number: int, *, method: str = "squash") -> None:
-        raise ExecutionError("本地沙箱不模拟合并：没有真实平台，就不会有 merge_sha")
+        raise MergeRejected("本地沙箱不模拟合并：没有真实平台，就不会有 merge_sha")
 
     def close_pr(self, repo: str, number: int) -> None:
         path = self._path(repo, number)

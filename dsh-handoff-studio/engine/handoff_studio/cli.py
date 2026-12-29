@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-import time
 from pathlib import Path
+from threading import Event, Thread
 
 from handoff.config import Config
 from handoff.errors import HandoffError
@@ -30,7 +31,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="绑定地址（只允许回环）")
     parser.add_argument("--port", type=int, default=8791, help="监听端口（0 = 由系统分配）")
     parser.add_argument("--once", action="store_true", help="只打印一次状态就退出（自检用）")
+    parser.add_argument("--parent-stdin", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    stopping = Event()
+    if args.parent_stdin and not args.once:
+        # The host owns this pipe. Windows venv launchers forward it to the
+        # real interpreter, which receives EOF even if the host dies.
+        def watch_parent() -> None:
+            try:
+                fd = sys.stdin.fileno()
+                # Raw reads avoid holding a buffered-reader lock at shutdown
+                # if startup fails while the host still holds the pipe open.
+                while os.read(fd, 1):
+                    pass
+            except OSError:
+                pass
+            finally:
+                stopping.set()
+
+        Thread(target=watch_parent, name="studio-parent", daemon=True).start()
 
     root = Path(args.root).resolve() if args.root else _find_root()
     try:
@@ -82,8 +102,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"全自动模式已恢复，但唤醒监听未启动：{wake.get('reason')}", file=sys.stderr, flush=True)
     service.start_conversations()
     try:
-        while True:
-            time.sleep(3600)
+        while not stopping.wait(1):
+            # A finite wait also allows Ctrl+C on Windows Python < 3.14.
+            pass
     except KeyboardInterrupt:
         pass
     finally:

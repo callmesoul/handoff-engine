@@ -26,7 +26,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,18 +303,11 @@ class PanelService:
         self._host = host
         self.state_path = self.root / ".handoff-run" / "panel-state.json"
         self._lock = threading.RLock()
-        # cmd_deliver 会经历 delivered→deployed→verifying→verified 多步状态跳转，
-        # 两个入口（验收/恢复推进）并发跑时，后写者拿旧 revision 直接写 verified，
-        # 会撞「deployed→verified」非法跳转。面板内所有验收入口共用这把非阻塞互斥锁。
-        #
-        # threading.Lock 无法查询是谁占着，过去的失败路径（advance/reverify 抢到锁
-        # 后线程异常退出、_auto_deliver 的 spin 漏放）会留下一把永远不会释放的锁，
-        # 面板从此一直报「已有部署/验收在进行（含恢复推进）」，任务哪怕已经 failed
-        # 也无法强制验收，只能重启插件。这里自己记下持有者线程 _verify_owner；拿不到
-        # 锁时看它是否还活着：活着就照常挡，死了就安全 release 收回（Lock.release()
-        # 允许任意线程调用，不会误伤真在跑的验收）。_verify_owner 只在 _lock 内读写。
+        # 所有验收入口共用这把锁：锁和线程归属在 _lock 下同时读写，
+        # 后台验收在启动时接过归属；仅记录的持有者已退出时才能收回泄漏锁。
         self._verify_mutex = threading.Lock()
         self._verify_owner: threading.Thread | None = None
+        self._verify_changed = threading.Condition(self._lock)
         # 最近一次执行（面板横幅、打断/续话都按它来）。并发执行时这里只是
         # 「最近开始的那一单」，全部在跑的 run 另见 _runs。
         self._active: ActiveRun | None = None
@@ -323,6 +316,8 @@ class PanelService:
         self._runs: list[ActiveRun] = []
         self._deliver: dict | None = None
         self._advance: dict | None = None
+        self._advance_thread: threading.Thread | None = None
+        self._deliver_thread: threading.Thread | None = None
         self._auto_stop = threading.Event()
         self._auto_thread: threading.Thread | None = None
         self._wake = threading.Event()
@@ -1401,6 +1396,9 @@ class PanelService:
             )
             run.logs.append(f"[{_stamp()}] 跳过自动验收：{message}")
             with self._lock:
+                # 这条跳过记录不占验收锁，不能覆盖正在运行的手动验收槽位。
+                if self._deliver_is_active():
+                    return
                 self._deliver = {
                     "task_id": task_id,
                     "done": True,
@@ -1418,14 +1416,13 @@ class PanelService:
         # 停在 deployed，所以改成排队等一下——验收锁释放后立刻接手。
         if not self._acquire_verify_mutex():
             run.logs.append(f"[{_stamp()}] 已有验收在进行，排队等它结束…")
-            if not self._verify_mutex.acquire(timeout=self._VERIFY_WAIT_SECONDS):
+            if not self._acquire_verify_mutex(timeout=self._VERIFY_WAIT_SECONDS):
                 run.logs.append(f"[{_stamp()}] 等验收锁超时，跳过自动验收（避免状态并发跳转）")
                 return
-            self._verify_owner = threading.current_thread()
-        run.logs.append(f"[{_stamp()}] 交付完成（{status}），自动验收中…")
-        args = SimpleNamespace(task_id=task_id, no_push=False)
-        buffer = io.StringIO()
         try:
+            run.logs.append(f"[{_stamp()}] 交付完成（{status}），自动验收中…")
+            args = SimpleNamespace(task_id=task_id, no_push=False)
+            buffer = io.StringIO()
             with contextlib.redirect_stderr(buffer):
                 result = cmd_deliver(args, self.config)
             outcome = result.get("result")
@@ -1884,24 +1881,9 @@ class PanelService:
                 continue
             task_id = task.get("id")
             try:
-                # 先把 claim 清掉：失败时 claim 还留着，直接 transition 会在
-                # claim 校验处被挡（租约未过期）。release_lease 本身就会把状态
-                # 一并置回 open。
-                if task.get("claim"):
-                    self._store(push=False).release_lease(
-                        task_id,
-                        actor=self.PANEL_ACTOR,
-                        reason="额度/服务恢复，自动重试",
-                        sync=False,
-                    )
-                else:
-                    self._store(push=False).transition(
-                        task_id,
-                        "open",
-                        expected_revision=task["revision"],
-                        summary="额度/服务恢复，自动重试重新入队",
-                        actor=self.PANEL_ACTOR,
-                    )
+                self._store(push=False).requeue_auto_retry(
+                    task_id, expected_revision=task["revision"], actor=self.PANEL_ACTOR, current=current,
+                )
                 reopened.append(task_id)
             except HandoffError:
                 # 单个任务重排失败（revision 变了、别人抢先了）不该拖垮整轮
@@ -2486,113 +2468,107 @@ class PanelService:
             store_commit=store.task_commit(task_id),
         )
 
-    @staticmethod
-    def _advance_is_active(info: dict | None) -> bool:
-        """这条恢复推进/重新验收记录是否真的还有后台线程在跑。
+    def _advance_is_active(self) -> bool:
+        return self._advance_thread is not None and self._advance_thread.is_alive()
 
-        `_advance` 是单个复用槽位：advance / reverify_task 都在入口把 `done=False`
-        写进去，正常情况下由后台线程收尾时改成 `done=True`。但入口在**抢验收锁
-        之前**就先检查它——而抢锁失败时直接抛 ConflictError，不会写 done；父线程
-        更可能在 spawn 的一瞬间就失败（`thread.start()` 抛错、进程被回收）。于是
-        那条 `done=False` 的记录会永远留在状态里，之后每次 advance / reverify /
-        deliver 都被它挡成「已有部署/验收在进行（含恢复推进），请等它结束」，
-        任务哪怕已经 failed 也再无法进入验收，只能重启插件。
+    def _deliver_is_active(self) -> bool:
+        return self._deliver_thread is not None and self._deliver_thread.is_alive()
 
-        单靠 `done` 不足以区分「真在跑」和「残留记录」：`_advance_task` /
-        `_reverify_task` 会在 spin 起来之前先把 `steps` 等字段补上，而真正的后台
-        线程名字是 `panel-advance-*` / `panel-reverify-*`。这里用线程存活作为唯一
-        权威——比 `done` 更可靠，也不需要重启进程。
-        """
-        if not isinstance(info, dict) or info.get("done"):
-            return False
-        # 1) 后台线程还活着 → 确实在跑，继续挡。
-        for thread in threading.enumerate():
-            if thread.name.startswith(("panel-advance-", "panel-reverify-")) and thread.is_alive():
-                return True
-        # 2) 没有活线程 → 这是上一次失败/崩溃留下的陈旧记录，不该再挡路。
-        return False
-
-    @staticmethod
-    def _deliver_is_active(info: dict | None) -> bool:
-        """验收槽位是否真有后台线程在跑（同 _advance_is_active 的理由）。"""
-        if not isinstance(info, dict) or info.get("done"):
-            return False
-        # 手动/自动验收线程名是 panel-deliver-*；自动跟进在 _auto_deliver 里跑。
-        for thread in threading.enumerate():
-            if thread.name.startswith("panel-deliver-") and thread.is_alive():
-                return True
-            if thread.name.startswith("panel-followup-") and thread.is_alive():
-                return True
-        return False
-
-    def _acquire_verify_mutex(self) -> bool:
-        """拿验收锁；若锁被一个已死的线程占着（历史失败留下的泄漏），安全收回。
-
-        必须在 ``self._lock`` 里调用。``_verify_owner`` 是最后一次成功 acquire 的
-        线程；只有它活着才算真的在验收。持有者已退出时，Lock.release() 可由任意
-        线程调用，因此能安全收回泄漏的锁。
-        """
-        if self._verify_mutex.acquire(blocking=False):
-            self._verify_owner = threading.current_thread()
-            return True
-        owner = getattr(self, "_verify_owner", None)
-        if owner is not None and owner.is_alive():
-            return False
-        # 持有者已经退出（或从未被记录）：这是泄漏的锁。清空槽位再拿一次。
-        while self._verify_mutex.locked():
-            try:
-                self._verify_mutex.release()
-            except RuntimeError:
-                break
-        if self._verify_mutex.acquire(blocking=False):
-            self._verify_owner = threading.current_thread()
-            return True
-        return False
+    def _acquire_verify_mutex(self, *, timeout: float = 0.0) -> bool:
+        """Acquire for this thread, recovering only a known owner that has exited."""
+        deadline = time.monotonic() + timeout
+        with self._verify_changed:
+            while True:
+                owner = self._verify_owner
+                if owner is not None and not owner.is_alive():
+                    # Both the lock and its owner are managed under _lock. No real
+                    # owner can take over between reclaiming and acquiring it.
+                    self._verify_mutex.release()
+                    self._verify_owner = None
+                if self._verify_mutex.acquire(blocking=False):
+                    self._verify_owner = threading.current_thread()
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                # A thread that leaked the lock on exit cannot notify our waiters.
+                self._verify_changed.wait(min(remaining, 1.0))
 
     def _release_verify_mutex(self) -> None:
-        """释放验收锁并清掉持有者记录。只在确认自己持有过锁时调用。"""
-        if getattr(self, "_verify_owner", None) is threading.current_thread():
-            self._verify_owner = None
-        try:
+        with self._verify_changed:
+            if self._verify_owner is not threading.current_thread():
+                return
             self._verify_mutex.release()
-        except RuntimeError:
-            pass
+            self._verify_owner = None
+            self._verify_changed.notify_all()
+
+    def _start_acceptance_worker(
+        self, slot: dict, thread_attr: str, *, name: str,
+        target: Callable[..., None], args: tuple, reserved: bool,
+    ) -> dict:
+        """Start and hand off under _lock, before the target can access the store."""
+        def run() -> None:
+            # Wait until start() and the ownership handoff have finished.
+            with self._lock:
+                if slot["done"]:  # start() reported a failure
+                    return
+            try:
+                target(*args)
+            except HandoffError as exc:
+                slot["error"] = f"{exc.code}: {exc.message}"
+            except Exception as exc:  # noqa: BLE001 - background operation
+                slot["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                with self._lock:
+                    # Also releases a lock acquired later by a merge-first advance.
+                    self._release_verify_mutex()
+                    slot.update(done=True, finished_at=iso())
+                    setattr(self, thread_attr, None)
+
+        try:
+            thread = threading.Thread(target=run, name=name, daemon=True)
+            thread.start()
+        except BaseException:
+            slot.update(done=True, finished_at=iso(), error="后台线程启动失败")
+            if reserved:
+                self._release_verify_mutex()
+            raise
+        setattr(self, thread_attr, thread)
+        if reserved:
+            self._verify_owner = thread
+        return dict(slot)
+
+    def _prepare_deliver(self, task_id: str, force: bool) -> None:
+        """Optional synchronous preparation, after reserving the acceptance lock."""
 
     def deliver(self, task_id: str, force: bool = False) -> dict:
         with self._lock:
-            if self._deliver_is_active(self._deliver):
+            if self._deliver_is_active():
                 raise ConflictError(f"已有验收在进行: {self._deliver.get('task_id')}")
             if not self._acquire_verify_mutex():
                 raise ConflictError("已有部署/验收在进行（含恢复推进），请等它结束")
-            self._deliver = {"task_id": task_id, "done": False, "started_at": iso(), "result": None, "error": None}
-            slot = self._deliver
-        thread = threading.Thread(
-            target=self._deliver_task, args=(task_id, force), name=f"panel-deliver-{task_id}", daemon=True
-        )
         try:
-            thread.start()
-        except Exception:
-            slot["done"] = True
-            slot["error"] = "后台线程启动失败"
+            # Preparation may sync/push the store; keep acceptance reserved
+            # without blocking unrelated panel operations on _lock.
+            self._prepare_deliver(task_id, force)
+            slot = {"task_id": task_id, "done": False, "started_at": iso(), "result": None, "error": None}
+        except BaseException:
             self._release_verify_mutex()
             raise
-        return dict(self._deliver)
+        with self._lock:
+            self._deliver = slot
+            return self._start_acceptance_worker(
+                slot, "_deliver_thread", name=f"panel-deliver-{task_id}",
+                target=self._deliver_task, args=(task_id, force), reserved=True,
+            )
 
     def _deliver_task(self, task_id: str, force: bool = False) -> None:
         from ..cli import cmd_deliver
 
         args = SimpleNamespace(task_id=task_id, no_push=False, force=force)
-        buffer = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(buffer):
-                result = cmd_deliver(args, self.config)
-            self._deliver.update(done=True, finished_at=iso(), result=result)
-        except HandoffError as exc:
-            self._deliver.update(done=True, finished_at=iso(), error=f"{exc.code}: {exc.message}")
-        except Exception as exc:  # noqa: BLE001
-            self._deliver.update(done=True, finished_at=iso(), error=f"{type(exc).__name__}: {exc}")
-        finally:
-            self._release_verify_mutex()
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = cmd_deliver(args, self.config)
+        self._deliver.update(result=result)
 
     # -- 恢复推进 ------------------------------------------------------------
     def advance(self, task_id: str) -> dict:
@@ -2616,12 +2592,9 @@ class PanelService:
         # 验收本身，所以锁改成在进入 cmd_deliver 之前才拿。
         merge_first = self._advance_is_merge_first(current)
         with self._lock:
-            if self._advance_is_active(self._advance):
+            if self._advance_is_active():
                 raise ConflictError(f"已有恢复推进在进行: {self._advance.get('task_id')}")
-            if not merge_first:
-                if not self._acquire_verify_mutex():
-                    raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
-            self._advance = {
+            slot = {
                 "task_id": task_id,
                 "done": False,
                 "started_at": iso(),
@@ -2630,22 +2603,13 @@ class PanelService:
                 "message": None,
                 "error": None,
             }
-            slot = self._advance
-        thread = threading.Thread(
-            target=self._advance_task,
-            args=(task_id, not merge_first),
-            name=f"panel-advance-{task_id}",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except Exception:
-            slot["done"] = True
-            slot["error"] = "后台线程启动失败"
-            if not merge_first:
-                self._release_verify_mutex()
-            raise
-        return dict(self._advance)
+            if not merge_first and not self._acquire_verify_mutex():
+                raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
+            self._advance = slot
+            return self._start_acceptance_worker(
+                slot, "_advance_thread", name=f"panel-advance-{task_id}",
+                target=self._advance_task, args=(task_id, not merge_first), reserved=not merge_first,
+            )
 
     @staticmethod
     def _advance_is_merge_first(task) -> bool:
@@ -2661,110 +2625,92 @@ class PanelService:
             return False
         return bool((task.get("result") or {}).get("pr_number"))
 
-    def _advance_task(self, task_id: str, caller_holds_mutex: bool = False) -> None:
+    def _advance_task(self, task_id: str, mutex_reserved: bool = False) -> None:
         from ..cli import cmd_deliver
 
         store = self._store(push=True)
         steps: list[str] = self._advance["steps"] if self._advance else []
-        # 锁的归属必须由调用方显式交代：advance() 只在「不需要合并」时预先持锁。
-        # 这里不能靠状态重新推断——状态一读失败，那把已经拿到的锁就再也没人释放，
-        # 之后所有验收都会报「已有部署/验收在进行」，直到进程重启。
-        mutex_held = caller_holds_mutex
-        try:
-            task = store.get(task_id)
-            status = task["status"]
-            if status not in _ADVANCE_STATES:
-                raise ConflictError(
-                    f"当前状态 {status} 不需要恢复推进（仅 {', '.join(sorted(_ADVANCE_STATES))} 可用）"
+        task = store.get(task_id)
+        status = task["status"]
+        if status not in _ADVANCE_STATES:
+            raise ConflictError(
+                f"当前状态 {status} 不需要恢复推进（仅 {', '.join(sorted(_ADVANCE_STATES))} 可用）"
+            )
+
+        def deliver_now() -> dict:
+            """进入 cmd_deliver 前拿到验收互斥锁；拿不到就明确报冲突。"""
+            if not mutex_reserved and not self._acquire_verify_mutex():
+                raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
+            args = SimpleNamespace(task_id=task_id, no_push=False)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return cmd_deliver(args, self.config)
+
+        # 1) 断在合并前：有 PR 走自动合并；目录模式（无 PR）没有合并环节，直接部署验收
+        if status in ("delivered", "awaiting_merge"):
+            result = task.get("result") or {}
+            pr_number = result.get("pr_number")
+            # 「有分支、有已推送提交、却没有 pr_number」不是目录模式，而是交付事实
+            # 缺了一块（典型：执行器中途失败，人补了提交推送和 PR，但回填时只写了
+            # head_sha/branch）。此时按目录模式走会去要 result.worktree 并报
+            # 「任务没有可用的工作目录，无法重新推送」——把一个已经有 PR 的任务
+            # 卡死在 delivered。这里直接说明缺的是什么，人能一步补上。
+            if not pr_number and result.get("branch") and result.get("head_sha") and not result.get("worktree"):
+                raise ExecutionError(
+                    "任务有已推送分支却没有 PR 记录（result.pr_number 为空），"
+                    "恢复推进无法判断该合并还是直接部署。请先回填 PR："
+                    f"handoffctl record-result {task_id} --pr <PR 链接>"
                 )
-
-            def deliver_now() -> dict:
-                """进入 cmd_deliver 前拿到验收互斥锁；拿不到就明确报冲突。"""
-                nonlocal mutex_held
-                if not mutex_held:
-                    mutex_held = self._acquire_verify_mutex()
-                    if not mutex_held:
-                        raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
-                args = SimpleNamespace(task_id=task_id, no_push=False)
-                with contextlib.redirect_stderr(io.StringIO()):
-                    return cmd_deliver(args, self.config)
-
-            # 1) 断在合并前：有 PR 走自动合并；目录模式（无 PR）没有合并环节，直接部署验收
-            if status in ("delivered", "awaiting_merge"):
-                result = task.get("result") or {}
-                pr_number = result.get("pr_number")
-                # 「有分支、有已推送提交、却没有 pr_number」不是目录模式，而是交付事实
-                # 缺了一块（典型：执行器中途失败，人补了提交推送和 PR，但回填时只写了
-                # head_sha/branch）。此时按目录模式走会去要 result.worktree 并报
-                # 「任务没有可用的工作目录，无法重新推送」——把一个已经有 PR 的任务
-                # 卡死在 delivered。这里直接说明缺的是什么，人能一步补上。
-                if not pr_number and result.get("branch") and result.get("head_sha") and not result.get("worktree"):
-                    raise ExecutionError(
-                        "任务有已推送分支却没有 PR 记录（result.pr_number 为空），"
-                        "恢复推进无法判断该合并还是直接部署。请先回填 PR："
-                        f"handoffctl record-result {task_id} --pr <PR 链接>"
-                    )
-                if pr_number:
-                    if not self._advance_merge(task_id, pr_number, steps):
-                        self._advance.update(
-                            done=True,
-                            result="blocked",
-                            message="PR 尚未合并（gate 未通过或还在等待），状态未改；处理后可再点一次",
-                        )
-                        return
-                    status = "merged"
-                else:
-                    # 目录模式：改动已直接提交在目标分支（没有 PR / 合并环节）。
-                    # 无改动交付（只读验证类任务）没有自己的提交，交付目标就是基线，
-                    # 已经写在 deployment.target_sha 里；它没有东西可推，也不能因为
-                    # head_sha 为空就判死，否则这类任务永远推进不下去。
-                    no_change_target = (task.get("deployment") or {}).get("target_sha")
-                    if not result.get("head_sha"):
-                        if not no_change_target:
-                            worktree_hint = (result.get("worktree") or "").strip()
-                            raise ExecutionError(
-                                "任务缺少 head_sha（改动尚未提交），无法部署验收；"
-                                "不要重跑执行器，请在交付 worktree"
-                                + (f"（{worktree_hint}）" if worktree_hint else "")
-                                + "提交本次改动后补录："
-                                f"handoffctl record-result {task_id} --head-sha <提交 SHA> --branch <分支>"
-                            )
-                        steps.append(
-                            f"无改动交付：无 head_sha，跳过推送，按基线 {no_change_target[:12]} 对齐部署"
-                        )
-                    # delivered 时先补推未推上去的提交；已推送则是 no-op。
-                    elif status == "delivered":
-                        self._advance_push(task, steps)
-                    outcome = deliver_now()
-                    steps.append(f"目录模式跳过合并，直接部署验收：{outcome.get('result', 'unknown')}")
+            if pr_number:
+                if not self._advance_merge(task_id, pr_number, steps):
                     self._advance.update(
-                        done=True,
-                        result=outcome.get("result"),
-                        message=outcome.get("message"),
-                        deliver=outcome,
+                        result="blocked",
+                        message="PR 尚未合并（gate 未通过或还在等待），状态未改；处理后可再点一次",
                     )
                     return
-
-            # 2) 合并之后断掉：复用现有验收命令（部署对齐 + checks → verified）
-            if status in ("merged", "deployed", "verifying"):
+                status = "merged"
+            else:
+                # 目录模式：改动已直接提交在目标分支（没有 PR / 合并环节）。
+                # 无改动交付（只读验证类任务）没有自己的提交，交付目标就是基线，
+                # 已经写在 deployment.target_sha 里；它没有东西可推，也不能因为
+                # head_sha 为空就判死，否则这类任务永远推进不下去。
+                no_change_target = (task.get("deployment") or {}).get("target_sha")
+                if not result.get("head_sha"):
+                    if not no_change_target:
+                        worktree_hint = (result.get("worktree") or "").strip()
+                        raise ExecutionError(
+                            "任务缺少 head_sha（改动尚未提交），无法部署验收；"
+                            "不要重跑执行器，请在交付 worktree"
+                            + (f"（{worktree_hint}）" if worktree_hint else "")
+                            + "提交本次改动后补录："
+                            f"handoffctl record-result {task_id} --head-sha <提交 SHA> --branch <分支>"
+                        )
+                    steps.append(
+                        f"无改动交付：无 head_sha，跳过推送，按基线 {no_change_target[:12]} 对齐部署"
+                    )
+                # delivered 时先补推未推上去的提交；已推送则是 no-op。
+                elif status == "delivered":
+                    self._advance_push(task, steps)
                 outcome = deliver_now()
-                steps.append(f"验收：{outcome.get('result', 'unknown')}")
+                steps.append(f"目录模式跳过合并，直接部署验收：{outcome.get('result', 'unknown')}")
                 self._advance.update(
-                    done=True,
                     result=outcome.get("result"),
                     message=outcome.get("message"),
                     deliver=outcome,
                 )
                 return
 
-            self._advance.update(done=True, result="noop", message=f"状态 {status} 无需进一步动作")
-        except HandoffError as exc:
-            self._advance.update(done=True, error=f"{exc.code}: {exc.message}")
-        except Exception as exc:  # noqa: BLE001 - 后台线程不能崩
-            self._advance.update(done=True, error=f"{type(exc).__name__}: {exc}")
-        finally:
-            if mutex_held:
-                self._release_verify_mutex()
+        # 2) 合并之后断掉：复用现有验收命令（部署对齐 + checks → verified）
+        if status in ("merged", "deployed", "verifying"):
+            outcome = deliver_now()
+            steps.append(f"验收：{outcome.get('result', 'unknown')}")
+            self._advance.update(
+                result=outcome.get("result"),
+                message=outcome.get("message"),
+                deliver=outcome,
+            )
+            return
+
+        self._advance.update(result="noop", message=f"状态 {status} 无需进一步动作")
 
     def _advance_merge(self, task_id: str, pr_number, steps: list[str]) -> bool:
         """复用 worker 的自动合并子流程；返回是否真的推进到 merged。"""
@@ -2794,20 +2740,34 @@ class PanelService:
         return self._store(push=True).get(task_id)["status"] == "merged"
 
     def _advance_push(self, task: dict, steps: list[str]) -> tuple[str, str]:
-        """目录模式：把工作目录里已提交但没推上去的改动补推到当前分支。"""
-        worktree = _clean_path((task.get("result") or {}).get("worktree"))
-        path = Path(worktree) if worktree else None
-        if path is None or not path.is_dir() or not git(path, "rev-parse", "--git-dir").ok:
-            raise ExecutionError("任务没有可用的工作目录（result.worktree），无法重新推送")
-        branch = git_out(path, "rev-parse", "--abbrev-ref", "HEAD")
-        if not branch or branch == "HEAD":
-            raise ExecutionError("工作目录处于 detached HEAD，无法确定推送目标分支")
-        sha = git_out(path, "rev-parse", "HEAD")
-        pushed = git(path, "push", "origin", f"HEAD:{branch}", timeout=120)
-        if not pushed.ok:
-            raise ExecutionError(f"重新推送失败：{str(pushed.stderr or '')[:300]}")
-        steps.append(f"git push origin HEAD:{branch} 成功（{sha[:12]}）")
-        return branch, sha or ""
+        """Retry just the audited direct-mode commit, never the live checkout HEAD."""
+        from ..workspace import push_direct_commit
+
+        result = task.get("result") or {}
+        sha = result.get("head_sha")
+        if not sha:
+            raise ExecutionError("任务未记录可重试的直接目录提交，请人工核对后推送")
+        for event in self._iter_events(task["id"], newest_first=True):
+            meta = event.get("metadata") or {}
+            if (event.get("attempt") == task["attempt"] and event.get("to_status") == "delivered"
+                    and meta.get("direct") is True and meta.get("commit_sha") == sha):
+                branch, base = meta.get("direct_branch"), meta.get("direct_base_sha")
+                result_branch = result.get("branch")
+                # Old successful deliveries recorded pushed/head/branch but not the
+                # base. They can proceed to verification without sending anything.
+                if meta.get("pushed") is True and result_branch and branch in (None, result_branch):
+                    steps.append(f"直接目录交付已确认推送过（{sha[:12]}），不重复推送")
+                    return result_branch, sha
+                if isinstance(branch, str) and isinstance(base, str):
+                    worktree = _clean_path(result.get("worktree"))
+                    path = Path(worktree) if worktree else None
+                    if path is None or not path.is_dir() or not git(path, "rev-parse", "--git-dir").ok:
+                        raise ExecutionError("任务没有可用的工作目录（result.worktree），无法重新推送")
+                    push_direct_commit(path, branch, sha, base, timeout=120)
+                    steps.append(f"git push origin {sha[:12]}:{branch} 成功")
+                    return branch, sha
+                break
+        raise ExecutionError("缺少直接目录的原始分支或提交基线，无法安全补推；请人工核对后推送")
 
     # -- 重新验收 ------------------------------------------------------------
     def reverify_task(self, task_id: str, reason: str = "面板：重新验收") -> dict:
@@ -2828,11 +2788,9 @@ class PanelService:
             # 同步挡掉明显不合法的状态，别让按钮点了只回一句"已启动"再默默失败
             assert_reverify_transition(current, task_id)
         with self._lock:
-            if self._advance_is_active(self._advance):
+            if self._advance_is_active():
                 raise ConflictError(f"已有恢复推进在进行: {self._advance.get('task_id')}")
-            if not self._acquire_verify_mutex():
-                raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
-            self._advance = {
+            slot = {
                 "task_id": task_id,
                 "done": False,
                 "started_at": iso(),
@@ -2841,49 +2799,36 @@ class PanelService:
                 "message": None,
                 "error": None,
             }
-            slot = self._advance
-        thread = threading.Thread(
-            target=self._reverify_task, args=(task_id, reason), name=f"panel-reverify-{task_id}", daemon=True
-        )
-        try:
-            thread.start()
-        except Exception:
-            slot["done"] = True
-            slot["error"] = "后台线程启动失败"
-            self._release_verify_mutex()
-            raise
-        return dict(self._advance)
+            if not self._acquire_verify_mutex():
+                raise ConflictError("已有部署/验收在进行（含自动验收），请等它结束")
+            self._advance = slot
+            return self._start_acceptance_worker(
+                slot, "_advance_thread", name=f"panel-reverify-{task_id}",
+                target=self._reverify_task, args=(task_id, reason), reserved=True,
+            )
 
     def _reverify_task(self, task_id: str, reason: str) -> None:
         from ..cli import cmd_deliver
 
         store = self._store(push=True)
         steps: list[str] = self._advance["steps"] if self._advance else []
-        try:
-            task = store.get(task_id)
-            updated = store.request_reverify(
-                task_id,
-                expected_revision=task["revision"],
-                reason=reason,
-                actor=self.PANEL_ACTOR,
-            )
-            steps.append(f"重新验收：已清除验收结果回到 deployed（r{updated['revision']}）")
-            args = SimpleNamespace(task_id=task_id, no_push=False)
-            with contextlib.redirect_stderr(io.StringIO()):
-                outcome = cmd_deliver(args, self.config)
-            steps.append(f"验收：{outcome.get('result', 'unknown')}")
-            self._advance.update(
-                done=True,
-                result=outcome.get("result"),
-                message=outcome.get("message"),
-                deliver=outcome,
-            )
-        except HandoffError as exc:
-            self._advance.update(done=True, error=f"{exc.code}: {exc.message}")
-        except Exception as exc:  # noqa: BLE001 - 后台线程不能崩
-            self._advance.update(done=True, error=f"{type(exc).__name__}: {exc}")
-        finally:
-            self._release_verify_mutex()
+        task = store.get(task_id)
+        updated = store.request_reverify(
+            task_id,
+            expected_revision=task["revision"],
+            reason=reason,
+            actor=self.PANEL_ACTOR,
+        )
+        steps.append(f"重新验收：已清除验收结果回到 deployed（r{updated['revision']}）")
+        args = SimpleNamespace(task_id=task_id, no_push=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            outcome = cmd_deliver(args, self.config)
+        steps.append(f"验收：{outcome.get('result', 'unknown')}")
+        self._advance.update(
+            result=outcome.get("result"),
+            message=outcome.get("message"),
+            deliver=outcome,
+        )
 
     # -- 生命周期 ------------------------------------------------------------
     def shutdown(self) -> None:

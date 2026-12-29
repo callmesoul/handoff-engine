@@ -2290,23 +2290,63 @@ def test_resend_notify_api_replays_for_terminal_task(env, monkeypatch):
     ]
 
 
-def test_advance_push_pushes_current_branch(env, tmp_path):
+def test_advance_push_only_pushes_recorded_commit_to_its_original_branch(env, tmp_path, monkeypatch):
     remote = make_bare_remote(tmp_path, "adv", {"README.md": "# x\n"}, branch="dev")
     work = tmp_path / "adv-work"
     git(tmp_path, "clone", "-b", "dev", str(remote), str(work))
-    (work / "NEW.txt").write_text("local change\n", encoding="utf-8")
+    base = git(work, "rev-parse", "HEAD")
+    (work / "NEW.txt").write_text("task change\n", encoding="utf-8")
     git(work, "add", "NEW.txt")
-    git(work, "commit", "-m", "local change")
+    git(work, "commit", "-m", "task change")
     sha = git(work, "rev-parse", "HEAD")
+    git(work, "switch", "-c", "personal")
+    (work / "PRIVATE.txt").write_text("not part of the task\n", encoding="utf-8")
+    git(work, "add", "PRIVATE.txt")
+    git(work, "commit", "-m", "personal change")
+    monkeypatch.setattr(env.service, "_iter_events", lambda *_args, **_kwargs: iter([{
+        "attempt": 1, "to_status": "delivered",
+        "metadata": {"direct": True, "commit_sha": sha, "direct_branch": "dev", "direct_base_sha": base},
+    }]))
+    task = {"id": env.task["id"], "attempt": 1, "result": {"worktree": str(work), "head_sha": sha}}
 
     steps = []
-    branch, pushed_sha = env.service._advance_push(
-        {"result": {"worktree": str(work)}}, steps
-    )
-    assert branch == "dev"
-    assert pushed_sha == sha
+    assert env.service._advance_push(task, steps) == ("dev", sha)
     assert git(remote, "rev-parse", "dev") == sha
+    assert git(remote, "ls-tree", "--name-only", "dev") == "NEW.txt\nREADME.md"
+    assert not git(remote, "branch", "--list", "personal")
     assert steps and "git push" in steps[0]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_advance_push_does_not_retry_an_already_pushed_delivery(env, tmp_path, monkeypatch, legacy):
+    direct, remote = _make_direct_repo_with_origin(tmp_path)
+    base = git(direct, "rev-parse", "HEAD")
+    git(direct, "commit", "--allow-empty", "-m", "task change")
+    sha = git(direct, "rev-parse", "HEAD")
+    git(direct, "commit", "--allow-empty", "-m", "later release")
+    git(direct, "push", "origin", "dev")
+    tip = git(remote, "rev-parse", "dev")
+    metadata = {"direct": True, "commit_sha": sha, "pushed": True}
+    if not legacy:
+        metadata.update(direct_branch="dev", direct_base_sha=base)
+    monkeypatch.setattr(env.service, "_iter_events", lambda *_args, **_kwargs: iter([{
+        "attempt": 1, "to_status": "delivered", "metadata": metadata,
+    }]))
+    task = {"id": env.task["id"], "attempt": 1, "result": {"head_sha": sha, "branch": "dev"}}
+
+    assert env.service._advance_push(task, []) == ("dev", sha)
+    assert tip != sha and git(remote, "rev-parse", "dev") == tip
+
+
+def test_advance_push_refuses_legacy_delivery_without_provenance(env, tmp_path):
+    direct, remote = _make_direct_repo_with_origin(tmp_path)
+    base = git(remote, "rev-parse", "dev")
+    git(direct, "commit", "--allow-empty", "-m", "local only")
+    sha = git(direct, "rev-parse", "HEAD")
+    task = {"id": env.task["id"], "attempt": 1, "result": {"worktree": str(direct), "head_sha": sha}}
+    with pytest.raises(ExecutionError, match="原始分支或提交基线"):
+        env.service._advance_push(task, [])
+    assert git(remote, "rev-parse", "dev") == base
 
 
 class _VersionHandler(BaseHTTPRequestHandler):

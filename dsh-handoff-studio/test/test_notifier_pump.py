@@ -64,11 +64,19 @@ class FakeOutbox:
         if event_id:
             out = [r for r in out if r["event_id"] == event_id]
         if watermark is not None:
-            out = [r for r in out if r["created_at"] >= watermark]
+            out = [r for r in out if r.get("studio_admitted") or r["created_at"] >= watermark]
         return out[:limit]
 
+    def admit_studio_through(self, watermark, through):
+        for row in self.rows:
+            if row["event_id"] not in self.delivered and watermark <= row["created_at"] <= through:
+                row["studio_admitted"] = True
+
     def stale_due_count(self, watermark):
-        return sum(r["event_id"] not in self.delivered and r["created_at"] < watermark for r in self.rows)
+        return sum(
+            r["event_id"] not in self.delivered and not r.get("studio_admitted") and r["created_at"] < watermark
+            for r in self.rows
+        )
 
     def status(self, event_id):
         row = next((r for r in self.rows if r["event_id"] == event_id), None)
@@ -403,6 +411,66 @@ def test_live_question_retries_after_watermark_moves_past_it(tmp_path, monkeypat
     assert attempts == [event_id, newer, event_id]
     assert notifier.outbox.status(event_id)["delivered_at"] is not None
     assert notifier.outbox.pending_count() == 201
+
+
+def test_completion_retries_after_newer_success_and_restart_without_reviving_old_failures(tmp_path, monkeypatch):
+    from handoff.config import NotificationConfig
+
+    monkeypatch.setenv("HANDOFF_NOTIFY_SECRET", SECRET)
+    start = timeutil.parse("2026-01-01T01:00:00Z").timestamp()
+    clock = [start - 3600]
+    monkeypatch.setattr(notification, "time", SimpleNamespace(time=lambda: clock[0], sleep=time.sleep))
+    controlled_now = lambda: datetime.fromtimestamp(clock[0], timezone.utc)
+    monkeypatch.setattr(timeutil, "now", controlled_now)
+    monkeypatch.setattr(pump_mod, "now", controlled_now)
+    config = NotificationConfig(retry_initial_seconds=30)
+    notifier = Notifier(tmp_path, config)
+    sink = "http://127.0.0.1:9/v1/handoff/completed"
+
+    def enqueue():
+        return notifier.enqueue(task_completed_payload(task=_task(TASK_ID), store_commit="d" * 40), url=sink)
+
+    backlog = enqueue()
+    notifier.outbox.failed(backlog, error="old standalone notifier failure", delay=1)
+    clock[0] = start
+    first_id = enqueue()
+    held_id = enqueue()
+    notifier.outbox.failed(held_id, error="still waiting in backoff", delay=40)
+    attempts = []
+
+    def send(event, _secret):
+        attempts.append(event["event_id"])
+        if attempts == [first_id]:
+            raise ExecutionError("temporary frontend queue failure")
+
+    monkeypatch.setattr(notifier, "_send", send)
+    pump = NotificationPump(tmp_path, config, notifier_factory=lambda: notifier, watermark=iso())
+    result = pump.flush()
+    assert result["failed"] == result["stale"] == 1
+    assert result["errors"][0]["retry_in_seconds"] == 30
+
+    clock[0] += 1
+    second_id = enqueue()
+    assert pump.flush()["sent"] == 1
+    assert attempts == [first_id, second_id], "first event is still in backoff"
+    assert pump.watermark > notifier.outbox.status(first_id)["created_at"]
+
+    clock[0] = start + 30
+    # Reopen both the pump and SQLite; keep eligibility even when grace moves past it.
+    reopened = Notifier(tmp_path, config)
+    monkeypatch.setattr(reopened, "_send", send)
+    restarted = NotificationPump(tmp_path, config, notifier_factory=lambda: reopened, grace_seconds=0)
+    result = restarted.flush()
+    assert result["sent"] == result["stale"] == 1
+    assert result["pending"] == 2
+    assert attempts == [first_id, second_id, first_id]
+    assert reopened.outbox.status(first_id)["delivered_at"] is not None
+    assert reopened.outbox.status(held_id)["delivered_at"] is None
+
+    clock[0] = start + 40
+    assert restarted.flush()["sent"] == 1
+    assert attempts == [first_id, second_id, first_id, held_id]
+    assert reopened.outbox.status(backlog)["delivered_at"] is None
 
 
 # -- 服务接线 ----------------------------------------------------------------

@@ -12,6 +12,10 @@ class Store:
     def get(self, _):
         import copy
         return copy.deepcopy(self.task)
+    def record_observation(self, task_id, *, current, event_type, **kwargs):
+        assert task_id == self.task['id'] and current(self.task)
+        assert event_type == 'merge.blocked'
+        return True
     def update(self, _, *, expected_revision, mutate, **kwargs):
         assert expected_revision == self.task['revision']
         mutate(self.task)

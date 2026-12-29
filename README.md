@@ -71,6 +71,8 @@ git init -b main
 
 需要 HTTP/OpenAPI 或 registered suite 使用凭据时，按 [双端验收密钥分发](doc/SECRET-DISTRIBUTION.md) 配置 public reference；创建任务前会同步确认前后端均存在，并可校验同值。
 
+高风险路径默认由人工合并。只有在 `config/checks.yaml` 中将 `gate.allow_high_risk_auto_merge` 设为不带引号的布尔值 `true`，才允许自动合并这类改动；其他合并门禁仍然生效。若此前设置的是字符串 `"true"` 或 `"false"`，请改成布尔值。
+
 ```bash
 export HANDOFF_ROOT=~/code/handoff-store
 handoffctl --root "$HANDOFF_ROOT" doctor --role frontend
@@ -105,6 +107,12 @@ handoffctl --root "$HANDOFF_ROOT" admin index
 用 `acceptance.report` 约定共享报告需要回答的问题；需要实测证据才能通过验收时，在草稿顶层设 `"require_business_evidence": true`（可选布尔值，缺省 `false`）。检查通过但没有本轮合格证据，`deliver` 返回 `awaiting_business_evidence`，保留检查结果，任务仍为 `deployed`。目标侧可补交后重跑 `deliver`，详见 [业务证据门禁](doc/HANDOFF-SPEC.md#dev-联调和业务证据门禁)。
 
 前端用 `handoffctl report <task-id>` 或任务面板阅读共享报告，不需要访问后端仓。`verified` 不等于前端已验收；负责人仍须在 `accept` 前核对证据和前端结果。`/version` 只证明部署版本。使用新增字段前先升级读写任务的引擎组件。
+
+OpenAPI 验收按契约中声明的响应码和媒体类型逐一比对：例如 `400` 响应或 `application/xml` 中存在的字段，不能补足 `200 application/json` 缺少的字段。
+
+目录模式开启自动提交时，开始执行前工作区和暂存区必须干净。自动推送只发送这次任务的单个提交，要求远端目标分支位于该提交的父版本；已有未推送提交或远端已分叉时请人工处理。执行期间请勿同时编辑同一目录，需要并行时使用隔离工作树。旧任务若未记录原始分支和基线，面板不会替它从当前分支补推；人工核对并推送任务提交后，可用 `handoffctl deliver <task-id>` 验收。
+
+平台明确拒绝合并时，队列会继续处理其他 PR；网络等原因导致结果不明时仍保留队列记录，防止同时发起另一个合并。升级前已有不明记录时，请先在平台核对对应 PR 的合并状态；合并或关闭后，下一次推进会解除阻塞。
 
 完整协议与部署说明：
 

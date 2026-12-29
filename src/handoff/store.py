@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Callable, ContextManager, TypeVar
@@ -890,15 +891,15 @@ class TaskStore:
         过去；不重试则整个 attempt 被 internal 失败判死
         （ho-20261228-Z1J1277Z attempt 4 就是这样折掉的）。
         """
-        last_exc: Exception | None = None
+        attempts = max(1, attempts)
         for i in range(attempts):
             try:
                 os.replace(src, dst)
                 return
-            except PermissionError as exc:
-                last_exc = exc
+            except PermissionError:
+                if i + 1 == attempts:
+                    raise
                 time.sleep(base_delay * (2 ** i))
-        raise last_exc  # type: ignore[misc]
 
     # -- 读取 --------------------------------------------------------------
     def _read(self, task_id: str) -> dict:
@@ -1346,12 +1347,12 @@ class TaskStore:
         )
 
     @_serialized
-    def _restart_write(
+    def _state_cas(
         self, task_id: str, mutate: Callable[[dict], None], *, expected_revision: int,
-        event_type: str, summary: str, actor: Actor | None = None,
+        event_type: str, summary: str, guard_restart: bool, actor: Actor | None = None,
         metadata: dict | None = None, links: dict | None = None,
     ) -> dict:
-        """Race ordinary restarts against change approval on the same branch CAS."""
+        """Update state and its audit event via the fast-forward-only branch CAS."""
         from .conversation import ConversationStore
 
         conversations = ConversationStore(self)
@@ -1363,16 +1364,17 @@ class TaskStore:
                     f"{task_id}: revision 冲突（本地期望 {expected_revision}，仓库实际 {task['revision']}）",
                     task_id=task_id, expected=expected_revision, actual=task["revision"],
                 )
-            if task.get("conversation_origin"):
-                raise LeaseError("会话变更派生的交付任务禁止重新执行", task_id=task_id)
-            conversations._guard_task_restart(task, base)
-            if not self.push_enabled and self.has_remote():
-                # No-push callers edit a local ref; honor reservations visible on
-                # the most recently fetched shared ref as well as local state.
-                remote_ref = f"refs/remotes/{self.config.store.remote}/{self.branch}"
-                remote_base = git_out(self.root, "rev-parse", "--verify", remote_ref)
-                if remote_base != base:
-                    conversations._guard_task_restart(task, remote_base)
+            if guard_restart:
+                if task.get("conversation_origin"):
+                    raise LeaseError("会话变更派生的交付任务禁止重新执行", task_id=task_id)
+                conversations._guard_task_restart(task, base)
+                if not self.push_enabled and self.has_remote():
+                    # No-push callers edit a local ref; honor reservations visible on
+                    # the most recently fetched shared ref as well as local state.
+                    remote_ref = f"refs/remotes/{self.config.store.remote}/{self.branch}"
+                    remote_base = git_out(self.root, "rev-parse", "--verify", remote_ref)
+                    if remote_base != base:
+                        conversations._guard_task_restart(task, remote_base)
             old_status = task["status"]
             mutate(task)
             task["revision"] += 1
@@ -1396,6 +1398,17 @@ class TaskStore:
         if sha:
             task["_commit"] = sha
         return self._after_write(task, sha=sha, changed=changed)
+
+    def _restart_write(
+        self, task_id: str, mutate: Callable[[dict], None], *, expected_revision: int,
+        event_type: str, summary: str, actor: Actor | None = None,
+        metadata: dict | None = None, links: dict | None = None,
+    ) -> dict:
+        """Race ordinary restarts against change approval on the same branch CAS."""
+        return self._state_cas(
+            task_id, mutate, expected_revision=expected_revision, event_type=event_type,
+            summary=summary, actor=actor, metadata=metadata, links=links, guard_restart=True,
+        )
 
     def _after_write(self, task: dict, *, sha: str | None, changed: bool) -> dict:
         """写入落盘之后统一收尾：终态通知。
@@ -1601,15 +1614,15 @@ class TaskStore:
                 task_id, worker_id=worker_id, claim_id=conversation_claim_id,
                 base_sha=base_sha, lease_seconds=lease_seconds, actor=actor,
             )
-        if task["claim"] and not self._lease_expired(task):
-            raise LeaseError(
-                f"{task_id}: 已被 {task['claim']['worker_id']} 持有，租约未过期",
-                task_id=task_id,
-                worker_id=task["claim"]["worker_id"],
-            )
         scope_refresh = self._refresh_scope_from_template(task)
 
         def apply(t: dict) -> None:
+            claim = t.get("claim") or {}
+            if claim and not self._lease_expired(t):
+                raise LeaseError(
+                    f"{task_id}: 已被 {claim['worker_id']} 持有，租约未过期",
+                    task_id=task_id, worker_id=claim["worker_id"],
+                )
             src = t["status"]
             if src in state.CLAIMED_STATES:
                 # 租约已过期：先把上一个 attempt 释放回 open，再认领
@@ -1654,8 +1667,7 @@ class TaskStore:
             metadata["scope_refreshed_removed"] = clean(", ".join(removed), 1500)
             summary += f"；scope 按模板刷新（+{len(added)}/-{len(removed)} 条 glob）"
 
-        writer = self._restart_write if task["status"] == "failed" else self._write
-        return writer(
+        return self._state_cas(
             task_id,
             apply,
             event_type="claim.acquired",
@@ -1663,6 +1675,7 @@ class TaskStore:
             actor=actor or Actor("worker", worker_id),
             metadata=metadata,
             expected_revision=task["revision"],
+            guard_restart=True,
         )
 
     def _refresh_scope_from_template(self, task: dict) -> tuple[dict, str] | None:
@@ -1759,37 +1772,43 @@ class TaskStore:
         task = self.get(task_id)
 
         def apply(t: dict) -> None:
-            if not t.get("claim") or t["claim"].get("worker_id") != worker_id or t.get("attempt") != attempt:
+            if (
+                t["status"] not in state.CLAIMED_STATES
+                or (t.get("claim") or {}).get("worker_id") != worker_id
+                or t.get("attempt") != attempt
+            ):
                 raise LeaseError(f"{task_id}: 租约不再属于 {worker_id}", task_id=task_id)
             t["claim"]["heartbeat_at"] = iso()
             t["claim"]["lease_expires_at"] = _future(lease_seconds)
 
-        return self._write(
+        return self._state_cas(
             task_id,
             apply,
             event_type="claim.heartbeat",
             summary=f"{worker_id} 续租至 {_future(lease_seconds)}",
             actor=Actor("worker", worker_id),
             expected_revision=task["revision"],
+            guard_restart=False,
         )
 
     def expire_lease(self, task_id: str, *, actor: Actor = SYSTEM) -> dict:
         task = self.get(task_id)
-        if not self._lease_expired(task):
-            raise LeaseError(f"{task_id}: 租约尚未过期", task_id=task_id)
 
         def apply(t: dict) -> None:
+            if t["status"] not in state.CLAIMED_STATES or not self._lease_expired(t):
+                raise LeaseError(f"{task_id}: 没有可回收的过期租约", task_id=task_id)
             state.assert_transition(t["status"], "open", task_id)
             t["status"] = "open"
             t["claim"] = None
 
-        return self._write(
+        return self._state_cas(
             task_id,
             apply,
             event_type="claim.expired",
             summary="租约过期，任务重新入队",
             actor=actor,
             expected_revision=task["revision"],
+            guard_restart=False,
         )
 
     def expire_stale(self, *, actor: Actor = SYSTEM) -> list[str]:
@@ -1821,6 +1840,11 @@ class TaskStore:
         # 未过期租约（worker 心跳续到 1 小时后）就一直占着任务，
         # 之后每次 claim 都撞 lease_lost（ho-20261228-Z1J1277Z attempt 5）。
         if not task.get("claim") and task["status"] == "open":
+            if expected_revision is not None and task["revision"] != expected_revision:
+                raise ConflictError(
+                    f"{task_id}: revision 冲突（本地期望 {expected_revision}，仓库实际 {task['revision']}）",
+                    task_id=task_id, expected=expected_revision, actual=task["revision"],
+                )
             return task
 
         def apply(t: dict) -> None:
@@ -1830,7 +1854,8 @@ class TaskStore:
             t["status"] = "open"
             t["claim"] = None
 
-        return self._write(
+        writer = self._write if task["status"] in state.CLAIMED_STATES | {"open"} else self._restart_write
+        return writer(
             task_id,
             apply,
             event_type="claim.released",
@@ -1838,6 +1863,60 @@ class TaskStore:
             actor=actor,
             expected_revision=expected_revision if expected_revision is not None else task["revision"],
         )
+
+    def requeue_auto_retry(
+        self, task_id: str, *, expected_revision: int, actor: Actor, current: datetime | None = None,
+    ) -> dict:
+        """Consume one scheduled retry on the same CAS that reopens the task."""
+        metadata: dict = {}
+
+        def apply(task: dict) -> None:
+            failure = task.get("failure") or {}
+            retry_at = failure.get("retry_at")
+            if (
+                task["status"] != "failed" or failure.get("retryable") is not True
+                or not retry_at or parse(retry_at) > (current or now())
+            ):
+                raise ConflictError(f"{task_id}: 任务没有到期的自动重试", task_id=task_id)
+            state.assert_transition(task["status"], "open", task_id)
+            task["status"] = "open"
+            task["claim"] = None
+            # Existing readers allow event metadata; do not leave a failure on
+            # the next running snapshot or require a new task schema.
+            metadata["auto_retry_count"] = int(failure.get("retry_count") or 0) + 1
+
+        return self._restart_write(
+            task_id, apply, expected_revision=expected_revision,
+            event_type="task.status_changed", summary="额度/服务恢复，自动重试重新入队",
+            actor=actor, metadata=metadata,
+        )
+
+    @_serialized
+    def auto_retry_count(self, task: dict) -> int:
+        """Return the consumed retry budget for this snapshot's execution chain."""
+        latest_revision, count = 0, 0
+        for path in self.event_dir(task["id"]).glob("*.json"):
+            if path.name.startswith("."):
+                continue  # Don't consume a budget from an abandoned atomic-write staging file.
+            try:
+                event = _load_json_text(path.read_text(encoding="utf-8")) or {}
+            except (OSError, UnicodeError):
+                continue
+            revision = event.get("task_revision")
+            if (
+                event.get("task_id") != task["id"] or type(revision) is not int
+                or not latest_revision < revision <= task["revision"]
+            ):
+                continue
+            # Lease expiry recovers an interrupted run, not a new retry budget.
+            # Explicit requeue/release or direct claim from failed resets it.
+            if event.get("to_status") == "open" and event.get("type") != "claim.expired":
+                details = event.get("metadata") or {}
+                recorded = details.get("auto_retry_count") if isinstance(details, dict) else None
+                latest_revision, count = revision, recorded if type(recorded) is int and recorded > 0 else 0
+            elif event.get("type") == "claim.acquired" and event.get("from_status") == "failed":
+                latest_revision, count = revision, 0
+        return count
 
     def fail(
         self,

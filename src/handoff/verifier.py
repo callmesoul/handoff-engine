@@ -593,45 +593,72 @@ def _diff_operation(
     for name, location in sorted(expected_params - actual_params, key=lambda x: (str(x[0]), str(x[1]))):
         problems.append(f"{method.upper()} {path} 缺少参数 {name}（in={location}）")
 
-    expected_responses = set((expected.get("responses") or {}).keys())
-    actual_responses = set((actual.get("responses") or {}).keys())
-    for code in sorted(expected_responses - actual_responses):
-        problems.append(f"{method.upper()} {path} 缺少响应码 {code}")
-
-    expected_props = _schema_props(expected, expected_root)
-    actual_props = _schema_props(actual, actual_root)
-    for name in sorted(expected_props - actual_props):
-        problems.append(f"{method.upper()} {path} 响应缺少字段 {name}")
+    # YAML can represent a response code as an integer; JSON always uses strings.
+    expected_responses = {str(code): response for code, response in (expected.get("responses") or {}).items()}
+    actual_responses = {str(code): response for code, response in (actual.get("responses") or {}).items()}
+    # Compare exact status and media keys: default/2XX, another status, or an
+    # alternate representation cannot satisfy an explicitly expected response.
+    for code, response in sorted(expected_responses.items()):
+        if code not in actual_responses:
+            problems.append(f"{method.upper()} {path} 缺少响应码 {code}")
+            continue
+        expected_content = _resolved_content(response, expected_root)
+        actual_content = _resolved_content(actual_responses[code], actual_root)
+        for media_type, media in sorted(expected_content.items()):
+            if media_type not in actual_content:
+                problems.append(f"{method.upper()} {path} 响应 {code} 缺少媒体类型 {media_type}")
+                continue
+            expected_props = _media_props(media, expected_root)
+            actual_props = _media_props(actual_content[media_type], actual_root)
+            for name in sorted(expected_props - actual_props):
+                problems.append(f"{method.upper()} {path} 响应缺少字段 {name}（{code} {media_type}）")
 
     # requestBody 也是契约的一部分：只声明响应、不校验请求，会让"少传了字段"的
     # 后端实现蒙混过关。期望为空时不校验（保持向后兼容：老契约只写响应）。
-    expected_req = _request_props(expected, expected_root)
-    actual_req = _request_props(actual, actual_root)
-    for name in sorted(expected_req - actual_req):
-        problems.append(f"{method.upper()} {path} 请求缺少字段 {name}")
+    expected_req = _resolved_content(expected.get("requestBody"), expected_root)
+    actual_req = _resolved_content(actual.get("requestBody"), actual_root)
+    for media_type, media in sorted(expected_req.items()):
+        if media_type not in actual_req:
+            problems.append(f"{method.upper()} {path} 请求缺少媒体类型 {media_type}")
+            continue
+        expected_props = _media_props(media, expected_root)
+        actual_props = _media_props(actual_req[media_type], actual_root)
+        for name in sorted(expected_props - actual_props):
+            problems.append(f"{method.upper()} {path} 请求缺少字段 {name}（{media_type}）")
     return problems
 
 
-def _schema_props(op: dict, root: dict | None = None) -> set[str]:
+def _resolved_content(entry, root: dict | None) -> dict:
+    """Resolve local Response or Request Body Object references before reading media types."""
+    seen = set()
+    while isinstance(entry, dict) and "$ref" in entry:
+        ref = entry["$ref"]
+        if not isinstance(ref, str) or ref in seen:
+            break
+        seen.add(ref)
+        target = _local_reference(ref, root)
+        if target is None:
+            break
+        entry = target
+    return (entry.get("content") or {}) if isinstance(entry, dict) else {}
+
+
+def _media_props(media, root: dict | None = None) -> set[str]:
     props: set[str] = set()
-    for response in (op.get("responses") or {}).values():
-        content = (response or {}).get("content") or {}
-        for media in content.values():
-            schema_obj = (media or {}).get("schema") or {}
-            # recursive=True：把 data.properties 等嵌套字段也展开。历史原因：
-            # 统一响应壳的 data 常被塞进 properties，嵌套字段（facets/lat/lng 等）
-            # 只有递归进去才能验到；顶层字段（code/data）仍照常收集。
-            _collect_props(schema_obj, props, root, recursive=True)
+    _collect_props((media or {}).get("schema"), props, root, recursive=True)
     return props
 
 
-def _request_props(op: dict, root: dict | None = None) -> set[str]:
-    """收集请求体字段（展开 $ref/allOf 等），供 openapi_diff 比对。"""
-    body = op.get("requestBody") or {}
-    props: set[str] = set()
-    for media in ((body.get("content") or {}).values()):
-        _collect_props((media or {}).get("schema") or {}, props, root, recursive=True)
-    return props
+def _local_reference(ref: str, root: dict | None) -> dict | None:
+    if not ref.startswith("#/") or root is None:
+        return None
+    target: object = root
+    for token in ref[2:].split("/"):
+        token = token.replace("~1", "/").replace("~0", "~")
+        if not isinstance(target, dict) or token not in target:
+            return None
+        target = target[token]
+    return target if isinstance(target, dict) else None
 
 
 def _collect_props(
@@ -661,16 +688,7 @@ def _collect_props(
     if recursive and isinstance(schema_obj.get("items"), dict):
         _collect_props(schema_obj["items"], props, root, _seen, recursive=True, _prefix=f"{_prefix}[]")
     ref = schema_obj.get("$ref")
-    if not (isinstance(ref, str) and ref.startswith("#/") and root is not None and ref not in _seen):
-        return
-    target: object = root
-    for token in ref[2:].split("/"):
-        token = token.replace("~1", "/").replace("~0", "~")
-        if not isinstance(target, dict) or token not in target:
-            target = None
-            break
-        target = target[token]
-    if isinstance(target, dict):
+    if isinstance(ref, str) and ref not in _seen and (target := _local_reference(ref, root)) is not None:
         _collect_props(target, props, root, _seen | {ref}, recursive=recursive, _prefix=_prefix)
 
 

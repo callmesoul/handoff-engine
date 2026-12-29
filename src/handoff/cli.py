@@ -1245,6 +1245,8 @@ def cmd_deliver(args, config: Config) -> dict:
     task_id = task["id"]
 
     force = bool(getattr(args, "force", False))
+    if force and task["status"] == "cancelled":
+        raise TransitionError(f"{task_id}: 已取消的任务无法直接进入验收")
     if force and task.get("require_business_evidence") is True and task["attempt"] < 1:
         # Without an attempt, a forced deployed task could never receive evidence.
         raise ConflictError("要求业务证据的任务必须先由交付方认领，才能开始验收")
@@ -1352,18 +1354,20 @@ def cmd_deliver(args, config: Config) -> dict:
         if not is_full_sha(observed):
             raise HandoffError(f"强制验收需要先读到环境版本：{probe_error or '版本探测失败'}")
         seeded_sha = observed
-        task = store.get(task_id)
 
+        # 保留探测前的 revision：不能把探测过程中发生的取消/重新交付当成本轮起点。
         def seed_deployed(t: dict) -> None:
             # 把环境当前 SHA 同时记为 target/observed，让任务合法进入 deployed；
             # 不是伪造——它正是环境此刻真实运行的提交（上面 probe 读到）。
+            if t["status"] == "cancelled":
+                raise TransitionError(f"{task_id}: 已取消的任务无法直接进入验收")
             require_snapshot(t, task)
             set_aligned_deployment(t, env, observed, observed)
             t["result"].pop("verification_outcome", None)
             t["failure"] = None
             t["status"] = "deployed"
 
-        store.update(
+        task = store.update(
             task_id,
             expected_revision=task["revision"],
             mutate=seed_deployed,
@@ -1371,7 +1375,6 @@ def cmd_deliver(args, config: Config) -> dict:
             summary=f"强制验收：以环境当前版本 {observed[:12]} 为目标",
             metadata={"target_sha": observed, "observed_sha": observed, "force": True},
         )
-        task = store.get(task_id)
         target_sha = observed
 
     proven_observed = seeded_sha

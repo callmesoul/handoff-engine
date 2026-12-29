@@ -30,7 +30,7 @@ from .errors import (
     StoreSyncError,
     TaskNotFound,
 )
-from .git_host import get_host
+from .git_host import MergeRejected, get_host
 from .gitcmd import resolve_remote_ref
 from .pathgate import evaluate as path_evaluate
 from .sanitize import clean, redact
@@ -115,8 +115,6 @@ class Worker:
         self.root = Path(root)
         self.config = config
         self.options = options
-        # merge.blocked 事件按 task_id 去重：同一原因只在状态变化（新原因）时再写。
-        self._last_blocked: dict[str, str] = {}
         self.log = logger or (lambda msg: print(msg, flush=True))
         self.sleeper = sleeper
         self.wake_event = wake_event
@@ -486,6 +484,8 @@ class Worker:
             self.log(f"{task_id}: 准备 worktree（attempt {attempt}）…")
             worktree = workspace.prepare(task["target"]["base_sha"])
             self.log(f"{task_id}: worktree 就绪 {worktree}")
+            if workspace.direct is not None and self.options.auto_commit:
+                workspace.prepare_direct_commit()
             check_lease()
             # 首次克隆可能跨过多次心跳，切换状态前重新读取当前任务版本。
             task = self.store.get(task_id)
@@ -611,6 +611,7 @@ class Worker:
             check_lease()
             report = None if origin else acceptance_report.from_runner(task, outcome.result, self.config)
             report_fields = {"report": report} if report is not None else {}
+            workspace.assert_direct_base()
             changes = workspace.collect_changes(workspace.diff_base(task["target"]["base_sha"]))
             paths = [c.path for c in changes]
             if not paths:
@@ -651,6 +652,8 @@ class Worker:
                 return
 
             if workspace.direct is not None:
+                if self.options.auto_commit and set(paths) - set(outcome.result.get("changed_paths") or ()):
+                    raise GateError("目录模式发现执行器未报告的改动，不自动提交或推送；请人工核对")
                 self._deliver_direct(task, workspace, paths, worktree, outcome, report_fields)
                 return
 
@@ -818,7 +821,6 @@ class Worker:
         from .merge_serial import (
             clear_deferral,
             clear_pending,
-            note_deferral,
             read_pending,
             try_merge_lock,
         )
@@ -904,7 +906,7 @@ class Worker:
             self.log(f"{task_id}: 上次冲突修复的推送结果需要人工核对，暂停自动推进")
             self._record_merge_blocked(task_id, "上次冲突修复的推送结果尚未核对，暂停自动推进")
             return False
-        from .merge_serial import clear_pending, mark_pending
+        from .merge_serial import clear_pending, mark_pending, read_pending
 
         pr = host.get_pr(repo.id, pr_number)
         if pr.merged:
@@ -916,6 +918,11 @@ class Worker:
             self.log(f"{task_id}: PR 已关闭，停止合并")
             self._record_merge_blocked(task_id, f"PR #{pr_number} 已关闭，不会再合并")
             return False
+        pending = read_pending(self.root)
+        if pending and (pending["task_id"], pending["repo"], pending["pr_number"]) == (task_id, repo.id, pr_number):
+            # A prior dispatch may already have been accepted. Poll it instead of requesting
+            # another mutation or releasing the global marker on an ambiguous response.
+            return self._wait_for_pending_merge(task_id, repo, host, pr_number)
         if (pr.mergeable or "").upper() == "CONFLICTING":
             if allow_repair and self._resolve_pr_conflict(task, repo, host, pr_number, pr):
                 # Recheck the new PR immediately, without recursively repairing a
@@ -932,6 +939,8 @@ class Worker:
         # head 不一致仍然是异常推送，维持原来的拒绝行为。
         task = self._reconcile_delegated_head(task_id, task, pr)
         decision = merge_gate.evaluate(task, pr, self.config.checks)
+        if decision.high_risk_overrides:
+            self._audit_merge_override(task, pr, decision)
         if not decision.ok:
             self.log(f"{task_id}: 自动合并 gate 未通过，留给人：{'; '.join(decision.reasons[:5])}")
             self._record_merge_blocked(task_id, "；".join(decision.reasons[:5]))
@@ -939,8 +948,21 @@ class Worker:
         # 持久记录先于平台调用。即使进程崩溃或等待超时，也不让其他 PR
         # 在平台排队中的合并尚未结束时继续；只能查询确认结束后清除。
         mark_pending(self.root, task_id, repo.id, pr_number)
-        host.enable_auto_merge(repo.id, pr_number, method="squash")
+        try:
+            host.enable_auto_merge(repo.id, pr_number, method="squash")
+        except MergeRejected as exc:
+            # The adapter confirmed there is no accepted merge for this request.
+            # Release the queue for other PRs, but leave this task awaiting manual action.
+            clear_pending(self.root)
+            self.log(f"{task_id}: 平台拒绝合并：{clean(exc.message, 500)}")
+            self._record_merge_blocked(task_id, f"平台拒绝合并：{exc.message}")
+            raise
         self.log(f"{task_id}: 已开启自动合并，轮询 PR 状态")
+        return self._wait_for_pending_merge(task_id, repo, host, pr_number)
+
+    def _wait_for_pending_merge(self, task_id: str, repo, host, pr_number: int) -> bool:
+        from .merge_serial import clear_pending
+
         pr = merge_gate.wait_for_merge(
             host,
             repo.id,
@@ -965,32 +987,53 @@ class Worker:
         clear_pending(self.root)
         return True
 
+    @staticmethod
+    def _merge_snapshot(task: dict) -> tuple:
+        result = task.get("result") or {}
+        return (
+            task.get("attempt"), task["status"], result.get("pr_number"),
+            result.get("head_sha"), tuple(result.get("changed_paths") or ()), task.get("migration"),
+        )
+
+    def _audit_merge_override(self, task: dict, pr, decision: merge_gate.GateDecision) -> None:
+        snapshot = self._merge_snapshot(task)
+        metadata = {
+            "pr_number": pr.number,
+            "head_sha": pr.head_sha or (task.get("result") or {}).get("head_sha") or "unknown",
+            "high_risk_override": True,
+            "high_risk_hits": clean("；".join(decision.high_risk_overrides), 4000),
+            "gate_passed": decision.ok,
+        }
+        self.store.record_observation(
+            task["id"], event_type="pr.checks_updated",
+            summary="高风险路径已由 gate.allow_high_risk_auto_merge 显式放行"
+            + ("（其余合并门禁通过）" if decision.ok else "（其余门禁未通过，未合并）"),
+            actor=Actor("worker", self.options.worker_id), metadata=metadata,
+            current=lambda current: self._merge_snapshot(current) == snapshot,
+        )
+        # False means either a duplicate audit entry or a changed snapshot. Never
+        # publish using an approval whose snapshot no longer matches the task.
+        if self._merge_snapshot(self.store.get(task["id"])) != snapshot:
+            raise ConflictError("记录高风险合并放行后任务已更新，请重试")
+
     def _record_merge_blocked(self, task_id: str, reason: str) -> None:
-        """把「为什么这一单没有自动合并」写进交接仓事件。
-
-        gate 未通过、PR 冲突无法修复、平台迟迟不给 MERGED……旧实现只写内存日志，
-        交接仓里查不到任何痕迹，人只能猜（2026-12-02「为什么没自动合并」就是这么
-        变成悬案的）。事件不改任务状态，只记录判定原因。
-
-        自动推进会每轮重试同一单，gate 的判定原因不变时就不再写新事件：
-        同一原因刷一整晚 90+ 条 merge.blocked（revision 10→101）只磨损
-        事件历史和 git 仓库，不提供任何新信息。内存去重即可——进程重启后
-        至多多写一条。
-        """
-        if self._last_blocked.get(task_id) == reason:
-            return
+        """Append each blocked reason once per attempt/PR head, across worker instances."""
         try:
             task = self.store.get(task_id)
-            self.store.update(
-                task_id,
-                expected_revision=task["revision"],
-                mutate=lambda t: None,
-                event_type="merge.blocked",
-                summary=f"未自动合并：{clean(reason, 300)}",
+            snapshot = self._merge_snapshot(task)
+            result = task.get("result") or {}
+            safe_reason = clean(reason, 1000)
+            self.store.record_observation(
+                task_id, event_type="merge.blocked", summary=f"未自动合并：{clean(reason, 300)}",
                 actor=Actor("worker", self.options.worker_id),
-                metadata={"status": task["status"], "pr_number": (task.get("result") or {}).get("pr_number")},
+                metadata={
+                    "status": task["status"],
+                    "pr_number": result.get("pr_number") or 0,
+                    "head_sha": result.get("head_sha") or "unknown",
+                    "reason": safe_reason,
+                },
+                current=lambda current: self._merge_snapshot(current) == snapshot,
             )
-            self._last_blocked[task_id] = reason
         except HandoffError as exc:
             self.log(f"{task_id}: 记录未合并原因失败（{exc.code}: {exc.message}）")
 
@@ -1304,13 +1347,15 @@ class Worker:
             try:
                 head_sha = workspace.stage_paths_and_commit(paths, message)
                 extra_meta["commit_sha"] = head_sha
+                extra_meta["direct_branch"] = workspace.direct_branch
+                extra_meta["direct_base_sha"] = workspace.direct_base
                 self.log(f"{task_id}: 已提交 {head_sha[:12]}（提交信息由 AI 生成）")
             except HandoffError as exc:
                 extra_meta["commit_error"] = clean(exc.message, 300)
                 self.log(f"{task_id}: 自动提交失败：{exc.message}")
             if head_sha:
                 try:
-                    branch = workspace.push_current()
+                    branch = workspace.push_current(head_sha)
                     extra_meta["pushed"] = True
                     self.log(f"{task_id}: 已推送至 {branch}")
                 except HandoffError as exc:
@@ -1516,11 +1561,7 @@ class Worker:
             if self.options.auto_retry and failure:
                 from . import retry_policy
 
-                prior = task.get("failure") or {}
-                # 连续失败时次数要累加：上一次自动重试过 2 次，这一次就是第 3 次
-                already = int(prior.get("retry_count") or 0)
-                if prior.get("retryable") and prior.get("retry_at"):
-                    already += 1
+                already = self.store.auto_retry_count(task)
                 retry = retry_policy.retry_plan(
                     failure,
                     already,

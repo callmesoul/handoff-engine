@@ -646,6 +646,8 @@ class Outbox:
                     "WHERE delivered_at IS NULL AND instr(payload, ?) > 0",
                     (_LEGACY_QUESTION_WINDOW_SECONDS, f'"type":"{FRONTEND_AGENT_QUESTION_EVENT}"'),
                 )
+            if "studio_admitted" not in columns:
+                conn.execute("ALTER TABLE outbox ADD COLUMN studio_admitted INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS outbox_dedup_key "
                 "ON outbox(dedup_key) WHERE dedup_key IS NOT NULL"
@@ -716,19 +718,29 @@ class Outbox:
             sql += " AND event_id = ?"
             params.append(event_id)
         if watermark is not None:
-            # Time-limited questions use their deadline, not the Studio watermark.
-            sql += " AND (deadline_at IS NOT NULL OR created_at >= ?)"
+            # An admitted delivery remains eligible after Studio advances its watermark.
+            # Time-limited questions always use their own deadline instead.
+            sql += " AND (deadline_at IS NOT NULL OR studio_admitted = 1 OR created_at >= ?)"
             params.append(iso(parse(watermark)))
         sql += " ORDER BY next_attempt_at, created_at LIMIT ?"
         params.append(limit)
         with _connect(self.path) as conn:
             return list(conn.execute(sql, params))
 
+    def admit_studio_through(self, watermark: str, through: str) -> None:
+        """Keep eligible Studio deliveries retryable before moving its history cutoff."""
+        with _connect(self.path) as conn:
+            conn.execute(
+                "UPDATE outbox SET studio_admitted = 1 WHERE delivered_at IS NULL "
+                "AND deadline_at IS NULL AND studio_admitted = 0 AND created_at BETWEEN ? AND ?",
+                (iso(parse(watermark)), iso(parse(through))),
+            )
+
     def stale_due_count(self, watermark: str) -> int:
         with _connect(self.path) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL AND next_attempt_at <= ? "
-                "AND deadline_at IS NULL AND created_at < ?",
+                "AND deadline_at IS NULL AND studio_admitted = 0 AND created_at < ?",
                 (time.time(), iso(parse(watermark))),
             ).fetchone()
         return int(row[0])

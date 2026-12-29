@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import RepoConfig
-from .errors import ExecutionError, GitError
+from .errors import ExecutionError, GateError, GitError, HandoffError
 from .gitcmd import git, git_out
 from .sanitize import clean
 
@@ -122,6 +122,28 @@ def branch_name(task_id: str, attempt: int, prefix: str = "codex") -> str:
     return f"{prefix}/{task_id}/attempt-{attempt}"
 
 
+def push_direct_commit(path: Path, branch: str, head_sha: str, base_sha: str, *, timeout: float = 600) -> None:
+    """Publish exactly one task commit, only onto its already-published parent."""
+    full_sha = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+    ref = f"refs/heads/{branch}"
+    if not (full_sha.fullmatch(head_sha) and full_sha.fullmatch(base_sha)) or not git(path, "check-ref-format", ref).ok:
+        raise GateError("直接目录没有可验证的提交 SHA 或目标分支，请人工推送")
+    parents = git_out(path, "rev-list", "--parents", "-n", "1", head_sha).split()
+    if parents != [head_sha, base_sha]:
+        raise GateError("自动推送只允许发送基于初始 HEAD 的单个任务提交，请人工核对")
+    remote = git(path, "ls-remote", "--refs", "origin", ref, timeout=timeout, check=True)
+    refs = [line.split() for line in remote.stdout.splitlines() if line.strip()]
+    if refs == [[head_sha, ref]]:
+        return  # Acknowledgement lost after a previous push.
+    if refs != [[base_sha, ref]]:
+        raise GateError("origin 目标分支不在任务提交的父版本；不会推送本地已有或未对齐的改动，请人工核对")
+    # The exact parent check above makes this lease-protected update fast-forward only.
+    # Push the recorded OID, not the mutable local branch (which can advance in parallel).
+    git(path, "push", "--no-follow-tags", "--recurse-submodules=no",
+        f"--force-with-lease={ref}:{base_sha}", "origin", f"{head_sha}:{ref}",
+        timeout=timeout, check=True)
+
+
 class Workspace:
     def __init__(
         self,
@@ -149,6 +171,8 @@ class Workspace:
         # 文件却全是原始的。与 direct 互斥，direct 优先。
         self.reuse = Path(reuse).expanduser().resolve() if reuse else None
         self.seed_local_config = seed_local_config
+        self.direct_base: str | None = None
+        self.direct_branch: str | None = None
 
     # -- 准备 --------------------------------------------------------------
     def _ensure_cache(self) -> None:
@@ -321,15 +345,36 @@ class Workspace:
             git(path, "branch", "-m", self.branch)
         return path
 
+    def prepare_direct_commit(self) -> None:
+        """Never attribute edits already present at dispatch to an automated run."""
+        head = git_out(self.path, "rev-parse", "--verify", "HEAD")
+        branch = git(self.path, "symbolic-ref", "--short", "HEAD")
+        if not branch.ok:
+            raise GateError("目录模式自动提交要求检出本地分支（不能是 detached HEAD）")
+        status = git(self.path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", check=True)
+        if status.stdout:
+            raise GateError("目录模式自动提交要求干净的工作区和暂存区。请先保存已有改动，或关闭自动提交")
+        self.direct_base, self.direct_branch = head, branch.stdout.strip()
+        self.assert_direct_base()
+
+    def assert_direct_base(self) -> None:
+        if self.direct_base is None:
+            return
+        head = git_out(self.path, "rev-parse", "--verify", "HEAD")
+        branch = git(self.path, "symbolic-ref", "--short", "HEAD")
+        if not branch.ok or head != self.direct_base or branch.stdout.strip() != self.direct_branch:
+            raise GateError("自动提交前项目分支或 HEAD 已变化；不提交或推送，请人工核对")
+
     def diff_base(self, base_sha: str) -> str:
-        """对比基准。直接目录模式用当前 HEAD，避免拿远端 sha 去 diff 本地不存在的提交。"""
+        """直接目录模式用任务开始时的 HEAD（不自动提交时取当前 HEAD）。"""
         if self.direct is None:
             return base_sha
-        head = git_out(self.path, "rev-parse", "HEAD")
-        return head or base_sha
+        return self.direct_base or git_out(self.path, "rev-parse", "HEAD")
 
     def remove(self, *, force: bool = False) -> None:
         """删掉本 attempt 的 worktree。并发执行时与别的 attempt 的 add 串行。"""
+        if self.direct is not None:
+            return  # 用户目录不是本次创建的隔离 worktree。
         with _cache_lock(self.cache):
             if self.path.exists():
                 args = ["worktree", "remove"]
@@ -347,12 +392,12 @@ class Workspace:
         changes: dict[str, Change] = {}
 
         # codex 明确被禁止提交，但它可能仍然提交了 —— 一并纳入检查
-        diff = git(self.path, "diff", "--name-status", "-z", base_sha, "--")
+        diff = git(self.path, "diff", "--no-renames", "--name-status", "-z", base_sha, "--", check=True)
         if diff.ok:
             for status, path in _parse_name_status(diff.stdout):
                 changes[path] = Change(status, path)
 
-        status_out = git(self.path, "status", "--porcelain", "-z", "-uall").stdout
+        status_out = git(self.path, "status", "--porcelain", "-z", "-uall", "--no-renames", check=True).stdout
         for entry in status_out.split("\0"):
             if len(entry) < 4:
                 continue
@@ -448,49 +493,46 @@ class Workspace:
             )
 
     def stage_paths_and_commit(self, paths: list[str], message: str) -> str:
-        """只暂存指定路径并提交（direct 模式自动提交用）。
+        """Only commit the gate-approved paths, not the rest of the live index."""
+        if not paths or self.direct_base is None:
+            raise ExecutionError("没有准备好自动提交的基线或文件列表")
+        self.assert_direct_base()
+        if any("\ufffd" in path for path in paths):
+            raise GateError("自动提交遇到无法无损读取的 Git 路径，请人工提交")
 
-        与 stage_and_commit 的 `add -A` 不同：工作区里用户自己的未提交改动
-        不在任务改动清单里，不能替人一起提交，否则等于埋雷。
-        """
-        if not paths:
-            raise ExecutionError("没有可提交的文件列表")
-        # 分批 add：Windows 命令行长度有限，改动多时一次性传路径会炸
-        for start in range(0, len(paths), 100):
-            add = git(self.path, "add", "-A", "--", *paths[start : start + 100])
-            if not add.ok:
-                raise GitError("git add 失败", stderr=clean(add.stderr))
-        diff = git(self.path, "diff", "--cached", "--name-only")
-        if not diff.stdout.strip():
-            # 同 stage_and_commit：执行器可能已经自己提交过这批文件。
-            # direct 模式用 diff_base（当前 HEAD）作基准，所以这里用基线提交
-            # 与任务改动清单双重确认，避免把用户无关提交当成任务产物。
-            head = git_out(self.path, "rev-parse", "HEAD")
-            base = self._base_sha
-            if head and base and head != base:
-                touched = git(self.path, "diff", "--name-only", f"{base}..{head}")
-                if touched.ok and touched.stdout.strip():
-                    return head
-            raise ExecutionError("没有可提交的改动")
-        commit = git(self.path, "commit", "-m", message)
-        if not commit.ok:
-            raise GitError("git commit 失败", stderr=clean(commit.stderr))
+        def pathspec(items):
+            return b"".join(item.encode("utf-8") + b"\0" for item in items)
+
+        pathspec_args = ("--pathspec-from-file=-", "--pathspec-file-nul")
+        # --only ignores unrelated staged files; untracked files need an intent-to-add
+        # entry to be selectable. Only prepare entries for the approved literal paths.
+        untracked = set(git(self.path, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout.split("\0"))
+        new_paths = untracked.intersection(paths)
+        if new_paths:
+            git(self.path, "--literal-pathspecs", "add", "--intent-to-add", *pathspec_args,
+                input_bytes=pathspec(sorted(new_paths)), check=True)
+        try:
+            self.assert_direct_base()
+            git(self.path, "--literal-pathspecs", "commit", "--only", "-m", message, *pathspec_args,
+                input_bytes=pathspec(paths), check=True)
+        except HandoffError:
+            if new_paths:
+                # On failure drop only the intent-to-add entries we had to create.
+                # Paths now staged with actual content are left alone.
+                staged = git(self.path, "diff", "--cached", "--no-renames", "--name-only", "-z")
+                if staged.ok:
+                    intent_only = new_paths.difference(staged.stdout.split("\0"))
+                    if intent_only:
+                        git(self.path, "--literal-pathspecs", "reset", "-q", "HEAD", *pathspec_args,
+                            input_bytes=pathspec(sorted(intent_only)))
+            raise
         return git_out(self.path, "rev-parse", "HEAD")
 
-    def push_current(self, *, timeout: float = 600) -> str:
-        """推送当前检出分支（direct 模式自动提交用），返回分支名。"""
-        branch = git_out(self.path, "rev-parse", "--abbrev-ref", "HEAD")
-        if not branch or branch == "HEAD":
-            raise GitError("当前处于 detached HEAD，无法确定推送分支")
-        res = git(self.path, "push", "--set-upstream", "origin", branch, timeout=timeout)
-        if not res.ok:
-            # 与 push() 同策略：非快进绝不 force
-            raise GitError(
-                f"推送分支失败（未使用 --force）: {branch}",
-                stderr=clean(res.stderr),
-                returncode=res.returncode,
-            )
-        return branch
+    def push_current(self, head_sha: str, *, timeout: float = 600) -> str:
+        if self.direct_branch is None or self.direct_base is None:
+            raise ExecutionError("没有准备好直接目录的推送基线")
+        push_direct_commit(self.path, self.direct_branch, head_sha, self.direct_base, timeout=timeout)
+        return self.direct_branch
 
     def diff_stat(self, base_sha: str) -> str:
         out = git(self.path, "diff", "--stat", f"{base_sha}..HEAD").stdout.strip()

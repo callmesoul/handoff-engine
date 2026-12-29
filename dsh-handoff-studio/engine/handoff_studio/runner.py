@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
 from secrets import token_hex
@@ -248,6 +249,11 @@ def can_fall_back(failure: dict | None) -> bool:
     return any(marker in message for marker in _FALLBACK_MESSAGE_MARKERS)
 
 
+@dataclass
+class _ResultRepair:
+    used: bool = False
+
+
 class DshAgentRunner:
     """在 DSH 宿主里用指定模型跑一次实现任务。"""
 
@@ -409,6 +415,7 @@ class DshAgentRunner:
                 "120 秒 Agent 优先期内没有答复时，按现有约束继续，并在报告的未验证项注明待确认点。\n"
             )
         chain = self.model_chain() or [{"provider": None, "model": None, "effort": None}]
+        repair = _ResultRepair()
         history: list[str] = []
         reasons: list[str] = []
         outcome: CodexOutcome | None = None
@@ -462,13 +469,14 @@ class DshAgentRunner:
                 # 候选模型也在同一会话里继续（host 用 model.select 切换模型）
                 allow_resume=True,
                 resume_session=chain_session,
+                repair=repair,
             )
             if session_index.is_dsh_session_id(str(outcome.thread_id or "")):
                 chain_session = outcome.thread_id
             if failure:
                 last_failure = failure
             history.extend(logs)
-            if outcome.ok or outcome.status in ("completed", "blocked"):
+            if repair.used or outcome.ok or outcome.status in ("completed", "blocked"):
                 break
             # 取消 / 超时是外部决定，换模型没有意义，而且会突破这一轮的时间预算
             if outcome.status == "timed_out" or (cancel_event is not None and cancel_event.is_set()):
@@ -501,6 +509,7 @@ class DshAgentRunner:
         # 「开新会话接着干」远好过「什么都不做」，工作区才是事实来源。
         if (
             self.resume_session
+            and not repair.used
             and not outcome.ok
             and _is_session_write_locked(outcome.message)
         ):
@@ -522,13 +531,14 @@ class DshAgentRunner:
                     # 不再接续：这一轮就是要绕开那把锁
                     allow_resume=False,
                     resume_session=None,
+                    repair=repair,
                 )
                 if session_index.is_dsh_session_id(str(outcome.thread_id or "")):
                     chain_session = outcome.thread_id
                 if failure:
                     last_failure = failure
                 history.extend(logs)
-                if outcome.ok or outcome.status in ("completed", "blocked"):
+                if repair.used or outcome.ok or outcome.status in ("completed", "blocked"):
                     break
                 if outcome.status == "timed_out" or (cancel_event is not None and cancel_event.is_set()):
                     break
@@ -547,15 +557,16 @@ class DshAgentRunner:
             cwd=str(worktree),
             status=outcome.status,
         )
-        if reasons and not outcome.ok and outcome.status != "blocked":
+        if reasons and not repair.used and not outcome.ok and outcome.status != "blocked":
             # 全部候选都试过了：把每个模型为什么不行写清楚，否则面板上只剩
             # 最后一行的「没有结构化结果」，看不出是额度问题。
             summary = "候选模型全部不可用：" + "；".join(reasons)
             outcome.message = f"{outcome.message}；{summary}" if outcome.message else summary
 
         # 把结构化的模型级失败交给 worker：它据此决定「等额度恢复自动重试」
-        # 还是「判死等人处理」。成功时保持 None。
-        if last_failure and not outcome.ok:
+        # 还是「判死等人处理」。成功时保持 None。若实现已结束并转入结果补发，
+        # 不能用早先候选或补发本身的模型故障把本轮实现重新跑一遍。
+        if last_failure and not repair.used and not outcome.ok:
             outcome.failure = last_failure
         return self._finish(outcome, task_id=task_id, attempt=attempt, logs=history)
 
@@ -571,6 +582,7 @@ class DshAgentRunner:
         deadline: float,
         allow_resume: bool,
         resume_session: str | None = None,
+        repair: _ResultRepair,
     ) -> tuple[CodexOutcome, dict | None, list[str]]:
         """用同一个模型跑一轮;档位不被 provider 接受时丢掉档位再试一次。
 
@@ -594,9 +606,11 @@ class DshAgentRunner:
             deadline=deadline,
             allow_resume=allow_resume,
             resume_session=resume_session,
+            repair=repair,
         )
         if not (
-            failure
+            not repair.used
+            and failure
             and str(failure.get("code") or "") == "UNSUPPORTED_REASONING_EFFORT"
             and target.get("effort")
         ):
@@ -617,6 +631,7 @@ class DshAgentRunner:
             deadline=deadline,
             allow_resume=False,
             resume_session=None,
+            repair=repair,
         )
         return retry_outcome, retry_failure, logs + retry_logs
 
@@ -633,9 +648,11 @@ class DshAgentRunner:
         allow_resume: bool,
         resume_session: str | None = None,
         request_id_suffix: str = "",
-        result_repair_used: bool = False,
+        repair: _ResultRepair | None = None,
     ) -> tuple[CodexOutcome, dict | None, list[str]]:
         """用**一个**指定模型跑一轮，返回 (结果, 模型级失败原因, 本段日志)。"""
+        if repair is None:
+            repair = _ResultRepair()
         run_id = ids.ulid()
         # 会话 id 预先生成：失败的那一轮也能在面板里被认出来并续跑
         request_id = f"handoff-{task_id}-{attempt}{request_id_suffix}"
@@ -650,6 +667,16 @@ class DshAgentRunner:
         )
         if not session_index.is_dsh_session_id(str(target_resume or "")):
             target_resume = None
+        if cancel_event is not None and cancel_event.is_set():
+            return (
+                CodexOutcome(
+                    status="failed", result=None, message="DSH 执行已取消", run_id=run_id,
+                    cli_version=self.version(), duration_seconds=time.monotonic() - started,
+                    thread_id=target_resume,
+                ),
+                None,
+                [],
+            )
         saved_resume = self.resume_session
         self.resume_session = target_resume
         try:
@@ -912,65 +939,25 @@ class DshAgentRunner:
                         raw = str(item.get("status") or "").strip().lower()
                         if raw in _TEST_STATUS_ALIASES:
                             item["status"] = _TEST_STATUS_ALIASES[raw]
-        if parsed is None:
-            # 排除已经看到的模型级失败：额度用尽的那一轮根本没有最终文本，
-            # 只报「没有结构化结果」会让人以为 agent 没干活。
-            message = "DSH Agent 最终消息里没有结构化 JSON 结果"
-            if failure:
-                message = f"{message}（模型失败：{describe_failure(failure)}）"
-            # 形状不对能修（下面的 errs 路径），最终消息里**连 JSON 都没有**
-            # 也得能修：真实事故 ho-20261228-Z1J1277Z attempt 10——agent 干了
-            # 74 分钟真活，最终消息却是空/纯文本，整轮成果因这一条被判
-            # invalid_output 作废，随后整单从头重跑。同样是「只重发结果、
-            # 不重做工作」的续聊：仅一次；模型级失败或没有可续会话时不修；
-            # 预算不够时不修（护栏与形状修复完全一致）。
+        errs = schema.errors_for("codex-result", parsed) if parsed is not None else []
+        if parsed is None or errs:
+            # 输出契约坏了不代表实现没做。只在同一会话补发一次结果；一旦派发补救，
+            # 外层模型回退、档位重试和写锁降级都不应再次派发原任务。
             if (
-                not failure
-                and not result_repair_used
-                and not self.strict_resume
-                and bool(session_id)
-                and time.monotonic() + _RESULT_REPAIR_MIN_REMAINING_SECONDS < deadline
-            ):
-                line = "⚠ 最终消息里没有 JSON：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
-                logs.append(line)
-                self._emit(line)
-                repair_outcome, repair_failure, repair_logs = self._run_once(
-                    worktree,
-                    self._result_missing_prompt(),
-                    task_id=task_id,
-                    attempt=attempt,
-                    cancel_event=cancel_event,
-                    target=target,
-                    deadline=deadline,
-                    allow_resume=True,
-                    resume_session=session_id,
-                    request_id_suffix="-repair",
-                    result_repair_used=True,
-                )
-                return repair_outcome, repair_failure, logs + repair_logs
-            return (CodexOutcome(status="invalid_output", result=None, message=message, **common), failure, logs)
-        errs = schema.errors_for("codex-result", parsed)
-        if errs:
-            # 真实事故（ho-20261228-0KCKJXKT）：agent 把活干完了、测试全绿，
-            # 但长任务中途上下文压缩把任务 prompt（含输出契约）折掉，最终消息
-            # 自创了 JSON 形状，整轮 14 分钟的成果被判 invalid_output 作废。
-            # 这里给一次同会话续聊的机会：只重发结果、不重做工作。护栏：
-            # 仅一次；strict_resume 的单次派发证明语义不兼容续聊；模型级失败
-            # 或没有可续会话时不修；预算不够时不修。
-            repair_ready = (
-                not result_repair_used
+                not repair.used
                 and not self.strict_resume
                 and not failure
                 and bool(session_id)
                 and time.monotonic() + _RESULT_REPAIR_MIN_REMAINING_SECONDS < deadline
-            )
-            if repair_ready:
-                line = "⚠ 最终消息不符合结构化契约：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
+            ):
+                repair.used = True
+                reason = "没有 JSON" if parsed is None else "不符合结构化契约"
+                line = f"⚠ 最终消息{reason}：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
                 logs.append(line)
                 self._emit(line)
                 repair_outcome, repair_failure, repair_logs = self._run_once(
                     worktree,
-                    self._result_repair_prompt(errs),
+                    self._result_missing_prompt() if parsed is None else self._result_repair_prompt(errs),
                     task_id=task_id,
                     attempt=attempt,
                     cancel_event=cancel_event,
@@ -979,19 +966,19 @@ class DshAgentRunner:
                     allow_resume=True,
                     resume_session=session_id,
                     request_id_suffix="-repair",
-                    result_repair_used=True,
+                    repair=repair,
                 )
+                if not repair_outcome.ok and repair_outcome.status != "blocked":
+                    repair_outcome.message = f"结果补发未通过（不重新执行原任务）：{repair_outcome.message or ''}"
                 return repair_outcome, repair_failure, logs + repair_logs
-            return (
-                CodexOutcome(
-                    status="invalid_output",
-                    result=parsed,
-                    message="DSH 结果不符合 schema: " + "; ".join(errs[:5]),
-                    **common,
-                ),
-                failure,
-                logs,
-            )
+
+            if parsed is None:
+                message = "DSH Agent 最终消息里没有结构化 JSON 结果"
+                if failure:
+                    message = f"{message}（模型失败：{describe_failure(failure)}）"
+            else:
+                message = "DSH 结果不符合 schema: " + "; ".join(errs[:5])
+            return (CodexOutcome(status="invalid_output", result=parsed, message=message, **common), failure, logs)
         return (
             CodexOutcome(
                 status=str(parsed.get("status") or "completed"),

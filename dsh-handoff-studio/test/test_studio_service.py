@@ -1491,7 +1491,8 @@ def _force_service(task):
 
 def _stub_base_deliver(monkeypatch):
     def fake_base_deliver(self, task_id, force=False):
-        # 父类看到的必须已经是可验收状态；force 必须透传到底层引擎
+        self._prepare_deliver(task_id, force)
+        # 后台验收看到的必须已经是可验收状态；force 必须透传到底层引擎
         self.base_calls.append((self._store_obj.peek(task_id)["status"], force))
         return {"task_id": task_id, "result": "started"}
 
@@ -1548,6 +1549,7 @@ def test_force_deliver_leaves_pending_evidence_to_core(monkeypatch):
 
     def base_deliver(self, task_id, force=False):
         assert force is True
+        self._prepare_deliver(task_id, force)
         assert self._store_obj.peek(task_id) == task
         return {"done": True, "result": {"result": "awaiting_business_evidence"}}
 
@@ -1647,10 +1649,11 @@ def test_force_deliver_surfaces_validator_reasons(monkeypatch):
     assert svc.base_calls == []
 
 
-def test_force_deliver_rejects_terminal_cancelled():
+def test_force_deliver_rejects_terminal_cancelled(monkeypatch):
     """终态 cancelled 不能强制验收——强制不是万能钥匙。"""
     from handoff.errors import HandoffError
 
+    _stub_base_deliver(monkeypatch)
     svc = _force_service({"id": "ho-y", "status": "cancelled", "revision": 1})
     with pytest.raises(HandoffError, match="无法直接进入验收"):
         svc.deliver("ho-y", force=True)

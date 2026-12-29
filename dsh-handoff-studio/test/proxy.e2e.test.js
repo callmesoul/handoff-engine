@@ -12,6 +12,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { existsSync } from "node:fs";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,6 +25,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ENGINE_DIR = join(HERE, "..", "engine");
 const PYTHON = process.env.HANDOFF_STUDIO_TEST_PYTHON || "python";
 const PYTHONPATH = process.env.HANDOFF_STUDIO_TEST_PYTHONPATH || "";
+// The import probe and the plugin-spawned engine must see the same package.
+if (PYTHONPATH) process.env.PYTHONPATH = PYTHONPATH;
 const STORE_ROOT =
   process.env.HANDOFF_STUDIO_TEST_ROOT || process.env.HANDOFF_ROOT || join(homedir(), "code", "handoff-store");
 
@@ -31,7 +34,7 @@ const STORE_ROOT =
  * Boot a minimal fake Cordis ctx with a real HTTP listener and the plugin applied.
  * Returns the ctx plus the route handler and an async disposer for the effects.
  */
-async function bootPlugin(dir, enginePort, token = "e2e-token") {
+async function bootPlugin(dir, enginePort, token = "e2e-token", storeRoot = STORE_ROOT) {
   const routes = [];
   const effects = [];
   const server = createServer((req, res) => routes[0]?.handler(req, res));
@@ -67,7 +70,7 @@ async function bootPlugin(dir, enginePort, token = "e2e-token") {
     panelProxy: true,
     enginePort,
     pythonPath: PYTHON,
-    engineRoot: STORE_ROOT,
+    engineRoot: storeRoot,
     engineModulePath: ENGINE_DIR,
     runTimeoutMs: 30_000,
   });
@@ -128,8 +131,14 @@ test("the panel proxy reaches a real studio engine", async (t) => {
   const { port, dispose } = await bootPlugin(dir, enginePort);
 
   t.after(async () => {
-    await dispose();
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await dispose();
+      await assert.rejects(fetch(`http://127.0.0.1:${enginePort}/api/studio/models`, {
+        signal: AbortSignal.timeout(2000),
+      }), "the engine launched by this plugin must release its listener");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   // 引擎是懒启动的：第一条代理请求会拉起它，所以要给它一点时间
@@ -147,6 +156,22 @@ test("the panel proxy reaches a real studio engine", async (t) => {
   assert.ok(Array.isArray(list.tasks));
 });
 
+test("engine startup failure returns its error without waiting for the parent pipe", async (t) => {
+  if (!pythonReady()) {
+    t.skip(`python with handoff not available (${PYTHON})`);
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "studio-e2e-bad-config-"));
+  const { port, dispose } = await bootPlugin(dir, await freePort(), "e2e-token", dir);
+  t.after(async () => {
+    await dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const response = await fetch(`http://127.0.0.1:${port}${ROUTE}/panel/api/state`);
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /studio 引擎退出（code 2）：配置加载失败/);
+});
+
 test("approval proxy rejects cross-origin/simple requests before forwarding", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "studio-approve-"));
   const writes = [];
@@ -154,7 +179,8 @@ test("approval proxy rejects cross-origin/simple requests before forwarding", as
     if (req.method === "POST") writes.push({ path: req.url, proof: req.headers["x-handoff-studio-approval"] });
     req.resume();
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ ok: true, default_executor: "dsh", executors_order: ["dsh"] }));
+    res.setHeader("server", "handoff-studio/0.1 Python/test");
+    res.end(JSON.stringify({ ok: true, default_executor: "dsh", executors_order: ["dsh"], models: [] }));
   });
   await new Promise((resolve) => engine.listen(0, "127.0.0.1", resolve));
   const { port, dispose } = await bootPlugin(dir, engine.address().port);
@@ -187,44 +213,46 @@ test("approval proxy rejects cross-origin/simple requests before forwarding", as
   assert.deepEqual(writes, [{ path: taskPath, proof: "1" }]);
 });
 
-test("a stale process holding the engine port is cleared before spawn", async (t) => {
-  if (!pythonReady()) {
-    t.skip(`python with handoff not available (${PYTHON})`);
-    return;
-  }
-  if (process.platform !== "win32") {
-    t.skip("port-owner cleanup relies on Windows netstat/taskkill");
-    return;
-  }
-
-  const dir = await mkdtemp(join(tmpdir(), "studio-e2e-stale-"));
-  const enginePort = await freePort();
-
-  // 用一个**独立子进程**占住引擎端口，模拟「上一次的引擎还活着」。
-  // 它必须在另一个进程里——freePort 刻意跳过自己的 pid，所以同进程内
-  // 的占位 socket 不会被清理，那测不到真实场景。这个占位进程不响应 API，
-  // 因此 engineAlive 返回 false，必须走 freePort 把它杀掉才能 bind。
-  const squatter = spawn(
-    process.execPath,
-    ["-e", `require('net').createServer().listen(${enginePort}, '127.0.0.1')`],
-    { stdio: "ignore", windowsHide: true },
-  );
-  assert.ok(squatter.pid, "squatter process should have a pid");
-  // 等占位进程真的开始监听
-  await new Promise((resolve) => setTimeout(resolve, 300));
-
-  const { port, dispose } = await bootPlugin(dir, enginePort);
-  t.after(async () => {
-    await dispose();
-    try {
-      squatter.kill("SIGKILL");
-    } catch {
-      /* already gone */
+// Use a separate child: a listener in this test process would be excluded by
+// the old Windows implementation even though its ownership check is wrong.
+for (const reusable of [false, true]) {
+  test(reusable ? "a reused engine survives plugin unload" : "an unrelated listener survives a port conflict", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "studio-e2e-listener-"));
+    const listener = spawn(process.execPath, ["-e", `
+      const server = require('node:http').createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (${reusable}) res.setHeader('server', 'handoff-studio/0.1 Python/test');
+        res.end(JSON.stringify({ models: [], status: 'external listener' }));
+      });
+      server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+    `], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+    const closed = once(listener, "close");
+    let dispose;
+    t.after(async () => {
+      await dispose?.();
+      if (listener.exitCode === null && listener.signalCode === null) listener.kill();
+      await closed;
+      await rm(dir, { recursive: true, force: true });
+    });
+    const portText = await Promise.race([
+      once(listener.stdout, "data").then(([data]) => String(data).trim()),
+      closed.then(() => { throw new Error("fixture listener exited before binding"); }),
+    ]);
+    const enginePort = Number(portText);
+    assert.ok(Number.isInteger(enginePort) && enginePort > 0);
+    const plugin = await bootPlugin(dir, enginePort);
+    dispose = plugin.dispose;
+    const response = await fetch(`http://127.0.0.1:${plugin.port}${ROUTE}/panel/api/state`);
+    if (reusable) {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).status, "external listener");
+    } else {
+      assert.equal(response.status, 503);
+      assert.match((await response.json()).error, /端口 .*已被占用/);
     }
-    await rm(dir, { recursive: true, force: true });
+    await dispose();
+    dispose = undefined;
+    const external = await fetch(`http://127.0.0.1:${enginePort}/api/studio/models`);
+    assert.equal((await external.json()).status, "external listener");
   });
-
-  // 关键点：旧进程占着端口时，面板代理依然能把真正的引擎拉起来。
-  const body = await waitForEngine(port);
-  assert.equal(body.default_executor, "dsh");
-});
+}

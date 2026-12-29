@@ -8,11 +8,14 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
+import pytest
+
 from handoff import ids, schema
 from handoff.cli import cmd_deliver, main as cli_main
 from handoff.config import Config
 from handoff.deploy import CommitAncestry, VersionProbe
 from handoff.deployment_evidence import EVENT_TYPE, evidence_fields, has_deployment_evidence, refresh_deployment_evidence
+from handoff.errors import ConflictError, TransitionError
 from handoff.store import Actor, TaskStore
 from handoff.verifier import CheckFailure, CheckResult, Verifier
 from handoff.worker import Worker, WorkerOptions
@@ -706,6 +709,30 @@ def test_force_deliver_without_target_uses_current_env_sha(tmp_path, monkeypatch
     events = [json.loads(p.read_text(encoding="utf-8")) for p in (work / "events" / task["id"]).glob("*.json")]
     assert any(e["type"] == "deployment.completed" and "强制验收" in e.get("summary", "") for e in events)
     assert any(e["type"] == "verification.completed" for e in events)
+
+
+@pytest.mark.parametrize("cancel_when", ["before", "during_probe"])
+def test_force_deliver_cannot_resurrect_cancelled_task(tmp_path, monkeypatch, cancel_when):
+    _work, config, store, existing = _make_deployed_task(tmp_path, [], with_proof=False)
+    task = make_task(ids.task_id(), base_sha=existing["target"]["base_sha"], checks=[])
+    store.create(task)
+    if cancel_when == "before":
+        store.transition(task["id"], "cancelled", expected_revision=task["revision"], summary="cancel")
+
+    def probe(_probe, _env):
+        assert cancel_when == "during_probe", "cancelled tasks must not even probe the environment"
+        store.transition(task["id"], "cancelled", expected_revision=task["revision"], summary="cancel")
+        return DEPLOYED_SHA, None
+
+    monkeypatch.setattr(VersionProbe, "fetch", probe)
+    args = SimpleNamespace(task_id=task["id"], force=True, no_push=False)
+    error = TransitionError if cancel_when == "before" else ConflictError
+    with pytest.raises(error):
+        cmd_deliver(args, config)
+    final = store.get(task["id"])
+    assert final["status"] == "cancelled"
+    assert final["revision"] == task["revision"] + 1
+    assert final["deployment"]["target_sha"] is None
 
 
 def test_force_deliver_without_target_but_probe_fails_reports_error(tmp_path, monkeypatch):

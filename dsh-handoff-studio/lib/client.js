@@ -3827,9 +3827,9 @@ window.__ModuleLoader__.load({
       var logTextState = useState("");
       var logText = logTextState[0];
       var setLogText = logTextState[1];
-      var steerState = useState("");
-      var steerText = steerState[0];
-      var setSteerText = steerState[1];
+      var steerState = useState(function () { return new Map(); });
+      var steerDrafts = steerState[0];
+      var setSteerDrafts = steerState[1];
       var bannerState = useState(true);
       var bannerShown = bannerState[0];
       var setBannerShown = bannerState[1];
@@ -3868,6 +3868,8 @@ window.__ModuleLoader__.load({
       var setNotifyInfo = notifyInfoState[1];
       var logRef = useRef(null);
       var aliveRef = useRef(true);
+      var stateRequest = useRef(0);
+      var steerRequest = useRef(false);
 
       var notify = useCallback(function (text, isError) {
         if (aliveRef.current) setToast({ text: text, err: Boolean(isError) });
@@ -3882,13 +3884,16 @@ window.__ModuleLoader__.load({
 
       var loadState = useCallback(
         function () {
+          var request = ++stateRequest.current;
           return apiGet("/api/state")
             .then(function (body) {
-              if (!aliveRef.current) return body;
+              if (!aliveRef.current || request !== stateRequest.current) return;
               setState(body);
               return body;
             })
-            .catch(fail);
+            .catch(function (error) {
+              if (request === stateRequest.current) fail(error);
+            });
         },
         [fail],
       );
@@ -4078,22 +4083,31 @@ window.__ModuleLoader__.load({
       );
 
       var steer = useCallback(
-        function () {
-          var text = steerText.trim();
-          if (!text) return;
+        function (taskId, draft) {
+          var text = draft && draft.text.trim();
+          if (!taskId || !text || busy || steerRequest.current) return;
+          steerRequest.current = true;
           setBusy("steer");
-          apiPost("/api/runs/steer", { text: text })
+          return apiPost("/api/runs/steer", { task_id: taskId, text: text })
             .then(function () {
-              setSteerText("");
-              notify("已把这句话交给执行器", false);
-              return refreshAll();
+              if (!aliveRef.current) return;
+              // 用户可能已切到另一单或修改文案：仅清除这次发送的草稿。
+              setSteerDrafts(function (current) {
+                if (current.get(taskId) !== draft) return current;
+                var next = new Map(current);
+                next.delete(taskId);
+                return next;
+              });
+              notify("已将纠偏指令交给 " + taskId + " 的执行器", false);
+              return Promise.all([loadState(), loadTasks()]);
             })
             .catch(fail)
-            .then(function () {
-              if (aliveRef.current) setBusy("");
+            .finally(function () {
+              steerRequest.current = false;
+              if (aliveRef.current) setBusy(function (current) { return current === "steer" ? "" : current; });
             });
         },
-        [fail, notify, refreshAll, steerText],
+        [busy, fail, loadState, loadTasks, notify],
       );
 
       var loadLog = useCallback(
@@ -4213,6 +4227,9 @@ window.__ModuleLoader__.load({
           }
         }
       }
+      var steerTaskId = run && run.task_id;
+      var steerDraft = steerDrafts.get(steerTaskId);
+      var steerText = steerDraft ? steerDraft.text : "";
       var concurrency = (state && state.concurrency) || null;
       var mode = (state && state.mode) || "manual";
       var auto = (state && state.auto) || {};
@@ -4488,10 +4505,17 @@ window.__ModuleLoader__.load({
                     "要纠偏就写一句——会打断当前执行，然后带着这句话续跑同一会话（上下文不丢）",
                   value: steerText,
                   onChange: function (event) {
-                    setSteerText(event.target.value);
+                    if (!steerTaskId) return;
+                    var text = event.target.value;
+                    setSteerDrafts(function (current) {
+                      var next = new Map(current);
+                      if (text) next.set(steerTaskId, { text: text });
+                      else next.delete(steerTaskId);
+                      return next;
+                    });
                   },
                   onKeyDown: function (event) {
-                    if (event.key === "Enter" && steerText.trim() && !busy) steer();
+                    if (event.key === "Enter" && !event.nativeEvent?.isComposing) return steer(steerTaskId, steerDraft);
                   },
                 }),
                 h(
@@ -4499,8 +4523,8 @@ window.__ModuleLoader__.load({
                   {
                     type: "button",
                     className: "hs-btn primary",
-                    disabled: Boolean(busy) || !steerText.trim(),
-                    onClick: steer,
+                    disabled: Boolean(busy) || !steerTaskId || !steerText.trim(),
+                    onClick: function () { return steer(steerTaskId, steerDraft); },
                   },
                   "⏸ 打断并补一句",
                 ),
