@@ -33,10 +33,30 @@ function fakeContext() {
   const routes = [];
   const prompts = [];
   const selections = [];
+  const subagentPrompts = [];
+  const subagentSelections = [];
   const operations = [];
   const effects = [];
   let disposed = false;
   let port;
+  /** DSH's refusal for sessions owned by subagent routing. */
+  const subagentOwned = (sessionId) =>
+    Object.assign(new Error(`session "${sessionId}" is owned by subagent routing`), {
+      code: "session/agent-busy",
+      details: { reason: "use subagent delivery for this child session" },
+    });
+  const subagents = {
+    async prompt(request, signal) {
+      if (signal?.aborted) throw new Error("aborted");
+      subagentPrompts.push(request);
+      return { messageId: `message-${subagentPrompts.length}` };
+    },
+    async selectModelByUser(request, signal) {
+      if (signal?.aborted) throw new Error("aborted");
+      subagentSelections.push(request);
+      return { selected: { provider: request.provider, model: request.model } };
+    },
+  };
   const ctx = {
     logger: { info() {}, warn() {} },
     effect(execute, label) {
@@ -68,8 +88,12 @@ function fakeContext() {
         };
       },
     },
+    get(service) {
+      return service === "subagents" ? subagents : undefined;
+    },
     sessionController: {
       async selectModel(request) {
+        if (request.sessionId === "subagent-session") throw subagentOwned(request.sessionId);
         selections.push(request);
         operations.push("selectModel");
         if (request.model === "unavailable") {
@@ -81,6 +105,7 @@ function fakeContext() {
       },
       async prompt(request, signal) {
         if (signal?.aborted) throw new Error("aborted");
+        if (request.sessionId === "subagent-session") throw subagentOwned(request.sessionId);
         prompts.push(request);
         operations.push("prompt");
         if (request.sessionId === "session-missing") {
@@ -102,6 +127,9 @@ function fakeContext() {
     routes,
     prompts,
     selections,
+    subagentPrompts,
+    subagentSelections,
+    subagents,
     operations,
     effects,
     disposed: () => disposed,
@@ -639,6 +667,133 @@ test("start-session HTTP requires authentication and dispatches the new envelope
     assert.equal((await conflict.json()).code, "handoff/request-conflict");
     const health = await (await fetch(`${server.origin}/v1/handoff/dsh/health`)).json();
     assert.ok(health.capabilities.includes("start-session"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("subagent-owned sessions are delivered through the subagents service", async () => {
+  const { ctx, routes, prompts, subagentPrompts } = fakeContext();
+  apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "subagent.token") }));
+  const server = await serve(ctx, routes);
+  try {
+    const response = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({ sessionId: "subagent-session", requestId: "r-sub", text: "后端做完了" }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { accepted: true, sessionId: "subagent-session", requestId: "r-sub" });
+    assert.equal(prompts.length, 0);
+    assert.deepEqual(subagentPrompts, [{
+      requestId: "r-sub",
+      childSessionId: "subagent-session",
+      delivery: "queue",
+      content: [{ type: "text", text: "后端做完了" }],
+    }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("subagent-owned model selection and steer use the subagents service", async () => {
+  const { ctx, routes, selections, subagentPrompts, subagentSelections } = fakeContext();
+  apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "subagent-model.token") }));
+  const server = await serve(ctx, routes);
+  try {
+    const response = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({
+        sessionId: "subagent-session",
+        requestId: "r-sub-model",
+        text: "继续",
+        mode: "steer",
+        provider: "deepseek-account",
+        model: "deepseek-chat",
+      }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(selections.length, 0);
+    assert.deepEqual(subagentSelections, [{
+      childSessionId: "subagent-session",
+      provider: "deepseek-account",
+      model: "deepseek-chat",
+    }]);
+    assert.equal(subagentPrompts[0].delivery, "steer");
+  } finally {
+    await server.close();
+  }
+});
+
+test("subagent ownership without a subagents service stays a retryable 409", async () => {
+  const { ctx, routes, prompts, subagentPrompts } = fakeContext();
+  ctx.get = () => undefined;
+  apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "subagent-none.token") }));
+  const server = await serve(ctx, routes);
+  try {
+    const response = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({ sessionId: "subagent-session", requestId: "r-sub-none", text: "hi" }),
+    });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "session/agent-busy");
+    assert.equal(prompts.length, 0);
+    assert.equal(subagentPrompts.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("ordinary agent-busy does not fall back to the subagents service", async () => {
+  const { ctx, routes, subagentPrompts } = fakeContext();
+  apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "busy.token") }));
+  const server = await serve(ctx, routes);
+  try {
+    const response = await fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({ sessionId: "session-a", requestId: "r-busy", text: "busy" }),
+    });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "session/agent-busy");
+    assert.equal(subagentPrompts.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("subagent delivery failures map onto retryable statuses", async () => {
+  const { ctx, routes, subagents } = fakeContext();
+  apply(ctx, parse({ token: "t0ken", tokenFile: join(workspace, "subagent-err.token") }));
+  const server = await serve(ctx, routes);
+  const post = () =>
+    fetch(`${server.origin}/v1/handoff/dsh/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer t0ken" },
+      body: JSON.stringify({ sessionId: "subagent-session", requestId: "r-sub-err", text: "hi" }),
+    });
+  try {
+    subagents.prompt = async () => {
+      throw Object.assign(new Error("subagent delivery unavailable"), {
+        code: "subagent/delivery-unavailable",
+        details: { childSessionId: "subagent-session" },
+      });
+    };
+    const unavailable = await post();
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).code, "subagent/delivery-unavailable");
+
+    subagents.prompt = async () => {
+      throw Object.assign(new Error("subagent cannot be resumed"), {
+        code: "subagent/not-resumable",
+        details: { childSessionId: "subagent-session" },
+      });
+    };
+    const notResumable = await post();
+    assert.equal(notResumable.status, 409);
+    assert.equal((await notResumable.json()).code, "subagent/not-resumable");
   } finally {
     await server.close();
   }
