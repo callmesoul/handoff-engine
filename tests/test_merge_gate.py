@@ -105,6 +105,29 @@ def test_declared_migration_does_not_whitelist_other_high_risk_paths():
     assert not any("migrations/" in reason for reason in decision.reasons)
 
 
+def test_high_risk_hit_blocks_by_default():
+    """默认语义不变：命中高风险规则拦下自动合并，留给人。"""
+    decision = _decision(
+        {"required": False}, ["service/payment/bank_apply.go"], high_risk_paths=("**/payment/**",)
+    )
+    assert not decision.ok
+    assert any("命中高风险规则" in reason for reason in decision.reasons)
+
+
+def test_high_risk_hit_can_be_explicitly_allowed():
+    """配置显式放行后命中不再拦，但必须留痕（写进通过说明）。"""
+    decision = _decision(
+        {"required": False},
+        ["service/payment/bank_apply.go"],
+        high_risk_paths=("**/payment/**",),
+        allow_high_risk_auto_merge=True,
+    )
+    assert decision.ok, decision.reasons
+    note = " ".join(decision.passed)
+    assert "显式放行" in note
+    assert "bank_apply.go" in note
+
+
 def test_deny_switch_still_wins_when_configured():
     """显式打开 deny 开关时，兼容迁移也要拦——配置方的明确选择优先。"""
     decision = _decision(

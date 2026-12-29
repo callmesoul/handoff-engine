@@ -115,6 +115,8 @@ class Worker:
         self.root = Path(root)
         self.config = config
         self.options = options
+        # merge.blocked 事件按 task_id 去重：同一原因只在状态变化（新原因）时再写。
+        self._last_blocked: dict[str, str] = {}
         self.log = logger or (lambda msg: print(msg, flush=True))
         self.sleeper = sleeper
         self.wake_event = wake_event
@@ -969,7 +971,14 @@ class Worker:
         gate 未通过、PR 冲突无法修复、平台迟迟不给 MERGED……旧实现只写内存日志，
         交接仓里查不到任何痕迹，人只能猜（2026-12-02「为什么没自动合并」就是这么
         变成悬案的）。事件不改任务状态，只记录判定原因。
+
+        自动推进会每轮重试同一单，gate 的判定原因不变时就不再写新事件：
+        同一原因刷一整晚 90+ 条 merge.blocked（revision 10→101）只磨损
+        事件历史和 git 仓库，不提供任何新信息。内存去重即可——进程重启后
+        至多多写一条。
         """
+        if self._last_blocked.get(task_id) == reason:
+            return
         try:
             task = self.store.get(task_id)
             self.store.update(
@@ -981,6 +990,7 @@ class Worker:
                 actor=Actor("worker", self.options.worker_id),
                 metadata={"status": task["status"], "pr_number": (task.get("result") or {}).get("pr_number")},
             )
+            self._last_blocked[task_id] = reason
         except HandoffError as exc:
             self.log(f"{task_id}: 记录未合并原因失败（{exc.code}: {exc.message}）")
 

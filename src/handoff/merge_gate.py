@@ -146,7 +146,13 @@ def evaluate(task: dict, pr: PRState, checks: ChecksConfig) -> GateDecision:
     unexpected = [
         hit for hit in risky if not _is_declared_migration_hit(hit, migration_declared)
     ]
-    if unexpected:
+    if unexpected and gate.allow_high_risk_auto_merge:
+        # 配置显式放行：命中仍要留痕（通过说明里写清命中了什么），但不拦。
+        passed.append(
+            "高风险命中已由 gate.allow_high_risk_auto_merge 显式放行："
+            + "；".join(unexpected)
+        )
+    elif unexpected:
         reasons.extend(unexpected)
     elif risky:
         passed.append("迁移文件改动已由任务单声明，不重复拦截")
