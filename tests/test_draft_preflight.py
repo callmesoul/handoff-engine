@@ -1,6 +1,8 @@
 """发单预检的回归测试：可脚本化场景不得落成人工业证据门禁。"""
 from __future__ import annotations
 
+import pytest
+
 from handoff.draft_preflight import preflight
 
 
@@ -140,6 +142,17 @@ def test_obvious_large_task_is_rejected_with_split_guidance():
     assert "split_exception" in errors[0]
 
 
+@pytest.mark.parametrize(("length", "headings", "blocked"), [
+    (7999, 8, False), (8000, 7, False), (8000, 8, True),
+    (11999, 0, False), (12000, 0, True),
+])
+def test_large_task_text_thresholds_independently(length, headings, blocked):
+    prefix = "## Topic\n" * headings
+    draft = _draft(scenarios={}, require=False)
+    draft["requirement"] = prefix + "x" * (length - len(prefix))
+    assert bool(preflight(draft)) is blocked
+
+
 def test_large_task_many_manual_scenarios_is_rejected():
     draft = _large_draft()
     draft["requirement"] = "较短需求"
@@ -155,13 +168,16 @@ def test_large_task_many_manual_scenarios_is_rejected():
 def test_explicit_atomic_exception_allows_large_draft():
     draft = _large_draft()
     draft["split_exception"] = "单个数据库原子迁移，无法拆成可独立验收的子单"
-    assert preflight(draft) == []
+    assert preflight(draft) == []  # 预览阶段只验证理由。
+    assert preflight(draft, split_exception_confirmed=False)
+    assert preflight(draft, split_exception_confirmed=True) == []
 
 
-def test_blank_atomic_exception_does_not_bypass_large_task_check():
+@pytest.mark.parametrize("reason", [None, "  ", "ok", "!" * 12, "x" * 501])
+def test_invalid_atomic_exception_does_not_bypass_large_task_check(reason):
     draft = _large_draft()
-    draft["split_exception"] = "  "
-    assert preflight(draft)
+    draft["split_exception"] = reason
+    assert preflight(draft, split_exception_confirmed=True)
 
 
 def test_large_task_gate_applies_to_other_target_repos():

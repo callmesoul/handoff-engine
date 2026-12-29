@@ -13,6 +13,8 @@ boundary）不是脚本 check 名，不能仅凭名字断言已被脚本覆盖�
 
 import re
 
+from .errors import SchemaError
+
 #: 这些脚本只属于该目标仓库；其它仓库的同名场景不适用。
 REPO = "lunaXtech/dropspot-api"
 
@@ -101,16 +103,7 @@ def _api_path_errors(draft: dict) -> list[str]:
     return errors
 
 
-def _large_task_errors(draft: dict) -> list[str]:
-    """草稿看起来是明显超大任务时给出可执行的拆分提示。
-
-    代理是否加载最新 skill、是否严格遵守提示词都不可靠，所以 create 前还要有
-    机械兜底。阈值刻意保守，只拦 requirements 很长的多场景草稿；语义判断仍由
-    发单方和人工负责。确实不可拆的原子任务用非空 `split_exception` 显式豁免。
-    """
-    exception = draft.get("split_exception")
-    if isinstance(exception, str) and exception.strip():
-        return []
+def _large_task_size(draft: dict) -> str | None:
     requirement = draft.get("requirement")
     text = requirement if isinstance(requirement, str) else ""
     heading_count = sum(
@@ -124,23 +117,40 @@ def _large_task_errors(draft: dict) -> list[str]:
         or len(text) >= LARGE_TASK_CHARS
         or (len(text) >= LARGE_TASK_HEADING_CHARS and heading_count >= LARGE_TASK_HEADINGS)
     ):
+        return None
+    return f"{len(text)} 字、{heading_count} 个二级章节、{scenario_count} 个业务证据场景"
+
+
+def _split_reason(draft: dict) -> str | None:
+    value = draft.get("split_exception")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if len(value) > 500 or sum(ch.isalnum() for ch in value) < 12:
+        return None
+    return value
+
+
+def _large_task_errors(draft: dict, *, confirmed: bool | None) -> list[str]:
+    size = _large_task_size(draft)
+    if size is None or (_split_reason(draft) and (confirmed is None or confirmed is True)):
         return []
     return [
-        "疑似大任务（requirement "
-        f"{len(text)} 字、{heading_count} 个二级章节、{scenario_count} 个业务证据场景）："
+        f"疑似大任务（requirement {size}）："
         "发单前必须按 handoff skill「大任务拆分与会话分配」判断并拆成多个可独立验收的小任务，"
-        "按依赖分别 preflight + create。确属不可拆的原子任务时，请先在草稿顶层写非空 "
-        "`split_exception` 说明不可拆的具体理由；不要删验收场景来绕过此检查。"
+        "按依赖分别 preflight + create。确属原子任务时，须说明不可拆的具体理由（`split_exception`，"
+        "至少 12 个文字或数字、最多 500 字符），并在建单时明确确认（CLI: --confirm-split-exception，"
+        "面板：勾选不可拆确认）；不要删验收场景来绕过此检查。"
     ]
 
 
-def preflight(draft: dict) -> list[str]:
-    """返回草稿里的误配列表；空列表表示通过。"""
+def preflight(draft: dict, *, split_exception_confirmed: bool | None = None) -> list[str]:
+    """检查草稿；None 仅预览理由，不代表建单已确认。"""
     errors: list[str] = []
     if not isinstance(draft, dict):
         return ["草稿顶层必须是 JSON 对象"]
 
-    errors.extend(_large_task_errors(draft))
+    errors.extend(_large_task_errors(draft, confirmed=split_exception_confirmed))
 
     # 覆盖表只对 lunaXtech/dropspot-api 有效，别误伤其它仓库的同名场景。
     target_repo = ((draft.get("target") or {}).get("repo") or "").strip()
@@ -186,3 +196,11 @@ def preflight(draft: dict) -> list[str]:
                 f"severity='blocking'），并关闭顶层 require_business_evidence。"
             )
     return errors
+
+
+def validate_create(draft: dict, *, split_exception_confirmed: bool) -> str | None:
+    """两个建单入口共用；返回确实用到的豁免理由以供审计。"""
+    errors = preflight(draft, split_exception_confirmed=split_exception_confirmed is True)
+    if errors:
+        raise SchemaError("发单预检未通过（详见 errors）", errors=errors)
+    return _split_reason(draft) if _large_task_size(draft) is not None else None

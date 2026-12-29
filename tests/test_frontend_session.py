@@ -6,6 +6,7 @@ import json
 import sqlite3
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
@@ -18,7 +19,7 @@ from handoff.frontend_session import (
     FrontendSessions,
     discover_codex_desktop_env,
 )
-from handoff.errors import ExecutionError, GitError, SchemaError
+from handoff.errors import ConflictError, ExecutionError, GitError, SchemaError
 from handoff.gitcmd import Result
 from handoff.timeutil import plus
 from helpers import git, make_bare_remote, make_store_repo, repo_entry, write_config
@@ -41,6 +42,28 @@ def config(tmp_path, **overrides):
         retry_max_seconds=0.1,
     )
     return replace(base, **overrides)
+
+
+def test_parallel_creates_cannot_both_claim_the_same_frontend_session(tmp_path):
+    sessions = FrontendSessions(tmp_path / "sessions.sqlite3")
+    barrier = threading.Barrier(2, timeout=5)
+    task_ids = (TASK_ID, "ho-20261111-01234567")
+
+    def register(task_id):
+        barrier.wait()
+        try:
+            sessions.register(task_id, thread_id="parallel-session", workspace=tmp_path, create_only=True)
+        except ConflictError as exc:
+            return task_id, exc.context["task_id"]
+        return task_id, None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(pool.map(register, task_ids))
+    winners = [task_id for task_id in task_ids if results[task_id] is None]
+    assert len(winners) == 1
+    loser, = set(task_ids) - set(winners)
+    assert results[loser] == winners[0]
+    assert sessions.session(loser) is None
 
 
 def completed():

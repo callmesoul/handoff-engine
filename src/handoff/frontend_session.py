@@ -219,6 +219,7 @@ class FrontendSessions:
             )
             conn.execute("BEGIN IMMEDIATE")
             _ensure_columns(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS sessions_thread ON sessions(executor, thread_id)")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS completions_question_key "
                 "ON completions(question_key) WHERE question_key IS NOT NULL"
@@ -234,6 +235,7 @@ class FrontendSessions:
         queue_remote: str | None = None,
         queue_remote_auth_token_env: str | None = None,
         create_only: bool = False,
+        allow_shared_session: bool = False,
     ) -> str:
         thread_id = _normalize_thread_id(thread_id)
         executor = (executor or EXECUTOR_CODEX).strip()
@@ -271,6 +273,21 @@ class FrontendSessions:
                     updated_at=excluded.updated_at
         """
         with _connect(self.path) as conn:
+            if create_only and not allow_shared_session:
+                # 与 INSERT 同一写事务，避免两个并行建单都看到空会话。
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT task_id FROM sessions WHERE executor=? AND thread_id=? AND task_id<>? "
+                    "ORDER BY registered_at, task_id LIMIT 1",
+                    (executor, thread_id, task_id),
+                ).fetchone()
+                if existing:
+                    existing_id = existing["task_id"]
+                    raise ConflictError(
+                        f"当前前端会话已关联任务 {existing_id}；请在当前项目下新建会话再发单。"
+                        "只有用户明确要求留在原会话时，才可传 --allow-shared-session。",
+                        task_id=existing_id,
+                    )
             inserted = conn.execute(
                 f"""
                 INSERT INTO sessions(
@@ -701,6 +718,7 @@ class FrontendDispatcher:
         workspace: str | Path,
         executor: str = EXECUTOR_CODEX,
         create_only: bool = False,
+        allow_shared_session: bool = False,
     ) -> str:
         return self.sessions.register(
             task_id,
@@ -710,6 +728,7 @@ class FrontendDispatcher:
             queue_remote=self.config.queue_remote,
             queue_remote_auth_token_env=self.config.queue_remote_auth_token_env,
             create_only=create_only,
+            allow_shared_session=allow_shared_session,
         )
 
     def enqueue(self, payload: dict) -> bool:

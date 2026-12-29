@@ -346,13 +346,9 @@ def cmd_create(args, config: Config) -> dict:
     scenario_errors = schema.evidence_scenario_errors(draft["acceptance"], require_owners=True)
     if scenario_errors:
         raise SchemaError("业务证据场景分工或预期值未通过校验", errors=scenario_errors)
-    # 可脚本化场景不得落成人工业证据门禁，也不得同一断言双门禁；在写 Git 之前拦下。
-    preflight_errors = draft_preflight.preflight(draft)
-    if preflight_errors:
-        raise SchemaError(
-            "发单预检未通过（详见 errors）",
-            errors=preflight_errors,
-        )
+    split_exception = draft_preflight.validate_create(
+        draft, split_exception_confirmed=getattr(args, "confirm_split_exception", False),
+    )
     contract_bytes = _repo_file_bytes(contract_src) if contract_src is not None else None
     attachments = [(src.name, _repo_file_bytes(src)) for src in attachment_srcs]
 
@@ -425,18 +421,24 @@ def cmd_create(args, config: Config) -> dict:
     def before_write(prepared: dict) -> Callable[[], None]:
         nonlocal secret_preflight, secret_provision
         candidate = prepared["id"]
-        required = prepared.get("required_secrets", [])
-        if required and (getattr(args, "provision_secrets", False) or config.secrets.provision_push):
-            secret_provision = notification.provision_secrets(
-                root, config.notifications, required, task_id=candidate
-            )
-        secret_preflight = notification.preflight_secrets(
-            root, config.notifications, required, task_id=candidate
-        )
         stamp = dispatcher.register(
             candidate, thread_id=thread_id, workspace=workspace,
             executor=executor, create_only=True,
+            allow_shared_session=getattr(args, "allow_shared_session", False),
         )
+
+        try:
+            required = prepared.get("required_secrets", [])
+            if required and (getattr(args, "provision_secrets", False) or config.secrets.provision_push):
+                secret_provision = notification.provision_secrets(
+                    root, config.notifications, required, task_id=candidate
+                )
+            secret_preflight = notification.preflight_secrets(
+                root, config.notifications, required, task_id=candidate
+            )
+        except BaseException:
+            dispatcher.sessions.rollback_registration(candidate, stamp)
+            raise
         return lambda: dispatcher.sessions.rollback_registration(candidate, stamp)
 
     created = store.create(
@@ -445,6 +447,7 @@ def cmd_create(args, config: Config) -> dict:
         prepare=prepare_create,
         before_write=before_write,
         regenerate_id=None if explicit_id else store.new_task_id,
+        split_exception=split_exception,
     )
     session_result = {
         "status": "registered",
@@ -2341,6 +2344,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="前端会话类型（默认从环境变量或 id 形状推断）",
     )
     p.add_argument("--source-workspace", help="恢复原会话时使用的前端工作区（默认 --source-path 或当前目录）")
+    p.add_argument(
+        "--allow-shared-session", action="store_true",
+        help="仅在用户明确要求留在原会话时使用；允许一个会话关联多张任务",
+    )
+    p.add_argument(
+        "--confirm-split-exception", action="store_true",
+        help="仅在用户确认任务不可拆时使用；须在草稿 split_exception 中写具体理由",
+    )
     p.add_argument(
         "--no-session-register",
         action="store_true",
