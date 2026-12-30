@@ -409,7 +409,7 @@
 <dialog id="frontend-check-dialog" aria-labelledby="frontend-check-title" aria-describedby="frontend-check-scope">
   <div class="modal-head" id="frontend-check-title">测试前端服务</div>
   <div class="modal-body">
-    <p class="hint" id="frontend-check-scope">只检查本机监听和 DSH 桥接，不发送真实通知，不验证后端网络或具体会话是否可用。</p>
+    <p class="hint" id="frontend-check-scope">只检查本机监听、局域网地址可达性、防火墙入站规则、后端服务可达性与唤醒路由鉴权、DSH 桥接，不发送真实通知，不验证具体会话是否可用。</p>
     <div id="frontend-check-summary" role="status"></div>
     <ul id="frontend-check-results"></ul>
   </div>
@@ -630,7 +630,7 @@ async function runFrontendCheck() {
     }
     const when = new Date(result.checked_at).toLocaleString();
     summary.className = result.ok ? "check-ok" : "check-fail";
-    summary.textContent = `${result.ok ? "本机检查全部通过" : "自测未通过，请查看失败项"} · ${when}`;
+    summary.textContent = `${result.ok ? "检查全部通过" : "自测未通过，请查看失败项"} · ${when}`;
   } catch (error) {
     summary.className = "check-fail";
     summary.textContent = `无法完成自测：${error.message}`;

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from ..config import NotificationConfig
 from ..dsh_bridge import bridge_token, discover_bridge
 from ..errors import HandoffError
+from ..firewall import check_inbound
 from ..http_client import HttpClient, Response
 from ..timeutil import iso
 
@@ -67,6 +68,13 @@ def check_frontend(config: NotificationConfig) -> dict:
         else:
             record(listener, "fail", f"{target} 未返回有效的通知监听健康响应（HTTP {response.status}）。")
 
+    advertised = _advertised_check(client, config)
+    if advertised is not None:
+        record("前端局域网访问", *advertised)
+    record("防火墙入站放行", *check_inbound(config))
+    for name, status, detail in _backend_checks(client, config):
+        record(name, status, detail)
+
     try:
         found = discover_bridge(config.dsh_bridge_url)
         url = urlsplit(found.url)
@@ -99,6 +107,135 @@ def check_frontend(config: NotificationConfig) -> dict:
         record("DSH 投递鉴权", status, detail)
 
     return {"ok": all(check["status"] == "ok" for check in checks), "checked_at": iso(), "checks": checks}
+
+
+def _advertised_check(client: HttpClient, config: NotificationConfig) -> tuple[str, str] | None:
+    """Probe the backend-facing LAN address, not just the loopback listener."""
+    if not config.completion_url:
+        return None
+    try:
+        parts = urlsplit(config.completion_url)
+        host = parts.hostname
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return "fail", "completion_url 格式无效，后端无法回推；请检查配置。"
+    if not host:
+        return "fail", "completion_url 缺少主机名，后端无法回推；请检查配置。"
+    if _loopback(host):
+        return "ok", f"completion_url 指向本机回环地址（{host}），仅适用于同机后端。"
+    if port != config.listen_port:
+        return (
+            "fail",
+            f"completion_url 端口 {port} 与监听端口 {config.listen_port} 不一致；后端回推会打不到监听端口。",
+        )
+    if _loopback(config.listen_host):
+        return (
+            "fail",
+            f"completion_url 指向 {host}，但 listen_host={config.listen_host} 只监听回环地址；后端无法访问。",
+        )
+    address = f"[{host}]" if ":" in host else host
+    target = f"{address}:{config.listen_port}"
+    try:
+        response = client.request("GET", f"http://{target}/healthz", max_redirects=0)
+    except _NETWORK_ERRORS:
+        return (
+            "fail",
+            f"本机无法通过 {target} 访问监听；后端同样无法回推，请检查 listen_host、端口占用和网络模式（如 WSL 镜像网络）。",
+        )
+    if response.status == 200 and _json_object(response).get("ok") is True:
+        return "ok", f"本机可通过 {target} 访问监听，与 completion_url 的地址一致。"
+    return "fail", f"本机通过 {target} 未得到有效健康响应（HTTP {response.status}）；后端回推会失败。"
+
+
+def _backend_checks(client: HttpClient, config: NotificationConfig) -> list[tuple[str, str, str]]:
+    """Probe the configured backend listener without delivering a notification.
+
+    ``/healthz`` only proves the backend listener is reachable.  An unsigned,
+    empty POST to the wake route must be rejected before any inbox write, so
+    it proves the wake route is live and enforcing signature checks without
+    enqueueing an event or waking the backend worker.
+    """
+    if not config.url:
+        return [("后端服务", "fail", "未配置 notifications.url，无法检查后端服务。")]
+    try:
+        parts = urlsplit(config.url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        valid = (
+            parts.scheme in ("http", "https")
+            and bool(parts.hostname)
+            and not parts.username
+            and not parts.password
+            and parts.port != 0
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        return [("后端服务", "fail", "notifications.url 不是合法的后端地址，无法检查后端服务。")]
+
+    health_url = f"{origin}/healthz"
+    try:
+        response = client.request("GET", health_url, max_redirects=0)
+    except _NETWORK_ERRORS:
+        return [
+            (
+                "后端服务",
+                "fail",
+                f"无法连接后端服务 {health_url}；请确认后端机器在线且 IP 未变、"
+                "后端 worker/listener 正在运行，并检查后端防火墙是否放行入站。",
+            ),
+            ("后端唤醒鉴权", "skip", "后端服务不可达，无法检查唤醒路由。"),
+        ]
+
+    checks: list[tuple[str, str, str]] = []
+    if response.status == 200 and _json_object(response).get("ok") is True:
+        checks.append(("后端服务", "ok", f"后端服务 {health_url} 正常响应健康检查。"))
+    elif response.status == 200:
+        checks.append((
+            "后端服务",
+            "fail",
+            f"{health_url} 返回 HTTP 200，但不是 Handoff 后端的健康响应；请确认 notifications.url 指向后端监听。",
+        ))
+    else:
+        checks.append((
+            "后端服务",
+            "fail",
+            f"后端服务 {health_url} 返回 HTTP {response.status}，健康检查未通过。",
+        ))
+    checks.append(("后端唤醒鉴权", *_wake_auth_probe(client, config.url)))
+    return checks
+
+
+def _wake_auth_probe(client: HttpClient, url: str) -> tuple[str, str]:
+    try:
+        response = client.request(
+            "POST", url,
+            headers={"Content-Type": "application/json"},
+            body="{}", max_redirects=0,
+        )
+    except _NETWORK_ERRORS:
+        return "fail", f"无法连接后端唤醒路由 {url}；请检查后端服务与网络。"
+    data = _json_object(response)
+    error = str(data.get("error") or "")
+    if response.status == 401:
+        if "不在允许网段" in error or error.startswith("来源地址"):
+            return (
+                "fail",
+                f"后端拒绝了本机的唤醒请求：{error}；请在后端 notifications.allowed_cidrs 中加入本机地址。",
+            )
+        if any(marker in error for marker in ("通知", "签名", "时间戳")):
+            return "ok", f"{url} 在线并强制签名校验；未签名探测不会入队。"
+        return (
+            "fail",
+            f"后端唤醒路由返回 HTTP 401，但无法确认是 Handoff 后端的签名校验（{error or '无错误说明'}）。",
+        )
+    if response.status in (404, 405):
+        return (
+            "fail",
+            f"后端唤醒路由不可用（HTTP {response.status}）；请确认 notifications.url 指向 Handoff 后端 /v1/handoff/wake。",
+        )
+    if response.status in (200, 202):
+        return "fail", f"后端接受了未签名请求（HTTP {response.status}）；请检查后端是否启用了签名校验。"
+    return "fail", f"后端唤醒路由返回 HTTP {response.status}（{error or '无错误说明'}）。"
 
 
 def _prompt_auth(client: HttpClient, url: str, token_env: str | None) -> tuple[str, str]:
