@@ -47,6 +47,7 @@ from handoff_studio.runner import (  # noqa: E402
     can_fall_back,
     describe_failure,
 )
+from handoff import acceptance_report  # noqa: E402
 
 COMPLETED = json.dumps(
     {
@@ -87,6 +88,38 @@ SCHEMA_INVALID = json.dumps(
         "openapi_consistency": True,
     }
 )
+
+REPORT_REQUIRED_PROMPT = (
+    "Implement feature\n\n"
+    "# 共享验收报告（与自动检查独立）\n"
+    "本任务必须提供共享报告，要求：写明脱敏结论、证据与限制。\n\n"
+    "# 输出\n最后一条消息必须是符合给定 JSON Schema 的对象。\n"
+)
+REPORT_BODY = "# 结论\n已完成实现。\n\n# 证据\n- 测试通过\n\n# 限制\n- 尚未部署验证"
+
+
+def _result_text(*, report, tests=None):
+    return json.dumps(
+        {
+            "status": "completed",
+            "summary": "done",
+            "changed_paths": ["a.py"],
+            "tests": tests or [],
+            "migration_required": False,
+            "risks": [],
+            "notes": "",
+            "commit_message": "feat: a",
+            "report": report,
+        },
+        ensure_ascii=False,
+    )
+
+
+SCHEMA_INVALID_WITH_REPORT = _result_text(
+    report=REPORT_BODY,
+    tests=[{"name": "x" * 201, "status": "passed", "output": "ok"}],
+)
+COMPLETED_WITH_REPORT = _result_text(report=REPORT_BODY)
 
 
 class FakeBridge:
@@ -769,6 +802,107 @@ def test_result_repair_needs_budget_headroom():
     outcome = runner.run(Path("."), "do it", task_id="ho-1", attempt=1)
 
     assert outcome.status == "invalid_output"
+    assert len(bridge.starts) == 1
+
+
+def test_contract_repair_preserves_an_existing_required_report():
+    """修复其他字段时不能把上一条已写好的共享验收报告丢掉（P2H6YQGJ）。"""
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": SCHEMA_INVALID_WITH_REPORT, "failure": None},
+            # 模拟按旧提示词把 report 填成 null 的修复回复：引擎仍应保留原报告。
+            {"phase": "finished", "text": COMPLETED, "failure": None},
+        ]
+    )
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), REPORT_REQUIRED_PROMPT, task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert len(bridge.starts) == 2
+    assert outcome.result["report"] == REPORT_BODY
+    repair_prompt = bridge.starts[1]["prompt"]
+    assert "本任务必须提供共享验收报告" in repair_prompt
+    assert "不得写 null" in repair_prompt
+    assert "没有报告时 report 写 null" not in repair_prompt
+    assert "原任务报告要求：本任务必须提供共享报告" in repair_prompt
+    # 恢复后的结果能直接通过 worker gate 的共享报告正文校验。
+    task = {"attempt": 1, "acceptance": {"report": "写明结论、证据与限制"}}
+    assert acceptance_report.from_runner(task, outcome.result, None) == {
+        "attempt": 1,
+        "body": REPORT_BODY,
+        "source": "runner",
+    }
+
+
+def test_valid_shape_with_null_report_repairs_required_report_in_same_session():
+    """实现已完成但 report 为空时，先在同一会话补写报告，不重跑原任务。"""
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": COMPLETED, "failure": None},
+            {"phase": "finished", "text": COMPLETED_WITH_REPORT, "failure": None},
+        ]
+    )
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), REPORT_REQUIRED_PROMPT, task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert outcome.result["report"] == REPORT_BODY
+    assert len(bridge.starts) == 2
+    assert bridge.resume_ids == [None, "session-1"]
+    assert bridge.starts[1]["request_id"] == "handoff-ho-1-1-repair"
+    repair_prompt = bridge.starts[1]["prompt"]
+    assert "report: 本任务必须提供共享验收报告" in repair_prompt
+    assert "不要重做任何工作" in repair_prompt
+    assert "Implement feature" not in repair_prompt
+
+
+def test_missing_json_repair_prompt_requires_report_when_task_demands_it():
+    """最终消息没有 JSON 时，补发结果的修复提示词也不能示范 report:null。"""
+    bridge = FakeBridge(
+        [
+            {"phase": "finished", "text": "已完成实现，报告见仓库文件。", "failure": None},
+            {"phase": "finished", "text": COMPLETED_WITH_REPORT, "failure": None},
+        ]
+    )
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), REPORT_REQUIRED_PROMPT, task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert outcome.result["report"] == REPORT_BODY
+    assert len(bridge.starts) == 2
+    repair_prompt = bridge.starts[1]["prompt"]
+    assert "不得写 null" in repair_prompt
+    assert "没有报告时 report 写 null" not in repair_prompt
+    assert "原任务报告要求：本任务必须提供共享报告" in repair_prompt
+    assert "也不要把报告留在目标仓库" in repair_prompt
+
+
+def test_missing_required_report_without_repair_budget_reaches_gate_diagnostic():
+    """没有补救预算时仍把已完成结果交给 worker，由 gate 给出报告诊断。"""
+    bridge = FakeBridge([{"phase": "finished", "text": COMPLETED, "failure": None}])
+    runner = make_runner(bridge, model="m1")
+    outcome = runner.run(Path("."), REPORT_REQUIRED_PROMPT, task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert outcome.result["report"] is None
+    assert len(bridge.starts) == 1
+
+
+def test_origin_change_prompt_forcing_null_report_does_not_repair_for_report():
+    """原会话追加请求明确要求 report 填 null，不能因复用任务正文而强行补报告。"""
+    origin_prompt = (
+        "这是原交接任务 ho-1 中经后端批准的追加代码请求。报告填 null。最终按任务的 JSON Schema 输出。\n\n"
+        + REPORT_REQUIRED_PROMPT
+    )
+    bridge = FakeBridge([{"phase": "finished", "text": COMPLETED, "failure": None}])
+    runner = make_runner(bridge, model="m1")
+    runner.timeout_seconds = 3600
+    outcome = runner.run(Path("."), origin_prompt, task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
     assert len(bridge.starts) == 1
 
 
