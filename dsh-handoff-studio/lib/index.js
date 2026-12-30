@@ -49,7 +49,7 @@ const name = "dsh-handoff-studio";
  * instead of needing a look at the profile. Kept in one place: a literal here
  * silently disagrees with the manifest after the next release.
  */
-const PACKAGE_VERSION = "0.2.0";
+const PACKAGE_VERSION = "0.2.1";
 
 const ENGINE_PROBE_TIMEOUT_MS = 1200;
 const ENGINE_START_TIMEOUT_MS = 4000;
@@ -214,14 +214,21 @@ async function attachToWorkspace(ctx, run, agent, log) {
   if (!sessionId || !headerCwd) return;
 
   try {
-    let workspace = (registry.list?.() ?? []).find((item) => samePath(item?.path, headerCwd));
+    // 0.4 起 workspace 存储域升到 v3：工作区拥有「环境」（目录列表）而不是单一
+    // path 字段，`Workspace.path` 已移除。按主目录解析要用 registry.resolveByPath()。
+    // 0.3 的老宿主没有它，退回 list() + path 比对；这条兜底在 0.4 上恒 miss，
+    // 最终落到 create()——而 0.4 的 create() 本身就按主目录解析，殊途同归。
+    let workspace = await registry.resolveByPath?.(headerCwd);
+    if (workspace === undefined) {
+      workspace = (registry.list?.() ?? []).find((item) => samePath(item?.path, headerCwd));
+    }
     if (workspace === undefined) {
       workspace = await registry.create(headerCwd);
     }
     if (workspace === undefined) return;
     if ((workspace.sessionIds ?? []).includes(sessionId)) return;
     await workspace.attachSession(sessionId);
-    log?.(`▶ 工作区：${workspace.title ?? workspace.path ?? headerCwd}`);
+    log?.(`▶ 工作区：${workspace.title ?? headerCwd}`);
   } catch (error) {
     log?.(`⚠ 会话未能登记到工作区（不影响执行）：${oneLine(error?.message ?? String(error), 200)}`);
   }
