@@ -76,7 +76,7 @@ Windows 可创建目录联接，或把这两个目录复制到宿主的 skills �
 | 插件 | 前端部署 | 后端部署 | 用途 |
 |---|---:|---:|---|
 | `dsh-plugin/` | 安装 | 不安装 | 完成事件回推原前端会话 |
-| `dsh-handoff-panel/` | **安装** | **不安装** | 前端发单、跟踪、验收与最终确认 |
+| `dsh-handoff-panel/` | **安装** | **不安装** | 前端跟踪、验收与最终确认（新建任务由会话内 `handoff` 技能创建） |
 | `dsh-handoff-studio/` | **不安装** | 安装 | 后端专用执行面板，用 DSH Agent 实现任务 |
 
 `dsh-handoff-panel` 固定启动 `handoffctl panel --role frontend`；页面和 HTTP API 都不暴露执行器、自动模式、认领、重试、租约、推进或执行日志等后端操作。后端部署不得安装该插件；历史上装入后端 profile 的应执行 `dsh plugin --profile <profile> remove dsh-handoff-panel`。

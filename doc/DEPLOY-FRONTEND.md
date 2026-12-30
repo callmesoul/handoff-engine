@@ -27,7 +27,7 @@ cp "$HANDOFF_ROOT/config/local.yaml.example" "$HANDOFF_ROOT/config/local.yaml"
 
 ## DSH 插件边界
 
-前端部署安装 `dsh-plugin/`（完成事件回推）和 `dsh-handoff-panel/`（前端发单/跟踪/验收面板）。`dsh-handoff-studio/` 是后端执行机专用面板，前端机器**不要安装**；历史上误装的应从当前 DSH profile 移除。
+前端部署安装 `dsh-plugin/`（完成事件回推）和 `dsh-handoff-panel/`（前端跟踪/验收面板）。新建后端任务请在会话中使用 `handoff` 技能创建；`dsh-handoff-studio/` 是后端执行机专用面板，前端机器**不要安装**；历史上误装的应从当前 DSH profile 移除。
 
 `dsh-handoff-panel` **只在前端部署安装**。其默认启动命令为：
 

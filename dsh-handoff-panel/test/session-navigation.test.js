@@ -94,6 +94,7 @@ test('only linked DSH rows show the button, and the exact session opens via the 
   const navigated = []
   const child = {postMessage: (data, origin) => { assert.equal(origin, frameOrigin); page.receive(data) }}
   const receive = host((id) => navigated.push(id), child)
+  assert.doesNotMatch(html, /新建后端任务|id="new-button"|id="new-task-overlay"/)
   page.render([
     {id: 'ho-1', title: '<task>', frontend_executor: 'dsh'},
     {id: 'ho-2', executor: 'dsh'},

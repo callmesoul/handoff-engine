@@ -346,6 +346,9 @@ def test_frontend_panel_serves_dedicated_page_and_minimal_state(frontend_env):
     status, html = _get_text(f"{frontend_env.base_url}/")
     assert status == 200
     assert "前端任务面板" in html
+    assert "新建后端任务" not in html
+    assert 'id="new-button"' not in html
+    assert 'id="new-task-overlay"' not in html
     assert 'id="frontend-check-button"' in html
     assert "更新任务密钥" in html
     assert "双端更新并确认" in html

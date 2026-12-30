@@ -161,7 +161,7 @@ bash scripts/make-sandbox.sh --reset
 ## 扩展
 
 - `dsh-plugin/`：把完成事件排回原 DSH 会话
-- `dsh-handoff-panel/`：前端部署专用的发单、跟踪与验收面板（后端不安装）
+- `dsh-handoff-panel/`：前端部署专用的跟踪与验收面板；新建后端任务请在会话中使用 `handoff` 技能（后端不安装）
 - `dsh-handoff-studio/`：后端执行机专用面板，用 DSH Agent 执行交接任务（前端部署不安装）
 - `.agents/skills/`：`handoff` / `deliver` skill 模板
 - `deploy/`：systemd、Windows 计划任务与 CI 示例

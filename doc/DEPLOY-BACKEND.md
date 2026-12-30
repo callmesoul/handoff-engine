@@ -14,7 +14,7 @@ deliver       ◀──   ├─ 专用 clone + 每次 attempt 独立 worktree
 
 worker **不部署**，CI **不改任务状态**。
 
-`dsh-handoff-panel` 是前端发单/跟踪/验收插件，**后端部署不安装**。需要后端 DSH 执行界面时使用独立的 `dsh-handoff-studio`，不要把前端面板装进 worker/operator profile。
+`dsh-handoff-panel` 是前端跟踪/验收插件（新建后端任务请在会话中使用 `handoff` 技能），**后端部署不安装**。需要后端 DSH 执行界面时使用独立的 `dsh-handoff-studio`，不要把前端面板装进 worker/operator profile。
 
 两种跑法，选一个：
 

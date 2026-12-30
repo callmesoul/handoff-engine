@@ -152,7 +152,6 @@
   .form-row { margin-bottom: 14px; }
   .form-row label { display: block; margin-bottom: 5px; color: var(--muted); font-size: 12.5px; }
   .hint { margin-top: 5px; color: var(--muted); font-size: 12px; }
-  details summary { color: var(--muted); font-size: 12.5px; cursor: pointer; }
   #frontend-check-results { padding: 0; margin: 10px 0; list-style: none; }
   #frontend-check-results li { padding: 8px 0; border-top: 1px solid var(--line); }
   #frontend-check-results .chip { margin-right: 8px; }
@@ -200,7 +199,6 @@
     <div class="spacer"></div>
     <button id="frontend-check-button" type="button" aria-haspopup="dialog">测试前端服务</button>
     <button id="sync-button" title="显式从交接仓拉取最新任务">⟳ 拉取最新</button>
-    <button class="primary" id="new-button">+ 新建后端任务</button>
   </div>
 
   <div class="table-wrap">
@@ -275,70 +273,6 @@
     <div id="drawer-detail-rest"></div>
   </div>
 </aside>
-
-<div class="overlay" id="new-task-overlay" role="dialog" aria-modal="true" aria-labelledby="new-task-title">
-  <div class="modal">
-    <div class="modal-head" id="new-task-title">新建后端任务</div>
-    <div class="modal-body">
-      <div class="form-row">
-        <label for="task-repo">目标项目</label>
-        <select id="task-repo"></select>
-        <div class="hint">仅列出已注册的 backend 项目。</div>
-      </div>
-      <div class="form-row">
-        <label for="task-base-ref">基线分支</label>
-        <select id="task-base-ref"></select>
-      </div>
-      <div class="form-row">
-        <label for="task-title-input">标题</label>
-        <input id="task-title-input" type="text" maxlength="200" placeholder="例：补齐 /healthz 健康检查接口">
-      </div>
-      <div class="form-row">
-        <label for="task-requirement">需求正文</label>
-        <textarea id="task-requirement" rows="6" placeholder="要做什么、验收标准、不要碰什么…"></textarea>
-        <details id="task-split-options">
-          <summary>大任务不可拆？仅原子任务可豁免</summary>
-          <label for="task-split-reason">不可拆的具体理由（请勿填写敏感信息）</label>
-          <textarea id="task-split-reason" rows="2" maxlength="500"></textarea>
-          <label><input id="task-split-confirm" type="checkbox"> 我确认此任务不可拆，仍以一张单创建</label>
-        </details>
-      </div>
-      <div class="form-row">
-        <label for="task-report">共享报告要求（可留空使用默认要求）</label>
-        <textarea id="task-report" rows="3" maxlength="4000" placeholder="例：回答三个排查问题，区分已证实结论和待核实项。请勿填写敏感信息。"></textarea>
-        <label><input type="checkbox" id="task-require-business-evidence" aria-describedby="task-business-evidence-hint"> 必须提供业务实测证据</label>
-        <div class="hint" id="task-business-evidence-hint">默认不启用。勾选后，即使自动检查通过，本轮共享报告也必须包含脱敏的业务实测证据。</div>
-      </div>
-      <div class="form-row">
-        <label for="task-scope-profile">后端路径模板</label>
-        <select id="task-scope-profile"></select>
-        <div class="hint">路径由目标仓库维护，创建时固化。</div>
-        <div class="pre" id="scope-preview" style="margin-top:8px;max-height:150px"></div>
-      </div>
-      <div class="form-row">
-        <label for="task-out-of-scope">不在本任务范围内的事项（每行一项，可留空）</label>
-        <textarea id="task-out-of-scope" rows="3" placeholder="例：不改鉴权与租户隔离"></textarea>
-      </div>
-      <div class="form-row">
-        <label for="task-environment">验收环境</label>
-        <select id="task-environment"></select>
-      </div>
-      <div class="form-row">
-        <label for="task-source-repo">来源项目（必选，必须是前端项目）</label>
-        <select id="task-source-repo"></select>
-        <div class="hint">任务来源必须是一个真实的前端项目；服务端会读取它的本地 HEAD 作为真实来源提交，不接受全零 SHA。</div>
-      </div>
-      <div class="form-row">
-        <label for="task-source-sha">来源提交 SHA（可选，留空自动取本地 HEAD）</label>
-        <input id="task-source-sha" type="text" maxlength="64" placeholder="40 位十六进制 sha；填写必须与本地 HEAD 一致">
-      </div>
-    </div>
-    <div class="modal-foot">
-      <button id="new-task-cancel">取消</button>
-      <button class="primary" id="new-task-submit">创建</button>
-    </div>
-  </div>
-</div>
 
 <div class="overlay" id="secret-overlay" role="dialog" aria-modal="true" aria-labelledby="secret-title">
   <div class="modal">
@@ -593,9 +527,7 @@ async function api(path, body) {
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({error: `HTTP ${response.status}`}));
   if (!response.ok) {
-    const message = data.error || data.message || `HTTP ${response.status}`;
-    const errors = path === "/api/tasks" && Array.isArray(data.errors) ? data.errors : [];
-    throw new Error([message, ...errors].join("："));
+    throw new Error(data.error || data.message || `HTTP ${response.status}`);
   }
   return data;
 }
@@ -1811,122 +1743,6 @@ async function submitCancelTask() {
   }
 }
 
-function currentProject(repoId) {
-  const projects = panelState && Array.isArray(panelState.projects) ? panelState.projects : [];
-  return projects.find((project) => project.id === repoId) || null;
-}
-
-function openNewTask() {
-  const projects = panelState && Array.isArray(panelState.projects) ? panelState.projects : [];
-  const backendProjects = projects.filter((project) => project.role === "backend");
-  if (!backendProjects.length) {
-    toast("没有已注册的 backend 项目", true);
-    return;
-  }
-  byId("task-repo").innerHTML = backendProjects.map((project) =>
-    `<option value="${escapeHtml(project.id)}">${escapeHtml(project.id)}</option>`
-  ).join("");
-  const frontendProjects = projects.filter((project) => project.role === "frontend");
-  byId("task-source-repo").innerHTML = frontendProjects.map((project) =>
-    `<option value="${escapeHtml(project.id)}">${escapeHtml(project.id)} [${escapeHtml(project.role || "")}]</option>`
-  ).join("");
-  const environments = panelState && Array.isArray(panelState.environments) ? panelState.environments : [];
-  byId("task-environment").innerHTML = (environments.length ? environments : ["dev"]).map((value) =>
-    `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`
-  ).join("");
-  byId("task-title-input").value = "";
-  byId("task-requirement").value = "";
-  byId("task-split-options").open = false;
-  byId("task-split-reason").value = "";
-  byId("task-split-confirm").checked = false;
-  byId("task-report").value = "";
-  byId("task-out-of-scope").value = "";
-  byId("task-source-sha").value = "";
-  byId("task-require-business-evidence").checked = false;
-  renderBaseRefs();
-  renderScopeProfiles();
-  byId("new-task-overlay").classList.add("show");
-  byId("task-title-input").focus();
-}
-
-function closeNewTask() {
-  byId("new-task-overlay").classList.remove("show");
-}
-
-function renderBaseRefs() {
-  const project = currentProject(byId("task-repo").value);
-  const refs = project && Array.isArray(project.base_refs) && project.base_refs.length
-    ? project.base_refs
-    : [(project && project.default_branch) || "dev"];
-  byId("task-base-ref").innerHTML = refs.map((value) =>
-    `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`
-  ).join("");
-}
-
-function renderScopeProfiles() {
-  const project = currentProject(byId("task-repo").value);
-  const profiles = project && Array.isArray(project.scope_profiles) ? project.scope_profiles : [];
-  const select = byId("task-scope-profile");
-  select.innerHTML = profiles.length
-    ? profiles.map((profile) => `<option value="${escapeHtml(profile.name)}"${profile.default ? " selected" : ""}>${escapeHtml(profile.name)}${profile.default ? "（默认）" : ""}</option>`).join("")
-    : '<option value="">未配置</option>';
-  select.disabled = !profiles.length;
-  renderScopePreview();
-}
-
-function renderScopePreview() {
-  const project = currentProject(byId("task-repo").value);
-  const profiles = project && Array.isArray(project.scope_profiles) ? project.scope_profiles : [];
-  const profile = profiles.find((item) => item.name === byId("task-scope-profile").value);
-  if (!profile) {
-    byId("scope-preview").textContent = "目标仓库尚未配置 scope，无法创建任务。";
-    return;
-  }
-  const allowed = Array.isArray(profile.allowed_paths) ? profile.allowed_paths : [];
-  const forbidden = Array.isArray(profile.forbidden_paths) ? profile.forbidden_paths : [];
-  byId("scope-preview").textContent = `允许：\n${allowed.map((value) => `  ${value}`).join("\n") || "  （无）"}\n\n禁止：\n${forbidden.map((value) => `  ${value}`).join("\n") || "  （无）"}`;
-}
-
-async function submitNewTask() {
-  const body = {
-    title: byId("task-title-input").value.trim(),
-    repo: byId("task-repo").value,
-    base_ref: byId("task-base-ref").value,
-    requirement: byId("task-requirement").value.trim(),
-    scope_profile: byId("task-scope-profile").value,
-    out_of_scope: byId("task-out-of-scope").value,
-    environment: byId("task-environment").value,
-    require_business_evidence: byId("task-require-business-evidence").checked,
-    source_repo: byId("task-source-repo").value,
-    source_sha: byId("task-source-sha").value.trim()
-  };
-  const report = byId("task-report").value.trim();
-  if (report) body.report = report;
-  if (byId("task-split-confirm").checked) {
-    body.confirm_split_exception = true;
-    body.split_exception = byId("task-split-reason").value.trim();
-  }
-  if (!body.title) { toast("请填写标题", true); return; }
-  if (!body.requirement) { toast("请填写需求正文", true); return; }
-  if (!body.scope_profile) { toast("目标仓库尚未配置 scope，不能创建任务", true); return; }
-  if (!body.source_repo) { toast("请选择来源前端项目", true); return; }
-  const button = byId("new-task-submit");
-  button.disabled = true;
-  button.textContent = "创建中…";
-  try {
-    const data = await api("/api/tasks", body);
-    closeNewTask();
-    toast(`已创建 ${data.id}`);
-    await refreshTasks(true);
-    await openDrawer(data.id);
-  } catch (error) {
-    toast(error.message, true);
-  } finally {
-    button.disabled = false;
-    button.textContent = "创建";
-  }
-}
-
 async function syncTasks() {
   const button = byId("sync-button");
   button.disabled = true;
@@ -1988,9 +1804,6 @@ byId("page-size").addEventListener("change", (event) => {
 byId("sync-button").addEventListener("click", syncTasks);
 byId("frontend-check-button").addEventListener("click", runFrontendCheck);
 byId("frontend-check-retry").addEventListener("click", runFrontendCheck);
-byId("new-button").addEventListener("click", openNewTask);
-byId("new-task-cancel").addEventListener("click", closeNewTask);
-byId("new-task-submit").addEventListener("click", submitNewTask);
 byId("secret-cancel").addEventListener("click", closeSecretEditor);
 byId("secret-submit").addEventListener("click", submitSecretUpdate);
 byId("cancel-task-dismiss").addEventListener("click", closeCancelTask);
@@ -2000,8 +1813,6 @@ byId("edit-session-cancel").addEventListener("click", closeEditSession);
 byId("edit-session-input").addEventListener("input", () => {
   if (!byId("edit-session-error").hidden) setEditSessionError("");
 });
-byId("task-repo").addEventListener("change", () => { renderBaseRefs(); renderScopeProfiles(); });
-byId("task-scope-profile").addEventListener("change", renderScopePreview);
 byId("conversation-form").addEventListener("submit", submitTaskConversation);
 byId("conversation-kind").addEventListener("change", editTaskConversation);
 byId("conversation-text").addEventListener("input", editTaskConversation);
@@ -2010,9 +1821,6 @@ byId("conversation-refresh").addEventListener("click", () => {
 });
 byId("drawer-close").addEventListener("click", closeDrawer);
 byId("drawer-overlay").addEventListener("click", closeDrawer);
-byId("new-task-overlay").addEventListener("click", (event) => {
-  if (event.target === byId("new-task-overlay")) closeNewTask();
-});
 byId("secret-overlay").addEventListener("click", (event) => {
   if (event.target === byId("secret-overlay")) closeSecretEditor();
 });
@@ -2028,7 +1836,6 @@ document.addEventListener("keydown", (event) => {
     if (byId("edit-session-overlay").classList.contains("show")) closeEditSession();
     else if (byId("cancel-task-overlay").classList.contains("show")) closeCancelTask();
     else if (byId("secret-overlay").classList.contains("show")) closeSecretEditor();
-    else if (byId("new-task-overlay").classList.contains("show")) closeNewTask();
     else closeDrawer();
     return;
   }
