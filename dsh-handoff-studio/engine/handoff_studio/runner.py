@@ -55,7 +55,13 @@ from secrets import token_hex
 from typing import Callable
 
 from handoff import ids, schema
-from handoff.codex_runner import CodexOutcome, _extract_json, sanitized_env  # noqa: F401
+from handoff.acceptance_report import _has_body
+from handoff.codex_runner import (  # noqa: F401
+    REPORT_MAX_LENGTH,
+    CodexOutcome,
+    _extract_json,
+    sanitized_env,
+)
 from handoff.errors import ConfigError, ExecutionError, HandoffError
 from handoff.http_client import HttpClient
 from handoff.sanitize import clean
@@ -252,6 +258,32 @@ def can_fall_back(failure: dict | None) -> bool:
 @dataclass
 class _ResultRepair:
     used: bool = False
+
+
+_REPORT_REQUIRED_MARKER = "本任务必须提供共享报告"
+
+
+def _prompt_requires_report(prompt: str) -> bool:
+    """Whether the task prompt explicitly requires a shared acceptance report."""
+    text = prompt or ""
+    # Original-conversation code supplements prepend an explicit "报告填 null";
+    # worker discards their report, so never spend a repair turn collecting one.
+    return "报告填 null" not in text and _REPORT_REQUIRED_MARKER in text
+
+
+def _report_requirement_from_prompt(prompt: str) -> str:
+    """Return the task-specific report requirement line, without copying the prompt."""
+    for line in (prompt or "").splitlines():
+        if _REPORT_REQUIRED_MARKER in line:
+            return line.strip()[:1200]
+    return ""
+
+
+def _usable_report_text(value) -> str | None:
+    """Keep an already completed report only when it can still pass the contract."""
+    if isinstance(value, str) and len(value) <= REPORT_MAX_LENGTH and _has_body(value):
+        return value
+    return None
 
 
 class DshAgentRunner:
@@ -940,7 +972,11 @@ class DshAgentRunner:
                         if raw in _TEST_STATUS_ALIASES:
                             item["status"] = _TEST_STATUS_ALIASES[raw]
         errs = schema.errors_for("codex-result", parsed) if parsed is not None else []
-        if parsed is None or errs:
+        report_required = _prompt_requires_report(prompt)
+        report_problem = None
+        if parsed is not None and report_required and _usable_report_text(parsed.get("report")) is None:
+            report_problem = "report: 本任务必须提供共享验收报告，report 不能为空或 null"
+        if parsed is None or errs or report_problem:
             # 输出契约坏了不代表实现没做。只在同一会话补发一次结果；一旦派发补救，
             # 外层模型回退、档位重试和写锁降级都不应再次派发原任务。
             if (
@@ -951,13 +987,23 @@ class DshAgentRunner:
                 and time.monotonic() + _RESULT_REPAIR_MIN_REMAINING_SECONDS < deadline
             ):
                 repair.used = True
-                reason = "没有 JSON" if parsed is None else "不符合结构化契约"
+                if parsed is None:
+                    reason = "没有 JSON"
+                elif errs:
+                    reason = "不符合结构化契约"
+                else:
+                    reason = "缺少必需的共享验收报告"
                 line = f"⚠ 最终消息{reason}：向同一会话续聊一次，要求按契约重发结果（不重做工作）"
                 logs.append(line)
                 self._emit(line)
+                repair_errs = list(errs)
+                if report_problem:
+                    repair_errs.append(report_problem)
                 repair_outcome, repair_failure, repair_logs = self._run_once(
                     worktree,
-                    self._result_missing_prompt() if parsed is None else self._result_repair_prompt(errs),
+                    self._result_missing_prompt(prompt)
+                    if parsed is None
+                    else self._result_repair_prompt(repair_errs, prompt=prompt, original=parsed),
                     task_id=task_id,
                     attempt=attempt,
                     cancel_event=cancel_event,
@@ -970,15 +1016,25 @@ class DshAgentRunner:
                 )
                 if not repair_outcome.ok and repair_outcome.status != "blocked":
                     repair_outcome.message = f"结果补发未通过（不重新执行原任务）：{repair_outcome.message or ''}"
+                # 修复续聊只应把已有成果重新映射进契约，不能把上一条里已经写好
+                # 的共享验收报告弄丢。模型若仍按旧习惯回了 null/空串，这里把原
+                # 报告原样放回；报告长度不合格时不会误当作有效报告保留。
+                original_report = _usable_report_text(parsed.get("report")) if isinstance(parsed, dict) else None
+                if original_report is not None and isinstance(repair_outcome.result, dict):
+                    if _usable_report_text(repair_outcome.result.get("report")) is None:
+                        repair_outcome.result = {**repair_outcome.result, "report": original_report}
                 return repair_outcome, repair_failure, logs + repair_logs
 
-            if parsed is None:
-                message = "DSH Agent 最终消息里没有结构化 JSON 结果"
-                if failure:
-                    message = f"{message}（模型失败：{describe_failure(failure)}）"
-            else:
-                message = "DSH 结果不符合 schema: " + "; ".join(errs[:5])
-            return (CodexOutcome(status="invalid_output", result=parsed, message=message, **common), failure, logs)
+            if parsed is None or errs:
+                if parsed is None:
+                    message = "DSH Agent 最终消息里没有结构化 JSON 结果"
+                    if failure:
+                        message = f"{message}（模型失败：{describe_failure(failure)}）"
+                else:
+                    message = "DSH 结果不符合 schema: " + "; ".join(errs[:5])
+                return (CodexOutcome(status="invalid_output", result=parsed, message=message, **common), failure, logs)
+            # 缺少必需报告但没有补救机会时，仍按已完成的实现结果交给 worker；
+            # 由 gate 以「缺少有效的本轮共享验收报告」给出可操作的失败原因。
         return (
             CodexOutcome(
                 status=str(parsed.get("status") or "completed"),
@@ -990,14 +1046,34 @@ class DshAgentRunner:
             logs,
         )
 
-    def _result_repair_prompt(self, errs: list[str]) -> str:
+    def _report_repair_rule(self, prompt: str, original: dict | None) -> tuple[str, str]:
+        """Build the report placeholder and instruction for a result-repair turn."""
+        required = _prompt_requires_report(prompt)
+        prior = _usable_report_text(original.get("report")) if isinstance(original, dict) else None
+        if not required and prior is None:
+            return "null", "没有报告时 report 写 null；"
+        placeholder = '"<保留或补全的脱敏共享验收报告正文，不能为 null 或空>"'
+        parts: list[str] = []
+        if required:
+            parts.append("本任务必须提供共享验收报告，report 必填，不得写 null、空串或只留链接/路径；")
+        if prior is not None:
+            parts.append("你上一条结果里已写好的 report 正文必须原样保留到新结果的 report 字段，不得删减、改写或丢弃；")
+        else:
+            parts.append("请根据刚刚完成的工作，把脱敏结论、证据与限制写成报告正文填入 report，不要重做工作，也不要把报告留在目标仓库；")
+        excerpt = _report_requirement_from_prompt(prompt) if required else ""
+        if excerpt:
+            parts.append("原任务报告要求：" + excerpt + "；")
+        return placeholder, "".join(parts)
+
+    def _result_repair_prompt(self, errs: list[str], *, prompt: str = "", original: dict | None = None) -> str:
         """契约修复续聊的 prompt：把已完成成果映射进固定 JSON 形状重发。"""
+        report_placeholder, report_rule = self._report_repair_rule(prompt, original)
         shape = (
             '{"status": "completed|blocked|failed", "summary": "...", '
             '"changed_paths": [...], "tests": [{"name": "...", '
             '"status": "passed|failed|skipped", "output": "..."}], '
             '"migration_required": false, "risks": [...], "notes": "...", '
-            '"commit_message": "...", "report": null}'
+            '"commit_message": "...", "report": ' + report_placeholder + '}'
         )
         return (
             "你上一条最终消息不符合结果契约，整轮成果将被作废。"
@@ -1008,18 +1084,20 @@ class DshAgentRunner:
             + shape + "\n\n"
             "status/summary/changed_paths/tests/migration_required/risks/notes/"
             "commit_message/report 全部必填，不得增加任何其他顶层字段；"
-            "没有报告时 report 写 null；status 按真实完成情况取 completed/blocked/failed。"
+            + report_rule +
+            "status 按真实完成情况取 completed/blocked/failed。"
             "除此之外不要输出任何别的文字。"
         )
 
-    def _result_missing_prompt(self) -> str:
+    def _result_missing_prompt(self, prompt: str = "") -> str:
         """最终消息里没有任何 JSON 时的契约修复续聊 prompt。"""
+        report_placeholder, report_rule = self._report_repair_rule(prompt, None)
         shape = (
             '{"status": "completed|blocked|failed", "summary": "...", '
             '"changed_paths": [...], "tests": [{"name": "...", '
             '"status": "passed|failed|skipped", "output": "..."}], '
             '"migration_required": false, "risks": [...], "notes": "...", '
-            '"commit_message": "...", "report": null}'
+            '"commit_message": "...", "report": ' + report_placeholder + '}'
         )
         return (
             "你刚刚结束了一轮工作，但最终消息里没有任何结构化 JSON，"
@@ -1029,7 +1107,8 @@ class DshAgentRunner:
             + shape + "\n\n"
             "status/summary/changed_paths/tests/migration_required/risks/notes/"
             "commit_message/report 全部必填，不得增加任何其他顶层字段；"
-            "没有报告时 report 写 null；status 按真实完成情况取 completed/blocked/failed；"
+            + report_rule +
+            "status 按真实完成情况取 completed/blocked/failed；"
             "测试没跑过就如实写 skipped 并在 notes 说明。"
             "除此之外不要输出任何别的文字。"
         )
