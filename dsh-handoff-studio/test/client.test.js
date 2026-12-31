@@ -1129,6 +1129,125 @@ test("the run modal restores a custom directory from the last run", () => {
   assert.equal(readRunModalSeed(options).dirMode, "custom");
 });
 
+test("the run modal defaults its model to the auto-config default model", () => {
+  // 真机 bug：自动配置是 qwenwork-intl 的 deepseek-flash，但面板残留的是 workbuddy
+  // 的 deepseek-v4.1-flash，last_run 又只有裸 model 没有 provider。旧逻辑取
+  // lastRun.provider || selected_provider，把面板上的 workbuddy 拼到了模型上。
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "high"],
+        selected_model: "deepseek-v4.1-flash",
+        selected_provider: "workbuddy",
+        selected_effort: "high",
+        models: [
+          {
+            id: "deepseek-v4.1-flash",
+            name: "DeepSeek-V4.1-Flash",
+            provider: "workbuddy",
+            provider_name: "WorkBuddy",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+          {
+            id: "deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            provider: "qwenwork-intl",
+            provider_name: "QwenWork Intl",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }, { id: "xhigh" }] },
+          },
+        ],
+      },
+    ],
+    auto: {
+      executor: "dsh",
+      provider: "qwenwork-intl",
+      model: "deepseek-flash",
+      effort: "high",
+    },
+    last_run: {
+      executor: "dsh",
+      model: "deepseek-flash",
+      effort: "high",
+      sandbox: "danger-full-access",
+      auto_merge: true,
+      wait_deployment: true,
+      auto_commit: true,
+      dir_mode: "worktree",
+    },
+  };
+  const html = renderTestComponent("RunModal", {
+    options,
+    taskId: "ho-1",
+    onClose() {},
+    onDone() {},
+  });
+  assert.ok(
+    html.includes('value="qwenwork-intl/deepseek-flash"'),
+    "自动配置的模型 provider 组合必须在模型下拉里",
+  );
+  const seed = readRunModalSeed(options);
+  assert.equal(seed.model, "deepseek-flash", "默认模型必须是自动配置的主模型");
+  assert.equal(seed.provider, "qwenwork-intl", "provider 必须是自动配置的那条路由");
+  assert.equal(seed.effort, "high", "档位必须是自动配置的档位");
+});
+
+test("an auto-config model without a provider is resolved from the catalog", () => {
+  // 自动配置只存了 model、没存 provider 时，不能拼上面板残留的旧 provider。
+  const options = {
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: ["low", "high"],
+        selected_model: "deepseek-v4.1-flash",
+        selected_provider: "workbuddy",
+        models: [
+          {
+            id: "deepseek-v4.1-flash",
+            name: "DeepSeek-V4.1-Flash",
+            provider: "workbuddy",
+            provider_name: "WorkBuddy",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+          {
+            id: "deepseek-flash",
+            name: "DeepSeek-V4.1-Flash",
+            provider: "qwenwork-intl",
+            provider_name: "QwenWork Intl",
+            reasoning: { efforts: [{ id: "low" }, { id: "high" }] },
+          },
+        ],
+      },
+    ],
+    auto: { executor: "dsh", model: "deepseek-flash", effort: "low" },
+  };
+  const seed = readRunModalSeed(options);
+  assert.equal(seed.model, "deepseek-flash");
+  assert.equal(seed.provider, "qwenwork-intl", "缺 provider 时按目录解析出带该模型的路由");
+  assert.equal(seed.effort, "low");
+});
+
+test("the run modal ignores an auto-config model of another executor", () => {
+  // 自动配置跑的是 codex，不能把 codex 的模型名塞进 dsh 弹窗的下拉里。
+  const seed = readRunModalSeed({
+    executors: [
+      {
+        id: "dsh",
+        label: "DSH Agent",
+        efforts: [],
+        selected_model: "deepseek-v4.1-flash",
+        selected_provider: "workbuddy",
+        models: [],
+      },
+    ],
+    auto: { executor: "codex", provider: "openai-codex", model: "gpt-6.1-sol", effort: "high" },
+  });
+  assert.equal(seed.model, "deepseek-v4.1-flash");
+  assert.equal(seed.provider, "workbuddy");
+});
+
 test("the run modal falls back to the panel model when nothing was submitted yet", () => {
   const options = {
     executors: [

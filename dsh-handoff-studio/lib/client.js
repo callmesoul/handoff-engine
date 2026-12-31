@@ -960,12 +960,17 @@ window.__ModuleLoader__.load({
     function RunModal(props) {
       var options = props.options || { executors: [] };
       var taskId = props.taskId;
-      // 上次提交过的选项：打开弹窗时优先按它还原，让「再跑一单」不用重填。
+      // 自动执行配置（state.auto）里保存的默认模型：执行弹窗的默认模型以它为准。
+      // 弹窗是同一套执行链路的手动入口，打开时应该和自动配置是同一个默认模型；
+      // 面板里残留的 studio.selected_model/provider 是别的入口留下的旧选择，
+      // 拿它拼到上一个模型上会出现「模型是 qwenwork 的、provider 却是 workbuddy」。
+      // 上次提交过的选项：自动配置没给主模型（或执行器不同）时才按它还原。
       var lastRun = options.last_run || {};
       // 初始值直接取「上次提交过的那组」：用 useEffect 事后 setState 会让
       // 弹窗先按默认值渲染一帧再跳变，人能看见闪一下，静态渲染也测不出来。
       // 没有记录时才退回面板当前选择 + 硬编码默认值。
       var seedExecutor = lastRun.executor || "dsh";
+      var autoCfg = options.auto || {};
       var seedExecutorRow = null;
       var allExecutors = options.executors || [];
       for (var ei = 0; ei < allExecutors.length; ei += 1) {
@@ -975,9 +980,32 @@ window.__ModuleLoader__.load({
         }
       }
       if (!seedExecutorRow) seedExecutorRow = allExecutors[0] || {};
-      var seedModel = lastRun.model || seedExecutorRow.selected_model || "";
-      var seedProvider = lastRun.provider || seedExecutorRow.selected_provider || "";
-      var seedEffort = lastRun.effort || seedExecutorRow.selected_effort || "";
+      var autoModel = String(autoCfg.model || "");
+      // 自动配置选了执行器时，只有弹窗当前执行器和它一致才套用它的模型，
+      // 否则会把 codex 的模型名塞进 dsh 的下拉里。
+      var autoActive =
+        !!autoModel && (!autoCfg.executor || autoCfg.executor === seedExecutor);
+      var autoProvider = autoActive ? String(autoCfg.provider || "") : "";
+      // 自动配置只存了 model、没存 provider 时，从模型目录里找带该模型的第一条
+      // 路由，不能沿用面板上的旧 provider：同名模型未必挂在同一条路由下。
+      if (autoActive && !autoProvider) {
+        var autoRows = seedExecutorRow.models || [];
+        for (var ai = 0; ai < autoRows.length; ai += 1) {
+          if (autoRows[ai].id === autoModel && autoRows[ai].provider) {
+            autoProvider = autoRows[ai].provider;
+            break;
+          }
+        }
+      }
+      var seedModel = autoActive
+        ? autoModel
+        : lastRun.model || seedExecutorRow.selected_model || "";
+      var seedProvider = autoActive
+        ? autoProvider
+        : lastRun.provider || seedExecutorRow.selected_provider || "";
+      var seedEffort = autoActive
+        ? String(autoCfg.effort || "")
+        : lastRun.effort || seedExecutorRow.selected_effort || "";
       var seedSandbox =
         lastRun.sandbox ||
         lastRun.codex_sandbox ||

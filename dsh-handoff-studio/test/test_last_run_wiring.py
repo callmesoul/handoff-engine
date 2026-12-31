@@ -47,12 +47,52 @@ def test_run_task_records_before_validation(tmp_path):
     assert idx_recall < idx_validate, "记录发生在 provider 校验之后，失败单会丢配置"
 
 
+def test_last_run_fills_provider_from_auto_when_auto_dispatch_omits_it(tmp_path):
+    """自动派单只传 model；last_run 要带上自动配置里那条 provider，不能落成半套。"""
+    svc = Fake(tmp_path)
+    svc._panel_state["auto"] = {
+        "executor": "dsh",
+        "provider": "qwenwork-intl",
+        "model": "deepseek-flash",
+        "effort": "high",
+    }
+    # 父类 _auto_loop 的调用形态：只有 model/effort/sandbox，没有 provider
+    svc._remember_last_run(
+        "dsh", model="deepseek-flash", effort="high", sandbox="danger-full-access"
+    )
+    got = svc.last_run_options()
+    assert got["model"] == "deepseek-flash"
+    assert got["provider"] == "qwenwork-intl"
+    assert got["effort"] == "high"
+    assert got["sandbox"] == "danger-full-access"
+
+
+def test_last_run_keeps_the_explicit_provider_of_a_manual_pick(tmp_path):
+    """人显式选的那条路由不能被自动配置覆盖。"""
+    svc = Fake(tmp_path)
+    svc._panel_state["auto"] = {
+        "executor": "dsh",
+        "provider": "qwenwork-intl",
+        "model": "deepseek-flash",
+        "effort": "high",
+    }
+    svc._remember_last_run(
+        "dsh",
+        model="deepseek-flash",
+        provider="workbuddy",
+        effort="high",
+    )
+    assert svc.last_run_options()["provider"] == "workbuddy"
+
+
 if __name__ == "__main__":
     ok = 0
     for fn in (
         test_run_options_exposes_last_run,
         test_run_options_would_carry_it,
         test_run_task_records_before_validation,
+        test_last_run_fills_provider_from_auto_when_auto_dispatch_omits_it,
+        test_last_run_keeps_the_explicit_provider_of_a_manual_pick,
     ):
         with tempfile.TemporaryDirectory() as d:
             fn(Path(d))

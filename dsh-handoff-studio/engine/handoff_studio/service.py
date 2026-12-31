@@ -2028,6 +2028,7 @@ class StudioService(PanelService):
         studio = self._studio_state()
         chosen = (model or "").strip() or studio.get("model")
         chosen_provider = (provider or "").strip() or studio.get("provider")
+        auto = self._panel_state.get("auto") or {}
         return {
             "executors": [
                 {
@@ -2069,6 +2070,14 @@ class StudioService(PanelService):
             # 上次真正提交过的那组选项：执行弹窗打开时按它还原，而不是每次都
             # 退回面板模型 + 硬编码默认值。没有记录时是空 dict。
             "last_run": self.last_run_options(),
+            # 自动执行配置里的默认模型：执行弹窗的默认模型以它为准，
+            # 而不是面板里残留的 studio 选择或上一次 last_run 的另一条路由。
+            "auto": {
+                "executor": auto.get("executor"),
+                "provider": auto.get("provider"),
+                "model": auto.get("model"),
+                "effort": auto.get("effort"),
+            },
             "permission_modes": list(ZCODE_PERMISSION_MODES),
             "projects": self._projects(),
             "environments": list(self.config.environments.keys()),
@@ -2178,6 +2187,17 @@ class StudioService(PanelService):
         语义；把它记成空串会和「没记过」分不开，下次就还原不出「隔离 worktree」。
         """
         record: dict = {"executor": executor}
+        # dsh 的自动派单（父类 _auto_loop）只传 model、不传 provider。不补上的话
+        # last_run 会落成「只有 model、没有 provider」，下次打开执行弹窗时前端
+        # 就会拿面板上残留的旧 provider（例如 workbuddy）和这条 model 拼成一条
+        # 目录里根本不存在的路由。自动配置里存着这条 model 选定的 provider，
+        # 在记录时补进去，last_run 自身才是完整、可还原的一组选项。
+        if executor == "dsh" and not str(kwargs.get("provider") or "").strip():
+            auto = self._panel_state.get("auto") or {}
+            auto_model = str(auto.get("model") or "").strip()
+            recorded_model = str(kwargs.get("model") or "").strip()
+            if auto_model and auto_model == recorded_model:
+                kwargs = {**kwargs, "provider": auto.get("provider")}
         for key in self.LAST_RUN_KEYS:
             value = kwargs.get(key)
             if isinstance(value, bool):

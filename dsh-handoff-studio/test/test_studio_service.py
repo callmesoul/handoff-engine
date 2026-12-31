@@ -649,6 +649,32 @@ def test_run_options_reports_the_provider_of_the_saved_model(service):
     assert dsh["efforts"] == ["low", "high"]
 
 
+def test_run_options_exposes_the_auto_config_default_model(service):
+    """执行弹窗的默认模型要对齐自动执行配置，而不是面板残留的 studio 选择。"""
+    service.remember_catalog(CATALOG_SHARED_MODEL)
+    # 面板残留的旧选择：workbuddy 那条路由
+    service.select_model({"provider": "workbuddy-global", "model": "gpt-6.1-terra"})
+    # 自动执行配置的默认模型：openai-codex 那条路由
+    service.set_mode(
+        {
+            "mode": "manual",
+            "auto": {
+                "executor": "dsh",
+                "provider": "openai-codex",
+                "model": "gpt-6.1-terra",
+                "effort": "high",
+            },
+        }
+    )
+    auto = service.run_options()["auto"]
+    assert auto == {
+        "executor": "dsh",
+        "provider": "openai-codex",
+        "model": "gpt-6.1-terra",
+        "effort": "high",
+    }
+
+
 def test_fallback_chain_is_deduped(service):
     service.remember_catalog(CATALOG)
     service.set_mode(
