@@ -150,7 +150,7 @@ class FakeBridge:
         session_id = resume_id if reuse_session and resume_id else f"session-{len(self.starts)}"
         return {"runId": f"run-{len(self.starts)}", "sessionId": session_id}
 
-    def poll(self, run: str, after: int) -> dict:
+    def poll(self, run: str, after: int, *, answer_receipts=()) -> dict:
         self.polls.append(run)
         payload = dict(self.script.pop(0)) if self.script else {"phase": "finished"}
         payload.setdefault("phase", "finished")
@@ -973,3 +973,86 @@ def test_cancelled_before_result_repair_does_not_dispatch(final_text):
     assert outcome.status == "failed"
     assert "已取消" in outcome.message
     assert len(bridge.starts) == 1
+
+
+# -- 流程问题先问前端再继续（ho-20261230-3GY4QE9V 教训） ----------------------
+
+
+FLOW_ABORT = (
+    "本轮在实现开始前的仓库探索阶段即被中断，未改动任何文件。"
+    "中断原因属流程层面而非代码不可改或需求歧义，因此没有向前端提问，直接结束。"
+)
+
+
+def _runner_with_questions(bridge):
+    runner = make_runner(bridge)
+    runner.timeout_seconds = 3600
+    runner.question_bridge = FakeQuestions([])
+    runner.question_bridge.answers = {}
+    return runner
+
+
+def test_collaboration_prompt_requires_asking_before_aborting_on_flow_problems():
+    bridge = FakeBridge([{"text": COMPLETED}])
+    runner = _runner_with_questions(bridge)
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    prompt = bridge.starts[0]["prompt"]
+    assert "ask_user_question" in prompt
+    assert "流程/步骤问题" in prompt
+    assert "而不是直接中断报错" in prompt
+    assert "这不是需求歧义" in prompt
+
+
+def test_repair_prompts_require_asking_before_aborting_on_flow_problems():
+    runner = _runner_with_questions(FakeBridge([]))
+    for text in (runner._result_missing_prompt(), runner._result_repair_prompt(["缺少字段"])):
+        assert "ask_user_question" in text
+        assert "流程" in text
+        assert "不得只写说明就结束" in text
+
+
+def test_flow_interruption_gets_clarify_continuation_before_failing():
+    """补发也因流程问题停住时，同一会话再续一次先问前端再继续，而不是直接报错。"""
+    bridge = FakeBridge([
+        {"text": FLOW_ABORT},
+        {"text": FLOW_ABORT},
+        {"text": COMPLETED},
+    ])
+    runner = _runner_with_questions(bridge)
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "completed"
+    assert [call["request_id"] for call in bridge.starts] == [
+        "handoff-ho-1-1", "handoff-ho-1-1-repair", "handoff-ho-1-1-clarify"
+    ]
+    assert bridge.resume_ids == [None, "session-1", "session-1"]
+    clarify_prompt = bridge.starts[2]["prompt"]
+    assert "ask_user_question" in clarify_prompt
+    assert "原前端会话" in clarify_prompt
+    assert "流程" in clarify_prompt
+
+
+def test_clarify_continuation_is_bounded():
+    bridge = FakeBridge([{"text": FLOW_ABORT}, {"text": FLOW_ABORT}, {"text": FLOW_ABORT}, {"text": COMPLETED}])
+    runner = _runner_with_questions(bridge)
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert "提问确认后续聊未通过" in outcome.message
+    assert len(bridge.starts) == 3, "澄清续聊最多一次，不得无限续聊"
+
+
+def test_clarify_continuation_skipped_on_model_failure():
+    bridge = FakeBridge([
+        {"text": FLOW_ABORT},
+        {"text": "", "failure": {"code": "QUOTA", "message": "no balance"}},
+        {"text": COMPLETED},
+    ])
+    runner = _runner_with_questions(bridge)
+    outcome = runner.run(Path("."), "Implement feature", task_id="ho-1", attempt=1)
+
+    assert outcome.status == "invalid_output"
+    assert outcome.failure is None
+    assert len(bridge.starts) == 2
