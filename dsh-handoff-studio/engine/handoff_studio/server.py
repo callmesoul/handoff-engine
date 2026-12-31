@@ -188,6 +188,13 @@ class StudioServer:
                             }
                         )
                         return
+                    if path == "/api/studio/deployment-landed":
+                        # 部署控制台工作流成功后的联动通知：后台刷新部署证据并推进
+                        # 本次部署包含的任务（merged→deployed→verified / 待补证据）。
+                        self._send_json(
+                            {"ok": True, **owner.service.deployment_landed(payload)}
+                        )
+                        return
                     if path == "/api/studio/catalog":
                         self._send_json({"ok": True, **owner.service.remember_catalog(payload.get("catalog") or {})})
                         return

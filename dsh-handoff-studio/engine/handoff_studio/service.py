@@ -39,7 +39,8 @@ from handoff.codex_runner import CODEX_SANDBOX_MODES
 from handoff.config import Config
 from handoff.agent_questions import AgentQuestionBridge
 from handoff.conversation import public_message
-from handoff.deployment_evidence import require_snapshot
+from handoff.deploy import CommitAncestry, is_full_sha
+from handoff.deployment_evidence import deployment_target, refresh_deployment_evidence, require_snapshot
 from handoff.notification import emit_frontend_agent_question
 from handoff.worker import Worker, WorkerOptions
 from handoff.errors import ConfigError, ConflictError, HandoffError, SchemaError
@@ -47,6 +48,7 @@ from handoff.timeutil import iso, now, parse
 from handoff.panel import service as panel_service
 from handoff.panel.service import PanelService, _clean_path
 from handoff.sanitize import clean
+from handoff.store import Actor
 from handoff.zcode_runner import PERMISSION_MODES as ZCODE_PERMISSION_MODES
 
 from . import evidence_draft as _evidence
@@ -304,6 +306,11 @@ class StudioService(PanelService):
         self._auto_evidence_stop = threading.Event()
         self._auto_evidence_thread: threading.Thread | None = None
         self._ensure_auto_evidence_loop()
+        # 部署联动：部署控制台报告工作流成功后的推进记录。最多保留最近 10 条，
+        # 由 /api/state 暴露给工作台（状态文件只写最近 5 条，方便重启后查看）。
+        self._deploy_link_lock = threading.Lock()
+        self._deploy_link_thread: threading.Thread | None = None
+        self._deploy_link_history: list[dict] = []
 
     def start_conversations(self) -> None:
         if self._conversation_pump is None:
@@ -1676,6 +1683,8 @@ class StudioService(PanelService):
             "auto_evidence": self._auto_evidence_enabled(),
             "auto_accept": self._auto_accept_enabled(),
         }
+        # 部署联动：部署控制台成功回调后的推进进度（最近 5 次，含每个任务的结果）。
+        state["deployment_link"] = self._deploy_link_snapshot()
         return state
 
     def _executor_options(self) -> dict:
@@ -2619,6 +2628,259 @@ class StudioService(PanelService):
         threading.Thread(
             target=wait_done, name=f"studio-advance-notify-{task_id}", daemon=True
         ).start()
+
+    # -- 部署联动：部署控制台成功后自动推进工作台任务 --------------------------
+    #: 单次部署联动最多等多久（秒）。包含一个或多个任务的 advise→deliver：
+    #: 每个任务的 cmd_deliver 自己有部署探测 + 验收预算，这里给足余量即可。
+    DEPLOY_LINK_TIMEOUT_SECONDS = 7200.0
+
+    def _deploy_link_snapshot(self) -> dict:
+        with self._deploy_link_lock:
+            history = []
+            for record in self._deploy_link_history[-5:]:
+                item = dict(record)
+                item["tasks"] = [dict(t) for t in record.get("tasks") or []]
+                history.append(item)
+            return {
+                "running": bool(
+                    self._deploy_link_thread is not None
+                    and self._deploy_link_thread.is_alive()
+                ),
+                "history": history,
+            }
+
+    def deployment_landed(self, payload: dict) -> dict:
+        """部署控制台报告工作流成功：让工作台自动推进与该次部署关联的任务。
+
+        只做「通知」与调度：真正的状态迁移仍走现有 `advance()`（内部调用
+        `cmd_deliver` 做部署对齐与验收检查）。部署工作流成功不等于每个任务
+        都已被包含——payload 里的 `sha` 是工作流构建/部署的 develop 提交，
+        只有其祖先链上的交付目标才会被选中。
+
+        幂等：同一 `(repo, sha, run_id)` 已在排队/进行/完成时直接返回已接受的
+        记录，不重复触发（部署控制台重试或引擎重启后补发都不会重复推进）。
+        """
+        if not isinstance(payload, dict):
+            raise SchemaError("部署联动请求必须是对象")
+        repo_id = str(payload.get("repo") or "").strip()
+        sha = str(payload.get("sha") or "").strip().lower() or None
+        repo = self.config.repositories.get(repo_id)
+        if repo is None:
+            raise SchemaError(f"未注册的部署仓库: {repo_id!r}")
+        if repo.role != "backend":
+            raise SchemaError(f"部署联动只支持后端仓库: {repo_id}（角色 {repo.role}）")
+        if sha is not None and not is_full_sha(sha):
+            raise SchemaError(f"部署联动需要完整的部署提交 SHA，收到: {sha!r}")
+        run_id = payload.get("run_id")
+        try:
+            run_id = int(run_id) if run_id is not None and str(run_id).strip() else None
+        except (TypeError, ValueError):
+            run_id = None
+        key = (repo_id, sha, run_id)
+        with self._deploy_link_lock:
+            for existing in self._deploy_link_history:
+                if (existing.get("repo"), existing.get("sha"), existing.get("run_id")) == key:
+                    if existing.get("state") in ("queued", "running", "done"):
+                        return {
+                            "accepted": True,
+                            "duplicate": True,
+                            "state": existing.get("state"),
+                            "message": "该次部署的联动已经收到，不重复触发",
+                        }
+            record = {
+                "repo": repo_id,
+                "sha": sha,
+                "run_id": run_id,
+                "run_url": str(payload.get("run_url") or "").strip() or None,
+                "ref": str(payload.get("ref") or "").strip() or None,
+                "at": iso(),
+                "state": "queued",
+                "tasks": [],
+                "message": None,
+                "error": None,
+            }
+            self._deploy_link_history.append(record)
+            del self._deploy_link_history[:-10]
+            thread = threading.Thread(
+                target=self._deployment_link_worker,
+                args=(record,),
+                name="studio-deploy-link",
+                daemon=True,
+            )
+            self._deploy_link_thread = thread
+            thread.start()
+        return {
+            "accepted": True,
+            "duplicate": False,
+            "state": "queued",
+            "message": "已收到部署完成通知，工作台将自动推进关联任务",
+        }
+
+    def _deploy_link_update(self, record: dict, **patch) -> None:
+        with self._deploy_link_lock:
+            record.update(patch)
+
+    def _deployment_link_candidates(self, repo_id: str, sha: str) -> list[dict]:
+        """挑出「这次部署包含、且还停在交付链上」的任务。
+
+        - 状态：merged / deployed / verifying（部署之后能接着向前走的）；
+          `deployed + awaiting_business_evidence` 交给既有的自动补证据线程，
+          不重复 advance；conversation_origin 不参与交付链。
+        - 归属：target.repo 必须是本次部署的仓库，任务环境要有版本探测地址。
+        - 关联：任务的交付目标（merge_sha / head_sha / target_sha）就是部署
+          提交，或是它的祖先。工作流成功只说明 develop 的 HEAD 已部署，不能
+          把之后才合入、尚未上线的任务也一起推进。
+        """
+        from handoff import acceptance_report
+
+        repo = self.config.repositories.get(repo_id)
+        if repo is None:
+            return []
+        store = self._store(push=False)
+        try:
+            tasks = store.peek_tasks(status=["merged", "deployed", "verifying"])
+        except HandoffError:
+            return []
+        ancestry = None
+        out: list[dict] = []
+        for task in tasks:
+            if task.get("conversation_origin"):
+                continue
+            if (task.get("target") or {}).get("repo") != repo_id:
+                continue
+            status = task.get("status")
+            outcome = (task.get("result") or {}).get("verification_outcome")
+            if status == "deployed" and outcome == acceptance_report.AWAITING_BUSINESS_EVIDENCE:
+                continue
+            env_name = (task.get("acceptance") or {}).get("environment")
+            env = self.config.environments.get(env_name)
+            if env is None or not env.version_url():
+                continue
+            target = deployment_target(task)
+            if not is_full_sha(target):
+                continue
+            if target != sha:
+                if ancestry is None:
+                    ancestry = CommitAncestry(self.root, repo)
+                try:
+                    contained, _error = ancestry.contains(target, sha)
+                except Exception as exc:  # noqa: BLE001 - 单任务判断失败不拖死其他任务
+                    print(f"[studio] 部署联动：{task['id']} 提交包含关系判断失败：{exc}", flush=True)
+                    contained = False
+                if not contained:
+                    continue
+            out.append({"task_id": task["id"], "status": status, "state": "queued"})
+        return out
+
+    def _deployment_link_advance_one(self, task_id: str) -> dict:
+        """在后台推进单个任务，等它这一轮结束后返回结果。
+
+        `advance()` 一次只允许一个（另有 `_verify_mutex` 与自动补证据共享）。
+        遇到并发占用时重试，不把整个联动队列卡死；调用方串行调用本方法，
+        上一单结束再开下一单。结果取自 `self._advance` 与任务当前状态。
+        """
+        deadline = time.monotonic() + self.DEPLOY_LINK_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if self._advance_is_active() or self._deliver_is_active():
+                time.sleep(1.0)
+                continue
+            try:
+                current = self._store(push=False).peek(task_id)
+            except HandoffError as exc:
+                return {"task_id": task_id, "state": "error", "error": getattr(exc, "message", str(exc))}
+            if current.get("status") not in ("merged", "deployed", "verifying"):
+                return {"task_id": task_id, "state": "skipped", "status": current.get("status")}
+            try:
+                self.advance(task_id)
+            except ConflictError:
+                time.sleep(2.0)
+                continue
+            except HandoffError as exc:
+                return {"task_id": task_id, "state": "error", "error": getattr(exc, "message", str(exc))}
+            while True:
+                info = self._advance
+                if info is None or info.get("task_id") != task_id or info.get("done"):
+                    break
+                time.sleep(0.5)
+            info = self._advance or {}
+            try:
+                final = self._store(push=False).peek(task_id)
+                final_status = final.get("status")
+            except HandoffError:
+                final_status = None
+            return {
+                "task_id": task_id,
+                "state": "advanced",
+                "result": info.get("result"),
+                "status": final_status,
+                "error": info.get("error"),
+            }
+        return {"task_id": task_id, "state": "timeout", "error": "等待其他验收/推进结束超时"}
+
+    def _deployment_link_worker(self, record: dict) -> None:
+        sha = record.get("sha")
+        repo_id = record.get("repo")
+        try:
+            self._deploy_link_update(record, state="running")
+            store = self._store(push=False)
+            try:
+                store.sync()
+            except HandoffError as exc:
+                print(f"[studio] 部署联动：同步交接仓跳过（{getattr(exc, 'message', exc)}）", flush=True)
+            try:
+                refresh_deployment_evidence(
+                    store,
+                    self.config,
+                    actor=Actor("worker", self.config.panel.worker_id),
+                    log=lambda message: print(f"[studio] 部署联动：{message}", flush=True),
+                )
+            except HandoffError as exc:
+                print(f"[studio] 部署联动：刷新部署证据跳过（{getattr(exc, 'message', exc)}）", flush=True)
+            if not sha:
+                self._deploy_link_update(
+                    record,
+                    state="failed",
+                    error="缺少部署提交 SHA，无法判断哪些任务属于这次部署",
+                    finished_at=iso(),
+                )
+                return
+            candidates = self._deployment_link_candidates(repo_id, sha)
+            self._deploy_link_update(record, tasks=[dict(c) for c in candidates])
+            results: list[dict] = []
+            for candidate in candidates:
+                outcome = self._deployment_link_advance_one(candidate["task_id"])
+                results.append(outcome)
+                with self._deploy_link_lock:
+                    for index, item in enumerate(record.get("tasks") or []):
+                        if item.get("task_id") == outcome.get("task_id"):
+                            record["tasks"][index] = {**item, **outcome}
+                            break
+                print(
+                    f"[studio] 部署联动：{outcome.get('task_id')} → "
+                    f"{outcome.get('result') or outcome.get('state')}（{outcome.get('status') or '?'}）",
+                    flush=True,
+                )
+            if self._auto_evidence_enabled():
+                try:
+                    self.auto_evidence_sweep()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[studio] 部署联动：自动补证据本轮跳过（{exc}）", flush=True)
+            self._deploy_link_update(
+                record,
+                state="done",
+                finished_at=iso(),
+                message=f"已推进 {len([r for r in results if r.get('state') == 'advanced'])} 个任务"
+                if results
+                else "没有等待这次部署的关联任务",
+            )
+        except Exception as exc:  # noqa: BLE001 - 联动线程不能把引擎带崩
+            self._deploy_link_update(
+                record,
+                state="failed",
+                error=f"{type(exc).__name__}: {exc}",
+                finished_at=iso(),
+            )
+            print(f"[studio] 部署联动失败：{type(exc).__name__}: {exc}", flush=True)
 
     def resend_completed(self, task_id: str) -> dict:
         """重发完成通知；发完后把投递线程的计数刷新一次。

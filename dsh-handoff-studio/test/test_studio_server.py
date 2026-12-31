@@ -350,6 +350,30 @@ def test_state_route_shape(live_server):
     assert body["studio"]["efforts"] == ["low", "high"]
 
 
+def test_deployment_landed_route_forwards_to_the_service(live_server, monkeypatch):
+    seen = {}
+
+    def fake_deployment_landed(payload):
+        seen.update(payload)
+        return {"accepted": True, "duplicate": False, "state": "queued", "message": "ok"}
+
+    monkeypatch.setattr(live_server["service"], "deployment_landed", fake_deployment_landed)
+    status, body = call(
+        live_server["port"],
+        "POST",
+        "/api/studio/deployment-landed",
+        {"repo": "lunaXtech/dropspot-api", "sha": "a" * 40, "run_id": 4321, "run_url": "https://github.com/x/y/runs/4321"},
+    )
+    assert status == 200
+    assert body["ok"] is True and body["accepted"] is True
+    assert seen == {
+        "repo": "lunaXtech/dropspot-api",
+        "sha": "a" * 40,
+        "run_id": 4321,
+        "run_url": "https://github.com/x/y/runs/4321",
+    }
+
+
 def test_tasks_route_lists_the_task(live_server):
     status, body = call(live_server["port"], "GET", "/api/tasks")
     assert status == 200
